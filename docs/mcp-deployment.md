@@ -474,6 +474,43 @@ this limits the daemon's Unix socket or the `hades` CLI, whose caller is on the 
 databases does not hold them. HADES does not remove a user's folder when the user's
 database is dropped. The operator then removes `<user files dir>/<database>`.
 
+**After each start** the daemon compares each user's rows with that user's folder, in
+the background. A copy that no choice covers is removed. A row whose copy is not there
+is no longer marked as kept, and the next `hades-viewer map upload` sends the file
+again. The daemon does nothing when the database or the folder cannot be read, or when
+the database holds no map yet, and tries a failure again for about seven hours. The log
+gives numbers and no names:
+
+```text
+files were marked as kept, and their copies are not in the folder of the users' files ... cleared=412
+```
+
+When you did not expect that line, look whether the disk of the folder is mounted.
+Mount it and restart the daemon. Copies that are there again are found by the next
+upload without being sent.
+
+**After a database is restored.** The rows are then older than the copies.
+
+1. Stop the daemon before the database goes, and start it only when the restore is
+   complete: `systemctl stop hades-daemon`. A daemon that starts on half a map removes
+   the copies of the rows that are not back yet. Those files are then sent again.
+2. When the database comes back under another name, the user's folder has another name
+   too. Before the start, rename `<user files dir>/<old name>` to the new `default_db`.
+   Without that every file is sent again, and the old folder stays until you remove it.
+3. Start the daemon. It removes the copies of files that the restored map does not
+   hold.
+4. Each user runs `hades-viewer map` and then `hades-viewer map upload`.
+
+**When `--mcp-user-files-dir` is to name another folder.**
+
+1. Stop the daemon.
+2. Make the new folder as the first one was made: the daemon's user, mode 0700.
+3. Move each user's folder into it, for example with `cp -a`, which keeps owner and
+   mode. Or leave them, and each user sends all files again.
+4. Change the setting and start the daemon.
+5. Remove the old folder. It still holds the users' files, and nothing cleans it any
+   more.
+
 #### A database a client owns is closed to the others
 
 The `default_db` of an account client is refused to every other client of the

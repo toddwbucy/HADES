@@ -42,7 +42,17 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   read again before each file and each part, so what became private since is not sent,
   and settings in doubt stop the run. A file is opened only when the run's own walk
   found it, without following a link, and is not sent when it changed since. Taking a
-  file off the map also removes what is there of an unfinished upload of it.
+  file off the map also removes what is there of an unfinished upload of it. The upload
+  waits for a busy backend, goes on after a file that the backend cannot take and names
+  it at the end, and stops only for what concerns every file. A file over the limit in
+  `limits.max_file` of `home_list` is not read.
+- The daemon compares each user's kept copies with the home map after each start, in
+  the background (g13 step 2). A copy that no choice covers is removed, and a row whose
+  copy is not there is no longer marked as kept, so the file is sent again. The same
+  runs after a removal that failed. The reply of `home.apply` then has `copies_left`,
+  and `hades-viewer map` says so. When two uploads of one user wait already, the next
+  one is refused as `busy` at once. `docs/mcp-deployment.md` has the steps for a
+  restored database and for a changed folder.
 - A folder for the files that users upload (g13 step 2). `--mcp-user-files-dir`
   (`HADES_MCP_USER_FILES_DIR`) names it, and each client with its own database
   account has its own part of it, in which `db_figure` shows it the pictures.

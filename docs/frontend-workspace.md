@@ -179,8 +179,10 @@ What the promise does not cover:
 
 - A private or closed folder is also known by its device and inode, so another name
   for the same folder is hidden too. A copy, a snapshot, or a folder inside it that
-  is mounted elsewhere is another folder. A private folder that you may not look at,
-  such as another user's mount, is known by its name alone.
+  is mounted elsewhere is another folder. So is a hard link to a file inside it that lies
+  in another folder: that name is mapped, and the file is sent when it is chosen there. A
+  private folder that you may not look at, such as another user's mount, is known by its
+  name alone.
 - A link elsewhere that points at a private folder is sent as a link, by the link's
   own name and without its target.
 - **A folder that you make private after it was mapped** is in the database until the
@@ -312,6 +314,8 @@ notice for each rule file that may not do what it is meant to do. A notice gives
 place and a line number and never the text of the line. It stays on the machine. At
 most 100 are shown. The summary goes to stdout as one JSON object that holds numbers
 and no names. Its `content_bytes_sent` is always 0. An upload has a count of its own.
+`copies_left` is true when the backend could not yet remove all [copies](#send-the-chosen-files)
+of files that left the map.
 
 A dry run adds the folders directly in the mapped folder:
 
@@ -448,12 +452,18 @@ each file is opened and before each part is sent. When a folder has become priva
 closed or hidden since the file was chosen, nothing more of its files is sent, and the
 run says how many it kept back. When the settings are in doubt then, or the file is
 gone, the run stops. What the run had sent already of such a folder is on the backend
-until the next `hades-viewer map`, which takes its rows off the map and the copies with
-them. The ignore files count only for the map pass at the start.
+until the next `hades-viewer map`. That takes its rows off the map, and the backend
+removes the copies right after. When it could not remove them all, the run says so on
+stderr and its summary has `copies_left: true`. The backend then tries again by itself,
+for about seven hours, and at each of its starts. The ignore files count only for the
+map pass at the start.
 
 Only a file that this run found is opened, whatever the backend asks for, and only by
 going down from the mapped folder without taking a link. When the file or a folder above
 it was replaced or edited since, it is not sent, and the next run sends it.
+
+The backend compares its copies with the map after each start. When a copy was lost, for
+example with a disk, the file is wanted again and the next upload sends it.
 
 What is not taken: links, sound and video files, files of a type that HADES cannot read,
 and files over the endpoint's limit. The backend's copy of a file that is no longer
@@ -470,13 +480,20 @@ The summary goes to stdout as one JSON object that holds numbers and no names:
 | `not_taken` | files that the backend does not take |
 | `changed`, `not_here`, `unreadable` | wanted files that changed during the run, that this run did not find, and that cannot be read |
 | `withheld` | wanted files that your settings came to keep here during the run |
+| `failed` | wanted files that the backend did not take, for a reason of its own |
 | `content_bytes_sent` | every byte of a file that left the machine |
 | `would_send` | in a dry run only: `files` and `bytes` at the most. New files that are not on the map yet are not in it |
 
-The exit code is 0 only when the run finished and the four counts from `changed` to
-`withheld` are 0. In a dry run they do not matter. Up to 20 files that were not sent are
-named on stderr. A run stops when the backend has no room for the user, keeps no copies,
-or cannot be reached in four tries. The next run goes on from there.
+The exit code is 0 only when the run finished and the five counts from `changed` to
+`failed` are 0. In a dry run they do not matter. The files that changed, that cannot be
+read and that failed are named on stderr at the end, up to 20 of each, also when the run
+stopped. A name that your settings made private during the run is not among them.
+
+While the backend is busy, a call is made again after 2, 5, 10 and 20 seconds. A file
+that it then still does not take is counted as `failed`, and the run goes on with the
+next one. A run stops only for what concerns every file: no room for the user, no copies
+kept, no access, no connection in four tries, no database, settings in doubt, or five
+files in a row that failed. The next run goes on from there.
 
 Reading the copies into the graph is a later step. Today they are kept and not read.
 

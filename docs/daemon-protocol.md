@@ -875,7 +875,9 @@ still counts there: a file that no choice covers gives an empty page.
 - `next` is null on the last page. A page also ends before its rows pass 1 MiB,
   so it can hold fewer rows than `limit` while `next` is set. The first row is
   always in the page.
-- `limits` are the most ops of one `home.apply` batch and the largest `limit`.
+- `limits` are the most ops of one `home.apply` batch and the largest `limit`. For a
+  client whose chosen files are kept, `max_file` is the largest file in bytes that
+  `home.put` takes.
 - With `chosen: true` each row also has `upload`, which says what `home.put` would
   do with the file:
 
@@ -909,9 +911,9 @@ Before the first batch, a call with neither `folder` nor `path`, and one with
 | An `ext` of more than 379 bytes, the longest one a name can give in lower case | `INVALID_PARAMS` | `invalid parameter 'ext': an extension holds at most 379 bytes` |
 | `from` or `to` of more than 30 bytes | `INVALID_PARAMS` | `invalid parameter '{name}': a time holds at most 30 bytes` |
 | A page with `below` while two walks run | `CONFLICT` | `two walks below a folder are running, and no more than two run at once` |
-| The map changed under each of three readings of the paths | `CONFLICT` | `the map changed each time the paths of this page were read` |
+| The map changed under each of three readings of the page, its paths included | `CONFLICT` | `the map changed each time this page was read` |
 | `chosen` with `kind: "folder"` | `INVALID_PARAMS` | `invalid parameter 'chosen': chosen is about files` |
-| `chosen`, and the map changed under each of three readings of the folders above the files | `CONFLICT` | `the map changed each time the folders above a file were read` |
+| `chosen`, and the map changed under each of three readings of the page, the folders above the files included | `CONFLICT` | `the map changed each time this page was read` |
 | `chosen`, and a stored choice breaks the rules of `home.choose` | `SERVICE_ERROR` | `service error: home_choices holds a row that home_choose does not write: {key}` |
 
 ### `home.apply` (Provisioning)
@@ -968,8 +970,10 @@ What follows from an op:
   as its parent. Another row is kept with `present` false and `gone_at`, and its
   place is free for another row.
 - A `gone` op also removes the kept copy of its file, after the batch is stored,
-  unless the row is kept and a choice still covers it (g13 step 2). When that
-  fails, the batch stands, the reply says nothing of it, and the daemon logs it.
+  unless the row is kept and a choice still covers it (g13 step 2). When not all
+  could be removed in time, the batch stands and the reply also has `"copies_left":
+  true`. The daemon then tries again in the background, up to five times within
+  about seven hours, and after its next start.
 
 ```json
 {"revision": 4, "applied": {"add": 1, "move": 1, "change": 1, "gone": 1, "back": 1}, "unchanged": 0}
@@ -1112,7 +1116,8 @@ passes 1 MiB. A choice whose row has left the map covers nothing. It is not list
 and the next call that changes something drops it.
 
 This command removes no kept copy. The copy of a file that is no longer chosen is
-removed later, by a sweep of `home.put` or by a `gone` op of `home.apply`. So is the
+removed later: by a sweep of `home.put`, by a `gone` op of `home.apply`, or by the
+comparison that the daemon makes after each start. So is the
 copy of a chosen file that is no longer taken, for example because it was renamed to
 another extension. An unfinished upload of the same file goes with it.
 
@@ -1173,6 +1178,9 @@ is the one named. Until then that copy stays.
 
 One copy is held for each file. The row then has `content_hash`, `hashed_size`,
 `hashed_mtime` and `kept_at`. Its `state` does not change, because nothing was read.
+`kept_at` says that the copy was put in place, and not that it was looked at since.
+After each start the daemon compares the rows with the folder. It takes `kept_at` off a
+row whose copy is not there with its size, and the file is `wanted` again.
 
 When the first part finds no room, copies that no choice covers are removed for up to
 10 seconds, with unfinished uploads older than one hour, and the part is tried once
@@ -1196,7 +1204,7 @@ backend:
 | `hash_mismatch` | The bytes received do not hash to `sha256`. They are not taken as the copy |
 | `quota`         | The user's copies are at the most bytes or the most files held for one user |
 | `no_space`      | The disk is at the reserve that the endpoint keeps free |
-| `busy`          | Another upload of the same user was still being written after 10 seconds |
+| `busy`          | Another upload of the same user was still being written after 10 seconds, or two calls of that user waited already |
 | `unavailable`   | The user's folder on the backend is not usable. The daemon's log has the cause |
 
 Whether the file is chosen is checked before the disk is touched, and again when the
