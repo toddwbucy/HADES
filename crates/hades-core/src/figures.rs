@@ -351,6 +351,15 @@ pub enum AttachScope {
     Unrestricted,
     /// Only paths that canonicalize to somewhere inside one of these.
     Roots(Vec<PathBuf>),
+    /// The same, on an endpoint that keeps users' files (g13 step 2). Of
+    /// `closed`, the folder that holds them all, only `own` is readable, also
+    /// when a root is a link that leads into it.
+    RootsAround {
+        roots: Vec<PathBuf>,
+        closed: PathBuf,
+        /// This user's folder, a path below `closed`. It may not exist yet.
+        own: Option<PathBuf>,
+    },
 }
 
 impl Default for AttachScope {
@@ -607,9 +616,9 @@ pub async fn fetch_embedded_figure(
     // The extractor opens the path again, so a file swapped in between would
     // be converted in its place. That cannot show anything new: the only
     // bytes returned are a crop whose SHA-256 is the stored `image_sha256`,
-    // checked below, so a swap yields the stored picture or `changed`. The
-    // attach roots are operator folders no agent writes to, as for the other
-    // figure kinds (s28 security review).
+    // checked below, so a swap yields the stored picture or `changed` (s28
+    // security review). Who can swap a file there is said in
+    // `fetch_file_figure_blocking`.
     let to_hash = resolved.clone();
     let read_until = deadline.into_std();
     let hashed = tokio::time::timeout_at(
@@ -954,8 +963,11 @@ fn fetch_file_figure_blocking(
 
     // Open what was checked, not the stored path: `resolved` has no symlink
     // left in it. Someone able to write inside an attach root could still
-    // swap a component between the check and the open, but the attach roots
-    // are operator folders that no agent writes to. `open_checked` narrows
+    // swap a component between the check and the open. The shared roots are
+    // operator folders that no agent writes to. In a user's own folder only the
+    // daemon writes, and what a client uploads becomes a plain file under a map
+    // key: a client can neither place a link there nor name one of the folders
+    // on the way (g13 step 2). `open_checked` narrows
     // that window for the final component (`O_NOFOLLOW`) and for a FIFO
     // swapped in after the stat (`O_NONBLOCK`).
     let file = open_checked(&resolved)?;
@@ -1061,14 +1073,33 @@ fn resolve(path: &Path) -> Result<(PathBuf, bool), FigureRefusal> {
 /// too, so a root named through a symlink still matches; a root that does not
 /// exist matches nothing.
 fn within_scope(resolved: &Path, scope: &AttachScope) -> bool {
-    match scope {
-        AttachScope::Unrestricted => true,
-        AttachScope::Roots(roots) => roots.iter().any(|root| {
+    let within = |roots: &[PathBuf]| {
+        roots.iter().any(|root| {
             std::fs::canonicalize(root)
                 .map(|root| resolved.starts_with(root))
                 .unwrap_or(false)
-        }),
+        })
+    };
+    match scope {
+        AttachScope::Unrestricted => true,
+        AttachScope::Roots(roots) => within(roots),
+        AttachScope::RootsAround { roots, closed, own } => {
+            within(roots) && !closed_to(resolved, closed, own.as_deref())
+        }
     }
+}
+
+/// Whether a resolved path lies in `closed` and outside `own`, or cannot be
+/// placed because `closed` does not resolve.
+///
+/// `own` is not resolved below `closed`. A link in its place would otherwise
+/// make another user's folder this user's own.
+fn closed_to(resolved: &Path, closed: &Path, own: Option<&Path>) -> bool {
+    let Ok(real) = std::fs::canonicalize(closed) else {
+        return true;
+    };
+    let own = own.and_then(|own| own.strip_prefix(closed).ok());
+    resolved.starts_with(&real) && !own.is_some_and(|own| resolved.starts_with(real.join(own)))
 }
 
 /// Decode an image and turn it the way its EXIF orientation says, so a phone

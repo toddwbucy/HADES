@@ -11,12 +11,13 @@ use anyhow::{Context, Result};
 
 use hades_core::config::HadesConfig;
 use hades_core::db::ArangoPool;
+use hades_core::db::vector_rank::Ranking;
 use hades_core::dispatch::{self, DaemonCommand};
 
 use super::output::{self, OutputFormat};
 
 /// `hades db query TEXT [--limit N] [--collection C] [--hybrid] [--structural]
-/// [--figure-limit N] [--format F]`
+/// [--figure-limit N] [--exact] [--format F]`
 #[allow(clippy::too_many_arguments)]
 pub async fn run_query(
     config: &HadesConfig,
@@ -26,6 +27,7 @@ pub async fn run_query(
     hybrid: bool,
     structural: bool,
     figure_limit: u32,
+    exact: bool,
     format: &str,
 ) -> Result<()> {
     let fmt = OutputFormat::parse(format)?;
@@ -57,6 +59,7 @@ pub async fn run_query(
             // Range-checked by the shared handler, so the CLI refuses an
             // out-of-range value with the same error the daemon and MCP give.
             figure_limit: Some(figure_limit),
+            ranking: if exact { Ranking::Exact } else { Ranking::Auto },
         },
     )
     .await?;

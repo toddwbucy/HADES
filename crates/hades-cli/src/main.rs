@@ -21,6 +21,7 @@ use commands::{
     smell::SmellCmd,
     task::TaskCmd,
     tools::ToolsCmd,
+    user::UserCmd,
 };
 
 /// HADES — AI model interface for semantic search over academic papers,
@@ -208,6 +209,13 @@ enum Commands {
     #[command(subcommand)]
     Tools(ToolsCmd),
 
+    /// Set up and manage the users of the MCP endpoint, as root on its host.
+    ///
+    /// Each user gets one ArangoDB account, one private database and one entry
+    /// in the clients file. Not a daemon command: no socket reaches it.
+    #[command(subcommand)]
+    User(UserCmd),
+
     /// Start the HADES daemon (Unix socket query server, optional LAN MCP endpoint).
     Daemon {
         /// Socket path (default: /run/hades/hades.sock).
@@ -239,8 +247,8 @@ enum Commands {
         #[arg(long, env = "HADES_MCP_USERS_DIR", requires = "mcp_bind")]
         mcp_users_dir: Option<std::path::PathBuf>,
 
-        /// Refuse to start while any client in the clients file has no
-        /// `arango_user`.
+        /// Refuse to start while any client in the clients file has neither an
+        /// `arango_user` nor an `agent_of`.
         // s34: BoolishValueParser so the environment form is declared: y, yes,
         // t, true, on, 1 or n, no, f, false, off, 0, in any case, and anything
         // else stops startup.
@@ -251,6 +259,16 @@ enum Commands {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         mcp_require_accounts: bool,
+
+        /// Refuse a client that presents no certificate, in the TLS handshake, and
+        /// refuse to start while any client in the clients file lists no `cert_sha256`.
+        #[arg(
+            long,
+            env = "HADES_MCP_REQUIRE_CLIENT_CERTS",
+            requires = "mcp_bind",
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        mcp_require_client_certs: bool,
 
         /// Retired in s11 for --mcp-clients-file. Kept only so that giving it
         /// stops startup with a message naming the replacement.
@@ -297,16 +315,66 @@ enum Commands {
         ///
         /// `db_figure` reads a stored figure's source file off the daemon's
         /// filesystem, so only files that canonicalize to somewhere inside one
-        /// of these are served. Defaults to the `--mcp-ingest-root` list. With
-        /// neither given, the endpoint serves no picture. A database ingested
-        /// from a folder outside these still lists its figures, but
-        /// `db_figure` refuses them with `outside_attach_root`.
+        /// of these are served. Defaults to the `--mcp-ingest-root` list. A client
+        /// with its own part of `--mcp-user-files-dir` also gets the pictures in
+        /// that part. With neither root given, the endpoint serves no other
+        /// picture. A database ingested from a folder outside these still lists
+        /// its figures, but `db_figure` refuses them with `outside_attach_root`.
         #[arg(
             long = "mcp-attach-root",
             env = "HADES_MCP_ATTACH_ROOTS",
             value_delimiter = ','
         )]
         mcp_attach_roots: Vec<std::path::PathBuf>,
+
+        /// Folder in which the MCP endpoint keeps the files that users upload.
+        ///
+        /// Each client with an `arango_user` and a `default_db` has its own part
+        /// of it, and `db_figure` shows it the pictures there. An absolute path to
+        /// an existing folder of the daemon's user, mode 0700, that overlaps no
+        /// `--mcp-ingest-root` and no `--mcp-attach-root`. Default: none, and then
+        /// no file is kept.
+        #[arg(
+            long,
+            env = "HADES_MCP_USER_FILES_DIR",
+            requires = "mcp_bind",
+            value_name = "DIR"
+        )]
+        mcp_user_files_dir: Option<std::path::PathBuf>,
+
+        /// Largest file that is kept, in MiB, at most 512.
+        #[arg(
+            long,
+            env = "HADES_MCP_USER_FILE_MAX_MIB",
+            requires = "mcp_user_files_dir",
+            value_name = "MIB",
+            default_value_t = hades_core::home::files::DEFAULT_MAX_FILE_MIB,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        mcp_user_file_max_mib: u64,
+
+        /// The most that one user's kept files hold together, in MiB.
+        #[arg(
+            long,
+            env = "HADES_MCP_USER_FILES_MAX_MIB",
+            requires = "mcp_user_files_dir",
+            value_name = "MIB",
+            default_value_t = hades_core::home::files::DEFAULT_MAX_USER_MIB,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        mcp_user_files_max_mib: u64,
+
+        /// What an upload leaves free on the disk of that folder, in MiB. 0 turns
+        /// the reserve off.
+        #[arg(
+            long,
+            env = "HADES_MCP_USER_FILES_RESERVE_MIB",
+            requires = "mcp_user_files_dir",
+            value_name = "MIB",
+            default_value_t = hades_core::home::files::DEFAULT_RESERVE_MIB
+        )]
+        mcp_user_files_reserve_mib: u64,
+
         /// Permit guided-reading proposals while denying direct MCP graph/ingest writes.
         #[arg(long, requires = "mcp_bind")]
         mcp_guided_reading: bool,
@@ -395,6 +463,79 @@ impl Cli {
         }
         Ok(())
     }
+}
+
+/// The socket path and the MCP options that a parsed `daemon` command asks for.
+/// Apart from the match arm in `run` so that a test can hold each security flag
+/// to the field it sets (g9): two of them are bools side by side, and crossing
+/// them compiles.
+fn daemon_options(
+    command: Commands,
+) -> anyhow::Result<(Option<String>, Option<commands::daemon::McpOptions>)> {
+    let Commands::Daemon {
+        socket,
+        mcp_bind,
+        mcp_clients_file,
+        mcp_tls_cert,
+        mcp_tls_key,
+        mcp_users_dir,
+        mcp_require_accounts,
+        mcp_require_client_certs,
+        mcp_token_file,
+        mcp_dbs,
+        mcp_db_prefixes,
+        mcp_ingest_roots,
+        mcp_attach_roots,
+        mcp_user_files_dir,
+        mcp_user_file_max_mib,
+        mcp_user_files_max_mib,
+        mcp_user_files_reserve_mib,
+        mcp_guided_reading,
+        mcp_allowed_origins,
+    } = command
+    else {
+        anyhow::bail!("not the daemon command");
+    };
+    let on = commands::daemon::check_mcp_flags(
+        mcp_bind.as_deref(),
+        mcp_clients_file.as_deref(),
+        mcp_tls_cert.as_deref(),
+        mcp_tls_key.as_deref(),
+        mcp_token_file.as_deref(),
+    )?;
+    let user_files = mcp_user_files_dir
+        .map(|dir| {
+            let limits = commands::mcp_user_files::limits(
+                mcp_user_file_max_mib,
+                mcp_user_files_max_mib,
+                mcp_user_files_reserve_mib,
+            )?;
+            anyhow::Ok(commands::mcp_user_files::UserFilesOptions { dir, limits })
+        })
+        .transpose()?;
+    let mcp = match (on, mcp_bind, mcp_clients_file, mcp_tls_cert, mcp_tls_key) {
+        (true, Some(bind), Some(clients_file), Some(tls_cert), Some(tls_key)) => {
+            Some(commands::daemon::McpOptions {
+                guided_reading: mcp_guided_reading,
+                bind,
+                clients_file,
+                tls_cert,
+                tls_key,
+                users_dir: mcp_users_dir,
+                require_accounts: mcp_require_accounts,
+                require_client_certs: mcp_require_client_certs,
+                extra_dbs: mcp_dbs,
+                provision_db_prefixes: mcp_db_prefixes,
+                provision_ingest_roots: mcp_ingest_roots,
+                attach_roots: mcp_attach_roots,
+                user_files,
+                allowed_origins: mcp_allowed_origins,
+            })
+        }
+        // check_mcp_flags returned false, or refused every other mix.
+        _ => None,
+    };
+    Ok((socket, mcp))
 }
 
 /// Process entry. Errors that carry a proxy code (s12b) are reported with it;
@@ -802,50 +943,17 @@ fn run() -> anyhow::Result<()> {
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::schema::run_apply(&config, &file, dry_run, force))
         }
-        Commands::Daemon {
-            socket,
-            mcp_bind,
-            mcp_clients_file,
-            mcp_tls_cert,
-            mcp_tls_key,
-            mcp_users_dir,
-            mcp_require_accounts,
-            mcp_token_file,
-            mcp_dbs,
-            mcp_db_prefixes,
-            mcp_ingest_roots,
-            mcp_attach_roots,
-            mcp_guided_reading,
-            mcp_allowed_origins,
-        } => {
+        // `--db` only as it was typed: HADES_DATABASE sits in `config`, and it
+        // must not name the database that a new user gets (s35).
+        Commands::User(command) => {
             init_tracing();
-            let on = commands::daemon::check_mcp_flags(
-                mcp_bind.as_deref(),
-                mcp_clients_file.as_deref(),
-                mcp_tls_cert.as_deref(),
-                mcp_tls_key.as_deref(),
-                mcp_token_file.as_deref(),
-            )?;
-            let mcp = match (on, mcp_bind, mcp_clients_file, mcp_tls_cert, mcp_tls_key) {
-                (true, Some(bind), Some(clients_file), Some(tls_cert), Some(tls_key)) => {
-                    Some(commands::daemon::McpOptions {
-                        guided_reading: mcp_guided_reading,
-                        bind,
-                        clients_file,
-                        tls_cert,
-                        tls_key,
-                        users_dir: mcp_users_dir,
-                        require_accounts: mcp_require_accounts,
-                        extra_dbs: mcp_dbs,
-                        provision_db_prefixes: mcp_db_prefixes,
-                        provision_ingest_roots: mcp_ingest_roots,
-                        attach_roots: mcp_attach_roots,
-                        allowed_origins: mcp_allowed_origins,
-                    })
-                }
-                // check_mcp_flags returned false, or refused every other mix.
-                _ => None,
-            };
+            let rt = tokio::runtime::Runtime::new()?;
+            let database = cli.database.as_deref();
+            rt.block_on(commands::user::run(&config, command, database, &format))
+        }
+        command @ Commands::Daemon { .. } => {
+            init_tracing();
+            let (socket, mcp) = daemon_options(command)?;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::daemon::run(&config, socket.as_deref(), mcp))
         }
@@ -858,6 +966,7 @@ fn run() -> anyhow::Result<()> {
             structural,
             rerank,
             figure_limit,
+            exact,
             ..
         }) => {
             if rerank {
@@ -877,6 +986,7 @@ fn run() -> anyhow::Result<()> {
                 hybrid,
                 structural,
                 figure_limit,
+                exact,
                 &format,
             ))
         }
@@ -1001,6 +1111,23 @@ fn run() -> anyhow::Result<()> {
                 &format,
             ))
         }
+        Commands::Db(commands::db::DbCmd::IndexVerify {
+            collection,
+            probes,
+            limit,
+            min_overlap,
+        }) => {
+            init_tracing();
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(commands::db_read::run_index_verify(
+                &config,
+                collection.as_deref(),
+                probes,
+                limit,
+                min_overlap,
+                &format,
+            ))
+        }
         Commands::Db(commands::db::DbCmd::Databases {}) => {
             init_tracing();
             let rt = tokio::runtime::Runtime::new()?;
@@ -1084,18 +1211,13 @@ fn run() -> anyhow::Result<()> {
                 force,
             ))
         }
-        Commands::Db(commands::db::DbCmd::CreateIndex {
-            collection,
-            dimension,
-            metric,
-        }) => {
+        Commands::Db(commands::db::DbCmd::CreateIndex { collection, force }) => {
             init_tracing();
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::db_write::run_create_index(
                 &config,
                 collection.as_deref(),
-                dimension,
-                metric.as_deref(),
+                force,
             ))
         }
         // ── Native DB graph commands ──────────────────────────────────
@@ -1588,6 +1710,131 @@ mod format_contract_tests {
         }
     }
 
+    /// g13 step 2: the folder needs the endpoint, the limits need the folder, and
+    /// each value reaches its own field.
+    #[test]
+    fn the_user_file_settings_need_the_folder() {
+        const MIB: u64 = 1024 * 1024;
+        let base = [
+            "hades",
+            "daemon",
+            "--mcp-bind",
+            "127.0.0.1:10443",
+            "--mcp-clients-file",
+            "/c",
+            "--mcp-tls-cert",
+            "/crt",
+            "--mcp-tls-key",
+            "/key",
+        ];
+        let folder = ["--mcp-user-files-dir", "/var/lib/hades/user-files"];
+        let options = |more: &[&str]| {
+            let cli = Cli::try_parse_from([&base[..], more].concat())?;
+            let (_, mcp) = daemon_options(cli.command)?;
+            anyhow::Ok(mcp.expect("the endpoint is on").user_files)
+        };
+
+        assert_eq!(options(&[]).unwrap(), None);
+        let set = options(&folder).unwrap().unwrap();
+        assert_eq!(set.dir, PathBuf::from("/var/lib/hades/user-files"));
+        let of = |limits: hades_core::home::files::FileLimits| {
+            [limits.max_file, limits.max_user, limits.reserve].map(|bytes| bytes / MIB)
+        };
+        assert_eq!(of(set.limits), [256, 20_480, 10_240]);
+        let named = [
+            &folder[..],
+            &["--mcp-user-file-max-mib", "1"],
+            &["--mcp-user-files-max-mib", "2"],
+            &["--mcp-user-files-reserve-mib", "0"],
+        ]
+        .concat();
+        assert_eq!(of(options(&named).unwrap().unwrap().limits), [1, 2, 0]);
+
+        assert!(Cli::try_parse_from([&["hades", "daemon"][..], &folder].concat()).is_err());
+        for flag in [
+            "--mcp-user-file-max-mib",
+            "--mcp-user-files-max-mib",
+            "--mcp-user-files-reserve-mib",
+        ] {
+            let said = options(&[flag, "5"]).unwrap_err().to_string();
+            assert!(said.contains("--mcp-user-files-dir"), "{flag}: {said}");
+            let zero = options(&[&folder[..], &[flag, "0"]].concat());
+            assert_eq!(zero.is_ok(), flag == "--mcp-user-files-reserve-mib");
+        }
+        let said = options(&[&folder[..], &["--mcp-user-file-max-mib", "513"]].concat())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            said.starts_with("--mcp-user-file-max-mib is at most 512"),
+            "{said}"
+        );
+    }
+
+    /// g13 step 2: their environment names, read off the clap definition as above.
+    #[test]
+    fn the_user_file_settings_have_their_environment_names() {
+        let command = Cli::command();
+        let daemon = command.find_subcommand("daemon").unwrap();
+        for (long, env) in [
+            ("mcp-user-files-dir", "HADES_MCP_USER_FILES_DIR"),
+            ("mcp-user-file-max-mib", "HADES_MCP_USER_FILE_MAX_MIB"),
+            ("mcp-user-files-max-mib", "HADES_MCP_USER_FILES_MAX_MIB"),
+            (
+                "mcp-user-files-reserve-mib",
+                "HADES_MCP_USER_FILES_RESERVE_MIB",
+            ),
+        ] {
+            let arg = daemon
+                .get_arguments()
+                .find(|a| a.get_long() == Some(long))
+                .unwrap_or_else(|| panic!("no --{long}"));
+            assert_eq!(arg.get_env().and_then(|e| e.to_str()), Some(env), "{long}");
+        }
+    }
+
+    /// g9: the flag parses, and means nothing without the endpoint.
+    #[test]
+    fn the_client_cert_flag_parses_and_needs_the_endpoint() {
+        let cli = Cli::try_parse_from([
+            "hades",
+            "daemon",
+            "--mcp-bind",
+            "127.0.0.1:10443",
+            "--mcp-clients-file",
+            "/c",
+            "--mcp-tls-cert",
+            "/crt",
+            "--mcp-tls-key",
+            "/key",
+            "--mcp-require-client-certs",
+        ])
+        .unwrap();
+        let Commands::Daemon {
+            mcp_require_client_certs,
+            ..
+        } = cli.command
+        else {
+            panic!("not the daemon command");
+        };
+        assert!(mcp_require_client_certs);
+        assert!(Cli::try_parse_from(["hades", "daemon", "--mcp-require-client-certs"]).is_err());
+    }
+
+    /// g9: its environment form, read off the clap definition as above.
+    #[test]
+    fn the_client_cert_flag_has_its_environment_name() {
+        let command = Cli::command();
+        let daemon = command.find_subcommand("daemon").unwrap();
+        let arg = daemon
+            .get_arguments()
+            .find(|a| a.get_long() == Some("mcp-require-client-certs"))
+            .expect("no --mcp-require-client-certs");
+        assert_eq!(
+            arg.get_env().and_then(|e| e.to_str()),
+            Some("HADES_MCP_REQUIRE_CLIENT_CERTS")
+        );
+    }
+
     #[test]
     fn export_help_states_its_jsonl_default() {
         let error = Cli::try_parse_from(["hades", "db", "export", "--help"])
@@ -1663,6 +1910,68 @@ mod format_contract_tests {
     }
 }
 
+/// `db index-verify` refuses an argument out of bounds by name, before a client
+/// exists (s32).
+#[cfg(test)]
+mod index_verify_parse_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from([&["hades", "db", "index-verify"], args].concat())
+    }
+
+    /// Every one of `bad` is refused with a message that holds `bounds`.
+    fn refused(flag: &str, bad: &[&str], bounds: [&str; 2]) {
+        for value in bad {
+            let Err(error) = parse(&[flag, value]) else {
+                panic!("{flag} {value} was accepted");
+            };
+            let message = error.to_string();
+            assert!(bounds.iter().all(|b| message.contains(b)), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_defaults_are_the_documented_ones() {
+        let Commands::Db(commands::db::DbCmd::IndexVerify {
+            collection,
+            probes,
+            limit,
+            min_overlap,
+        }) = parse(&[]).unwrap().command
+        else {
+            panic!("not index-verify");
+        };
+        assert_eq!((collection, probes, limit), (None, 20, 10));
+        assert_eq!(min_overlap, 0.95);
+    }
+
+    #[test]
+    fn probes_are_held_to_200() {
+        refused("--probes", &["0", "201", "-1"], ["1..", "200"]);
+        for good in ["1", "200"] {
+            parse(&["--probes", good]).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_limit_is_held_to_what_a_search_allows() {
+        refused("--limit", &["0", "1001", "-1"], ["1..", "1000"]);
+        for good in ["1", "1000"] {
+            parse(&["--limit", good]).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_overlap_is_held_to_a_share() {
+        let bad = ["-0.1", "1.01", "NaN", "inf", "most"];
+        refused("--min-overlap", &bad, ["0.0", "1.0"]);
+        for good in ["0", "0.0", "1", "1.0"] {
+            parse(&["--min-overlap", good]).unwrap();
+        }
+    }
+}
+
 #[cfg(test)]
 mod db_setup_parse_tests {
     use super::*;
@@ -1704,5 +2013,242 @@ mod db_setup_parse_tests {
             panic!("expected db setup run");
         };
         assert_eq!(args.database, "managed");
+    }
+}
+
+#[cfg(test)]
+mod user_parse_tests {
+    use super::*;
+
+    const PATHS: [&str; 4] = ["--clients-file", "/c", "--users-dir", "/u"];
+
+    #[test]
+    fn user_add_takes_its_database_from_the_global_flag() {
+        let args = [
+            &[
+                "hades",
+                "user",
+                "add",
+                "laptop",
+                "--db",
+                "laptop_kb",
+                "--token-file",
+                "/t",
+            ][..],
+            &PATHS[..],
+        ]
+        .concat();
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert_eq!(cli.database.as_deref(), Some("laptop_kb"));
+        let Commands::User(UserCmd::Add(add)) = cli.command else {
+            panic!("expected user add");
+        };
+        assert_eq!(add.name, "laptop");
+        assert_eq!(add.tier, commands::mcp_clients::ClientTier::Read);
+        assert_eq!(add.common.service_account, "hades");
+        assert_eq!(
+            add.common.arango_socket,
+            std::path::Path::new("/run/arangodb3/arangodb.sock")
+        );
+    }
+
+    #[test]
+    fn a_typed_root_password_never_prints() {
+        let args = [
+            &[
+                "hades",
+                "user",
+                "add",
+                "laptop",
+                "--token-file",
+                "/t",
+                "--root-password",
+                "typed-s3cret",
+            ][..],
+            &PATHS[..],
+        ]
+        .concat();
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(!format!("{:?}", cli.command).contains("typed-s3cret"));
+    }
+
+    /// `user` with `args`, and the paths that every subcommand needs.
+    fn parse_user(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from([&["hades", "user"][..], args, &PATHS[..]].concat())
+    }
+
+    #[test]
+    fn user_add_takes_a_token_file_or_an_identity_folder_and_not_both() {
+        use clap::error::ErrorKind;
+        let with = |more: &[&str]| {
+            parse_user(&[&["add", "laptop", "--db", "laptop_kb"][..], more].concat())
+        };
+        for (more, kind) in [
+            (&[][..], ErrorKind::MissingRequiredArgument),
+            (
+                &["--identity-dir", "/d", "--token-file", "/t"],
+                ErrorKind::ArgumentConflict,
+            ),
+        ] {
+            let e = with(more).err().expect("a usage error");
+            assert_eq!(e.kind(), kind, "{e}");
+        }
+        let cli = with(&["--identity-dir", "/d", "--endpoint-cert", "/e"]).unwrap();
+        let Commands::User(UserCmd::Add(args)) = cli.command else {
+            panic!("expected user add");
+        };
+        let path = std::path::Path::new;
+        assert_eq!(args.identity_dir.as_deref(), Some(path("/d")));
+        assert_eq!(args.common.endpoint_cert.as_deref(), Some(path("/e")));
+        assert_eq!(args.token_file, None);
+    }
+
+    #[test]
+    fn user_transfer_needs_the_token_file_of_a_new_user_and_only_then() {
+        let transfer = ["transfer", "--db", "laptop_kb", "--to", "desk"];
+        let with = |more: &[&str]| parse_user(&[&transfer[..], more].concat());
+        for more in [
+            &["--new"][..],
+            &["--token-file", "/t"],
+            &["--tier", "provision"],
+        ] {
+            let e = with(more).err().expect("a usage error");
+            assert_eq!(
+                e.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{e}"
+            );
+        }
+        let cli = with(&["--new", "--token-file", "/t"]).unwrap();
+        assert_eq!(cli.database.as_deref(), Some("laptop_kb"));
+        let Commands::User(UserCmd::Transfer(args)) = cli.command else {
+            panic!("expected user transfer");
+        };
+        assert!(args.new && args.to == "desk");
+        assert_eq!(args.tier, commands::mcp_clients::ClientTier::Read);
+        with(&[]).unwrap();
+    }
+
+    #[test]
+    fn user_remove_takes_force_as_a_short_flag() {
+        for (flags, forced) in [(&["-y"][..], true), (&["--force"], true), (&[], false)] {
+            let cli = parse_user(&[&["remove", "laptop"][..], flags].concat()).unwrap();
+            let Commands::User(UserCmd::Remove(args)) = cli.command else {
+                panic!("expected user remove");
+            };
+            assert_eq!((args.name.as_str(), args.force), ("laptop", forced));
+        }
+    }
+
+    #[test]
+    fn user_rotate_needs_at_least_one_thing_to_rotate() {
+        let e = parse_user(&["rotate", "laptop"]).err().expect("an error");
+        assert_eq!(
+            e.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{e}"
+        );
+        // A new token of its own beside a new pair would be two answers to one
+        // question (g9).
+        let both = ["--identity-dir", "/d", "--token-file", "/t"];
+        let e = parse_user(&[&["rotate", "laptop"][..], &both].concat());
+        let e = e.err().expect("a usage error");
+        assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict, "{e}");
+        for (flags, password, token, identity) in [
+            (&["--password"][..], true, false, false),
+            (&["--token-file", "/t"], false, true, false),
+            (&["--password", "--token-file", "/t"], true, true, false),
+            (&["--identity-dir", "/d"], false, false, true),
+            (&["--password", "--identity-dir", "/d"], true, false, true),
+        ] {
+            let cli = parse_user(&[&["rotate", "laptop"][..], flags].concat()).unwrap();
+            let Commands::User(UserCmd::Rotate(args)) = cli.command else {
+                panic!("expected user rotate");
+            };
+            assert_eq!(args.name, "laptop");
+            assert_eq!(
+                (
+                    args.password,
+                    args.token_file.is_some(),
+                    args.identity_dir.is_some()
+                ),
+                (password, token, identity)
+            );
+        }
+    }
+
+    #[test]
+    fn user_agent_add_and_remove_parse() {
+        use clap::error::ErrorKind;
+        use commands::user_agent::AgentCmd;
+        let add = ["agent", "add", "reader", "--of", "laptop"];
+        for (flags, token, identity) in [
+            (["--token-file", "/t"], true, false),
+            (["--identity-dir", "/d"], false, true),
+        ] {
+            let cli = parse_user(&[&add[..], &flags[..]].concat()).unwrap();
+            let Commands::User(UserCmd::Agent(AgentCmd::Add(args))) = cli.command else {
+                panic!("expected user agent add");
+            };
+            assert_eq!((args.name.as_str(), args.of.as_str()), ("reader", "laptop"));
+            assert_eq!(
+                (args.token_file.is_some(), args.identity_dir.is_some()),
+                (token, identity)
+            );
+        }
+        let both = ["--token-file", "/t", "--identity-dir", "/d"];
+        for (more, kind) in [
+            (&[][..], ErrorKind::MissingRequiredArgument),
+            (&both[..], ErrorKind::ArgumentConflict),
+        ] {
+            let refused = parse_user(&[&add[..], more].concat()).err().unwrap();
+            assert_eq!(refused.kind(), kind);
+        }
+        let without_user = parse_user(&["agent", "add", "reader", "--token-file", "/t"]);
+        let kind = without_user.err().unwrap().kind();
+        assert_eq!(kind, ErrorKind::MissingRequiredArgument);
+
+        let cli = parse_user(&["agent", "remove", "reader"]).unwrap();
+        let Commands::User(UserCmd::Agent(AgentCmd::Remove(args))) = cli.command else {
+            panic!("expected user agent remove");
+        };
+        assert_eq!(args.name, "reader");
+    }
+
+    #[test]
+    fn user_list_takes_files_only() {
+        for (flags, files_only) in [(&["list"][..], false), (&["list", "--files-only"], true)] {
+            let cli = parse_user(flags).unwrap();
+            let Commands::User(UserCmd::List(args)) = cli.command else {
+                panic!("expected user list");
+            };
+            assert_eq!(args.files_only, files_only);
+        }
+    }
+
+    /// Read off the clap definition, because setting a variable here would race
+    /// other tests.
+    #[test]
+    fn the_user_flags_have_their_environment_names() {
+        use clap::CommandFactory;
+        let command = Cli::command();
+        let add = command
+            .find_subcommand("user")
+            .and_then(|user| user.find_subcommand("add"))
+            .unwrap();
+        for (long, env) in [
+            ("clients-file", Some("HADES_MCP_CLIENTS_FILE")),
+            ("users-dir", Some("HADES_MCP_USERS_DIR")),
+            // The one that the daemon reads its own certificate from.
+            ("endpoint-cert", Some("HADES_MCP_TLS_CERT")),
+            ("root-password", None),
+            ("root-password-file", None),
+        ] {
+            let arg = add
+                .get_arguments()
+                .find(|a| a.get_long() == Some(long))
+                .unwrap_or_else(|| panic!("no --{long}"));
+            assert_eq!(arg.get_env().and_then(|e| e.to_str()), env, "{long}");
+        }
     }
 }

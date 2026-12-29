@@ -1,5 +1,4 @@
 //! Human-guided reading: source archives, revisioned drafts, and atomic acceptance.
-pub mod chat;
 mod model;
 use crate::{
     config::HadesConfig,
@@ -22,7 +21,7 @@ fn hash(bytes: &[u8]) -> String {
 }
 // ArangoDB can return integral doubles as JSON integers. Normalize that spelling
 // before hashing so page-edge figure coordinates do not invalidate an export.
-fn record_hash(value: &Value) -> String {
+pub(crate) fn record_hash(value: &Value) -> String {
     fn normalize(value: &mut Value) {
         match value {
             Value::Array(items) => items.iter_mut().for_each(normalize),
@@ -422,7 +421,7 @@ pub async fn mutate(pool: &ArangoPool, p: Mutation, agent: bool) -> Result<Value
         if let Action::Accept{id,..}=&p.action && s.proposals[id].draft.from.is_none() {s.outline_order.push(id.clone());}
         for mut value in writes {
             let is_edge=value.get("_from").is_some();
-            if is_edge {for field in ["_from","_to"]{let endpoint=value[field].as_str().unwrap();client.get(&format!("document/{endpoint}")).await?;}}
+            if is_edge {for field in ["_from","_to"]{let endpoint=value[field].as_str().unwrap();client.get(&crate::db::segment::document_id_path(endpoint)?).await?;}}
             value["_hades"]=json!({"basis":"authored","source":"guided-reading","session":s.id,"reviewer":p.actor,"request_id":p.request_id});
             let collection=if is_edge{&edges}else{&nodes};
             client.post(&format!("document/{collection}"),&value).await?;

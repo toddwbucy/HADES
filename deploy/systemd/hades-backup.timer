@@ -1,0 +1,12 @@
+# Runs hades-backup.service each night (s33). Install: see that file.
+
+[Unit]
+Description=Nightly HADES database backup
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+# A night the host was off is made up at the next boot (s33).
+Persistent=true
+
+[Install]
+WantedBy=timers.target

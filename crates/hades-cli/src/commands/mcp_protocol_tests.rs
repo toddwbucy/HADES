@@ -6,7 +6,12 @@
 
 use super::*;
 use crate::commands::mcp_accounts::AccountSet;
+use crate::commands::mcp_client_certs::ClientCertPolicy;
 use crate::commands::mcp_clients::{ClientSet, ClientTier};
+use crate::commands::mcp_tls::testing::{
+    ClientCert, Holds, Pair, Reply, client_cert, client_config, pair, roots, send_on, tls_connect,
+};
+use crate::commands::mcp_tls::{HANDSHAKE_TIMEOUT, TlsListener, load_tls};
 use axum::body::Body;
 use axum::http::{HeaderMap, Request as HttpRequest, Version};
 use hades_core::dispatch::DaemonResponse;
@@ -184,6 +189,39 @@ async fn post_as(
     body: &Value,
     extra_headers: &[(String, String)],
 ) -> (StatusCode, HeaderMap, Value) {
+    let (status, headers, bytes) =
+        post_bytes(router, authorization, None, body, extra_headers).await;
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&bytes)))
+    };
+    (status, headers, value)
+}
+
+/// The same request on a connection that proved `certificate`, or that
+/// presented none, as `serve_on` attaches that to every request (g9).
+async fn post_with(
+    router: &Router,
+    authorization: &str,
+    certificate: Option<CertFingerprint>,
+    body: &Value,
+    extra_headers: &[(String, String)],
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let fact = Some(PeerCertificate(certificate));
+    post_bytes(router, authorization, fact, body, extra_headers).await
+}
+
+/// The request behind [`post_as`] and [`post_with`], with the reply's body as
+/// it came. With no `fact` the request says nothing about its connection.
+async fn post_bytes(
+    router: &Router,
+    authorization: &str,
+    fact: Option<PeerCertificate>,
+    body: &Value,
+    extra_headers: &[(String, String)],
+) -> (StatusCode, HeaderMap, Vec<u8>) {
     let mut request = HttpRequest::builder()
         .method("POST")
         .uri("/mcp")
@@ -194,24 +232,18 @@ async fn post_as(
     for (name, value) in extra_headers {
         request = request.header(name.as_str(), value.as_str());
     }
-    let response = router
-        .clone()
-        .oneshot(request.body(Body::from(body.to_string())).unwrap())
-        .await
-        .unwrap();
+    let mut request = request.body(Body::from(body.to_string())).unwrap();
+    if let Some(fact) = fact {
+        request.extensions_mut().insert(ConnectInfo(fact));
+    }
+    let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = http_body_util::BodyExt::collect(response.into_body())
         .await
         .unwrap()
         .to_bytes();
-    let value = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes)
-            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&bytes)))
-    };
-    (status, headers, value)
+    (status, headers, bytes.to_vec())
 }
 
 /// A modern `tools/call` with every header and `_meta` field in agreement.
@@ -396,7 +428,10 @@ async fn every_agent_facing_text_reads_as_a_catalog_not_directions() {
         }
         descriptions(&value["result"]["tools"], &mut texts);
     }
-    assert!(texts.len() > 28, "found only {} texts", texts.len());
+    // 232 today. Of the workspace and the home map tools, the one with the fewest
+    // texts has three, so this fails when the texts of any of them are not
+    // collected (g8).
+    assert!(texts.len() > 229, "found only {} texts", texts.len());
     let offending: Vec<String> = texts
         .iter()
         .filter_map(|text| {
@@ -435,22 +470,26 @@ async fn the_instructions_name_the_refusals_that_pass() {
     }
 }
 
-#[test]
-fn the_new_refusals_read_as_a_catalog() {
+#[tokio::test]
+async fn the_new_refusals_read_as_a_catalog() {
     for text in [
         "database 'x' is not held for this client (held: alpha_kb)",
         "this client holds no database",
+        "this credential has no database of its own, and a reading call runs only against a \
+         named one: `db` was empty (served: alpha_kg), or name it with one of the \
+         provisionable prefixes: mcp_",
         // The home map (g13 step 1). Who reaches one, from `service.rs`.
         "the home map is held only for a client with its own database account, and this \
          connection has none",
-        "this client holds no database, so it holds no home map",
-        "the home map of this client is in its own database 'laptop_kb', and 'reader_kb' \
-         is not it",
+        "this client holds no database, so 'home.list' cannot run in 'reader_kb'",
+        "'home.list' runs only in this client's own database 'laptop_kb'; 'reader_kb' is not it",
         // Both calls, from `home/mod.rs`.
         "this database holds no home map collections. The schema file \
          config/schemas/home.yaml creates them, applied on the backend host",
         // `home_apply`, from `home/apply.rs` and `home/rules.rs`.
         "the map is at revision 4 and this batch was made against revision 3. \
+         Nothing was applied",
+        "at most 2 batches are applied at once, and no turn came free within 5 seconds. \
          Nothing was applied",
         "a batch holds at most 2000 ops and this one holds 2001",
         "the key is not 32 lowercase hex characters",
@@ -467,14 +506,64 @@ fn the_new_refusals_read_as_a_catalog() {
         "a folder cannot move into itself",
         "key 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is a folder",
         "folder 3f8a1c5e9b2d4760a1c3e5f7092b4d68 still holds present rows",
+        "parent 3f8a1c5e9b2d4760a1c3e5f7092b4d68 does not reach the home folder within \
+         4096 folders",
+        "the ways from the parents of this batch to the home folder pass more than \
+         524288 folders",
+        "the key of a parent holds at most 32 bytes",
         // `home_list`, from `home/list.rs`.
         "folder and path name the same thing and one call takes one of them",
         "kind is one of folder, file",
         "from bounds the date that date_field names, and this call names none",
         "the cursor is not one this operation returned",
         "home map row at path 'projects/notes.md'",
+        "a path holds at most 4096 bytes",
+        "the key of a folder holds at most 32 bytes",
+        "a name holds at most 255 bytes",
+        "an extension holds at most 379 bytes",
+        "a time holds at most 30 bytes",
+        "two walks below a folder are running, and no more than two run at once",
+        "the map changed each time this page was read",
+        "chosen is about files",
+        // `home_choose`, from `home/choose.rs` and `home/choice.rs` (g13 step 2).
+        "one call holds at most 100 choices and this one holds 101. Nothing was changed",
+        "one map holds at most 500 choices and this one would hold 501. Nothing was changed",
+        "one choice holds at most 16 patterns. Nothing was changed",
+        "a node is a row key of the home map, or root. Nothing was changed",
+        "node 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is set twice with one rule. Nothing was \
+         changed",
+        "the choices were changed as asked, and only the list of them could not be read: \
+         reading the choices of the home map",
+        "home_choices holds a row that home_choose does not write: root-include",
+        // `home_put`, from `home/put.rs` and `home/files.rs`.
+        hades_core::home::model::PUT_SHAPE,
+        "a file is named by its row key in the home map",
+        "a hash is 64 lowercase hex characters",
+        "an offset is where data starts, and this call has no data",
+        "a part holds 1 byte to 8388608 bytes",
+        "data is base64 with padding",
+        "the part ends after the size named",
+        "off: this endpoint keeps no copies of chosen files",
+        "too_large: one file holds at most 5 bytes here and this one holds 6",
+        "not_mapped: no file with key 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is in the home map",
+        "gone: file 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is gone from the home folder",
+        "not_chosen: no choice covers file 3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+        "not_taken: file 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is chosen and not uploaded (media)",
+        "changed: the map holds another size or time for file 3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+        "changed: the map's row of file 3f8a1c5e9b2d4760a1c3e5f7092b4d68 changed while the \
+         file was sent",
+        "out_of_order: this upload holds 5 bytes of file 3f8a1c5e9b2d4760a1c3e5f7092b4d68 \
+         and the part starts at 9",
+        "quota: this user's copies hold 5 bytes, and the most held for one user is 5",
+        "no_space: the backend's disk is at the reserve it keeps free",
+        "busy: another upload of this user is being written",
+        "unavailable: this user's folder on the backend is not usable",
     ] {
         assert!(directive_phrases(text).is_empty(), "{text}");
+    }
+    // Not copies: each of these comes back from the code that refuses (g8).
+    for text in workspace_refusals().await {
+        assert!(directive_phrases(&text).is_empty(), "{text}");
     }
 }
 
@@ -540,6 +629,170 @@ async fn home_apply_reaches_the_dispatcher_with_the_fixture_ops() {
     assert_eq!(dispatched_frame("home_apply", claimed).await, expected);
 }
 
+fn home_fixture(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+
+#[tokio::test]
+async fn home_list_passes_chosen_on() {
+    for chosen in [true, false] {
+        let frame = dispatched_frame("home_list", json!({"chosen": chosen})).await;
+        assert_eq!(frame["params"]["chosen"], json!(chosen));
+    }
+}
+
+#[tokio::test]
+async fn home_choose_reaches_the_dispatcher_with_the_fixture() {
+    let call = home_fixture(include_str!(
+        "../../../hades-core/testdata/home/choose_call.json"
+    ));
+    // The defaults filled in: no patterns, and both rules.
+    let mut params = call.clone();
+    params["set"][1]["patterns"] = json!([]);
+    params["remove"][0]["rule"] = Value::Null;
+    let expected = json!({"command": "home.choose", "params": params});
+    assert_eq!(dispatched_frame("home_choose", call).await, expected);
+
+    // With neither list it asks for the choices held.
+    let frame = dispatched_frame("home_choose", json!({})).await;
+    assert_eq!(frame["params"], json!({"set": [], "remove": []}));
+    let one = json!({"remove": [{"node": "root", "rule": "exclude"}]});
+    let frame = dispatched_frame("home_choose", one).await;
+    assert_eq!(frame["params"]["remove"][0]["rule"], "exclude");
+}
+
+/// A field that is dropped without a word would choose more than was asked for:
+/// `pattern` for `patterns` would choose a whole folder.
+#[tokio::test]
+async fn home_choose_refuses_a_field_it_does_not_know() {
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    for arguments in [
+        json!({"set": [{"node": "root", "rule": "include", "pattern": ["*.pdf"]}]}),
+        json!({"remove": [{"node": "root", "rules": "include"}]}),
+        json!({"sets": []}),
+        json!({"set": [{"node": "root", "rule": "maybe"}]}),
+        json!({"caller": "reader"}),
+    ] {
+        let value = call_tool(&router, 44, "home_choose", arguments).await;
+        assert_eq!(value["result"]["isError"], json!(true), "{value}");
+    }
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn home_put_reaches_the_dispatcher_with_the_fixture() {
+    let call = home_fixture(include_str!(
+        "../../../hades-core/testdata/home/put_call.json"
+    ));
+    let expected = json!({"command": "home.put", "params": call});
+    assert_eq!(dispatched_frame("home_put", call.clone()).await, expected);
+
+    // The question, with neither data nor offset.
+    let mut question = call.clone();
+    for field in ["data", "offset"] {
+        question.as_object_mut().unwrap().remove(field);
+    }
+    let frame = dispatched_frame("home_put", question).await;
+    assert_eq!(frame["params"]["data"], Value::Null);
+    assert_eq!(frame["params"]["offset"], Value::Null);
+
+    // The database goes to the pool lookup, and never into the frame.
+    let fake = ok_fake();
+    let mut named = call;
+    named["db"] = json!("laptop_kb");
+    call_tool(&router(fake.clone()), 45, "home_put", named).await;
+    let (db, _, frame) = &fake.calls()[0];
+    assert_eq!(db.named.as_deref(), Some("laptop_kb"));
+    assert_eq!(frame, &expected);
+}
+
+/// The library parses the arguments before the service sees them, and its error
+/// repeats a value of the wrong type (g13 step 2). In a `home_put` that can be a
+/// part of a file, so neither the answer nor the log may hold it.
+#[tokio::test]
+async fn a_malformed_home_put_never_comes_back_or_gets_logged() {
+    use hades_core::home::model::PUT_SHAPE;
+    const PART: &str = "c2VjcmV0IGZpbGUgdGV4dA==";
+
+    let lines = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || LogLines(sink.clone()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // With one subscriber alone, another test's thread could decide that a line
+    // is off.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    let good = home_fixture(include_str!(
+        "../../../hades-core/testdata/home/put_call.json"
+    ));
+    let with = |field: &str, value: Value| {
+        let mut call = good.clone();
+        call[field] = value;
+        call
+    };
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    let mut lacking = with("data", json!(PART));
+    lacking.as_object_mut().unwrap().remove("key");
+    for arguments in [
+        with("offset", json!(PART)),
+        with("size", json!(PART)),
+        with("db", json!([PART])),
+        with("data", json!([PART])),
+        with("data", json!({PART: PART})),
+        with(PART, json!("x")),
+        with("path", json!(PART)),
+        lacking,
+    ] {
+        let value = call_tool(&router, 46, "home_put", arguments).await;
+        assert_eq!(value["result"]["isError"], json!(true), "{value}");
+        let message = value["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(message.ends_with(PUT_SHAPE), "{message}");
+        assert!(!value.to_string().contains("c2Vjc"), "{value}");
+    }
+
+    // The library repeats arguments that are no object at all, and logs them.
+    for arguments in [json!(PART), json!([PART])] {
+        let body = modern_body(
+            47,
+            "tools/call",
+            json!({"name": "home_put", "arguments": arguments}),
+            meta("2026-07-28", "t"),
+        );
+        let headers = modern_headers("2026-07-28", "tools/call", Some("home_put"));
+        let (_, _, value) = post(&router, &body, &headers).await;
+        assert_eq!(value["id"], 47, "{value}");
+        assert_eq!(
+            value["error"],
+            json!({"code": -32602, "message": "the arguments of a call are a JSON object"})
+        );
+    }
+
+    assert!(fake.calls().is_empty(), "a malformed call was dispatched");
+    let logged = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+    assert!(!logged.is_empty(), "the log was not captured");
+    assert!(!logged.contains("c2Vjc"), "{logged}");
+}
+
+#[tokio::test]
+async fn an_upload_part_of_8_mib_fits_one_request() {
+    use base64::Engine as _;
+    let part = vec![7_u8; hades_core::home::files::PART_BYTES];
+    let data = base64::engine::general_purpose::STANDARD.encode(&part);
+    let mut call = home_fixture(include_str!(
+        "../../../hades-core/testdata/home/put_call.json"
+    ));
+    call["size"] = json!(part.len());
+    call["data"] = json!(data);
+    let frame = dispatched_frame("home_put", call).await;
+    assert_eq!(frame["params"]["data"].as_str().unwrap().len(), data.len());
+}
+
 #[test]
 fn the_directive_check_catches_a_planted_instruction() {
     let found = directive_phrases("Orient yourself. Call this first in a new session.");
@@ -566,7 +819,7 @@ async fn modern_tools_list_has_no_session_header() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_json_content_type(&headers);
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 28);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 40);
 }
 
 #[tokio::test]
@@ -581,7 +834,51 @@ async fn legacy_tools_list_without_session_succeeds() {
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 28);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 40);
+}
+
+/// The chat's one tool left with the chat (g9 step 2): it is not listed, and a
+/// client that still calls it is told the tool is unknown before any dispatch.
+#[tokio::test]
+async fn the_exchange_tool_is_gone() {
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    let body = modern_body(43, "tools/list", json!({}), meta("2026-07-28", "t"));
+    let (status, _, value) = post(
+        &router,
+        &body,
+        &modern_headers("2026-07-28", "tools/list", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let tools = value["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "reading_context"));
+    assert!(
+        tools
+            .iter()
+            .all(|t| t["name"] != "reading_exchange_context"),
+        "the removed tool is still listed"
+    );
+
+    let body = modern_body(
+        44,
+        "tools/call",
+        json!({"name": "reading_exchange_context", "arguments": {"exchange_id": "x"}}),
+        meta("2026-07-28", "t"),
+    );
+    let (_, _, value) = post(
+        &router,
+        &body,
+        &modern_headers("2026-07-28", "tools/call", Some("reading_exchange_context")),
+    )
+    .await;
+    assert_eq!(value["error"]["code"], json!(-32602), "{value}");
+    assert_eq!(
+        value["error"]["message"],
+        json!("tool not found"),
+        "{value}"
+    );
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
 }
 
 #[tokio::test]
@@ -603,6 +900,65 @@ async fn modern_orient_reaches_dispatcher_once_with_startup_policy() {
     .unwrap();
     assert_eq!(frame, &expected);
     assert!(frame.get("session").is_none(), "{frame}");
+}
+
+#[tokio::test]
+async fn db_query_forwards_auto_or_exact_and_refuses_another_ranking() {
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    for (arguments, ranking) in [
+        (json!({"text": "t"}), "auto"),
+        (json!({"text": "t", "ranking": "auto"}), "auto"),
+        (json!({"text": "t", "ranking": "exact"}), "exact"),
+    ] {
+        call_tool(&router, 4, "db_query", arguments).await;
+        let calls = fake.calls();
+        assert_eq!(calls.last().unwrap().2["params"]["ranking"], ranking);
+    }
+    let value = call_tool(
+        &router,
+        5,
+        "db_query",
+        json!({"text": "t", "ranking": "index"}),
+    )
+    .await;
+    assert_eq!(value["error"]["code"], json!(-32602), "{value}");
+    let message = value["error"]["message"].as_str().unwrap();
+    for held in ["`auto`", "`exact`"] {
+        assert!(message.contains(held), "{message}");
+    }
+    assert!(directive_phrases(message).is_empty(), "{message}");
+    assert_eq!(fake.calls().len(), 3, "a refused value is never dispatched");
+}
+
+/// What the catalog says of `ranking` is fixed by the s32 plan, word for word.
+#[tokio::test]
+async fn db_query_describes_its_ranking() {
+    let body = modern_body(43, "tools/list", json!({}), meta("2026-07-28", "t"));
+    let (_, _, value) = post(
+        &router(ok_fake()),
+        &body,
+        &modern_headers("2026-07-28", "tools/list", None),
+    )
+    .await;
+    let tools = value["result"]["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|t| t["name"] == "db_query").unwrap();
+    assert!(
+        tool["description"].as_str().unwrap().ends_with(
+            " Vectors are ranked through a vector index where the database has one, \
+             and by exact scan otherwise."
+        ),
+        "{tool}"
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["ranking"]["description"],
+        "How the stored vectors are ranked. `auto` (the default) goes through the \
+         collection's vector index where one is ready, and reads every stored vector \
+         where none is. `exact` reads every stored vector: slower, and refused above \
+         100,000 vectors. An index answer can miss a row that `exact` returns. \
+         `ranking` in the response names which ran (`index` or `exact`) and \
+         `ranking_reason` says why."
+    );
 }
 
 #[tokio::test]
@@ -729,6 +1085,36 @@ async fn reading_session_id_is_not_authority() {
     let mut found = Vec::new();
     paths_to(frame, "admin", "", &mut found);
     assert_eq!(found, vec!["params.session".to_string()], "{frame}");
+}
+
+#[tokio::test]
+async fn only_the_reading_tools_carry_the_flag() {
+    // g9 step 2. The flag comes from the parsed command, so the argument a
+    // caller adds under its name changes nothing.
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    let propose = json!({
+        "session": "s1",
+        "request_id": "r1",
+        "expected_revision": 0,
+        "actor": "test",
+        "action": {"action": "pins", "name": "context", "pins": []},
+        "no_endpoint_default": false,
+    });
+    for (id, name, arguments) in [
+        (96, "reading_context", json!({"no_endpoint_default": false})),
+        (97, "reading_propose", propose),
+        (98, "orient", json!({"no_endpoint_default": true})),
+        (99, "db_list", json!({})),
+    ] {
+        call_tool(&router, id, name, arguments).await;
+    }
+    let flags: Vec<bool> = fake
+        .calls()
+        .iter()
+        .map(|call| call.0.no_endpoint_default)
+        .collect();
+    assert_eq!(flags, [true, true, false, false]);
 }
 
 #[tokio::test]
@@ -1273,32 +1659,48 @@ async fn serve_loopback(
     (addr, shutdown, task)
 }
 
+/// A plain listener proves no certificate. Only tests serve one: `serve_app`
+/// always puts TLS in front (g9).
+impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for PeerCertificate {
+    fn connect_info(_: IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        Self(None)
+    }
+}
+
+/// A modern `orient` call as the bytes of one HTTP/1.1 request.
+fn raw_orient(id: u64, token: &str, extra_headers: &[(&str, &str)]) -> Vec<u8> {
+    let body = modern_body(
+        id,
+        "tools/call",
+        json!({"name": "orient", "arguments": {}}),
+        meta("2026-07-28", "t"),
+    )
+    .to_string();
+    let mut head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\n\
+         Content-Length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in modern_headers("2026-07-28", "tools/call", Some("orient")) {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    for (name, value) in extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    format!("{head}\r\n{body}").into_bytes()
+}
+
 /// A modern `orient` call written as raw HTTP/1.1 on its own connection, read
 /// to EOF. Returns the status code and the body, which is not parsed, because a
 /// cut-short call answers plain text.
 fn spawn_raw_call(addr: std::net::SocketAddr, id: u64) -> JoinHandle<(u16, String)> {
     tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let body = modern_body(
-            id,
-            "tools/call",
-            json!({"name": "orient", "arguments": {}}),
-            meta("2026-07-28", "t"),
-        )
-        .to_string();
-        let mut head = format!(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer tok\r\n\
-             Content-Type: application/json\r\n\
-             Accept: application/json, text/event-stream\r\n\
-             Content-Length: {}\r\nConnection: close\r\n",
-            body.len()
-        );
-        for (name, value) in modern_headers("2026-07-28", "tools/call", Some("orient")) {
-            head.push_str(&format!("{name}: {value}\r\n"));
-        }
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream
-            .write_all(format!("{head}\r\n{body}").as_bytes())
+            .write_all(&raw_orient(id, "tok", &[("Connection", "close")]))
             .await
             .unwrap();
         let mut raw = Vec::new();
@@ -1438,7 +1840,9 @@ fn two_client_router(fake: Arc<FakeDispatcher>) -> Router {
     build_router_with(
         fake,
         DispatchGate::new(DISPATCH_PERMITS),
-        Arc::new(ClientPolicies::new(set, &AccountSet::default(), &provisioned_policy()).unwrap()),
+        Arc::new(
+            ClientPolicies::new(set, &AccountSet::default(), &provisioned_policy(), None).unwrap(),
+        ),
         vec!["127.0.0.1".to_string(), "localhost".to_string()],
         Vec::new(),
         CancellationToken::new(),
@@ -1482,6 +1886,7 @@ async fn each_credential_carries_its_own_default_database() {
             named: None,
             client_default: Some("alpha_kg".into()),
             account: None,
+            no_endpoint_default: false,
         }
     );
     assert_eq!(
@@ -1490,6 +1895,7 @@ async fn each_credential_carries_its_own_default_database() {
             named: None,
             client_default: Some("beta_kg".into()),
             account: None,
+            no_endpoint_default: false,
         }
     );
     assert_eq!(
@@ -1498,6 +1904,7 @@ async fn each_credential_carries_its_own_default_database() {
             named: Some("other_kg".into()),
             client_default: Some("alpha_kg".into()),
             account: None,
+            no_endpoint_default: false,
         }
     );
 }
@@ -1523,7 +1930,8 @@ async fn a_call_is_held_to_its_accounts_database_through_the_real_router() {
     .with_account("alpha", "alpha")
     .with_default_db("alpha", "alpha_kb");
     let accounts = AccountSet::from_entries(&[("alpha", "alpha", "pw-alpha")]);
-    let clients = ClientPolicies::new(set, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+    let clients =
+        ClientPolicies::new(set, &accounts, &ConnectionPolicy::agent_only(), None).unwrap();
     let router = build_router(
         HadesConfig::with_database("endpoint_kb"),
         DispatchGate::new(DISPATCH_PERMITS),
@@ -1584,6 +1992,1168 @@ async fn an_unknown_credential_is_401_and_never_dispatched() {
     assert!(fake.calls().is_empty());
 }
 
+// ---------------------------------------------------------------------------
+// The workspace tools (g8)
+// ---------------------------------------------------------------------------
+
+/// A workspace id of the shape the store hands out.
+const WS: &str = "0123456789abcdef";
+
+/// `laptop` is a person who owns `database`, `reader` is its agent and `guest`
+/// has no account. They are read from a clients file and a password folder, as
+/// the daemon reads them, so no test runs on a client that no file can give.
+fn workspace_clients(database: &str) -> Arc<ClientPolicies> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let password = dir.path().join("laptop-login.password");
+    std::fs::write(&password, "pw-laptop-login\n").unwrap();
+    std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let entry = |name: &str, rest: &str| {
+        let hash: String = Sha256::digest(format!("{name}-token"))
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("  - name: {name}\n    tier: read\n    token_sha256: {hash}\n{rest}")
+    };
+    let account = format!("    arango_user: laptop-login\n    default_db: {database}\n");
+    let body = [
+        entry("laptop", &account),
+        entry("reader", "    agent_of: laptop\n"),
+        entry("guest", ""),
+    ]
+    .concat();
+    let file = dir.path().join("mcp-clients.yaml");
+    std::fs::write(&file, format!("clients:\n{body}")).unwrap();
+    let set = ClientSet::load(&file).unwrap();
+    let accounts = AccountSet::load(&set, Some(dir.path()), false).unwrap();
+    Arc::new(ClientPolicies::new(set, &accounts, &ConnectionPolicy::agent_only(), None).unwrap())
+}
+
+fn workspace_router(dispatcher: Arc<dyn Dispatcher>, clients: Arc<ClientPolicies>) -> Router {
+    build_router_with(
+        dispatcher,
+        DispatchGate::new(DISPATCH_PERMITS),
+        clients,
+        vec!["127.0.0.1".to_string()],
+        Vec::new(),
+        CancellationToken::new(),
+    )
+}
+
+/// `a` with the fields of `b` added.
+fn joined(a: &Value, b: &Value) -> Value {
+    let mut all = a.clone();
+    let fields = b.as_object().unwrap().clone();
+    all.as_object_mut().unwrap().extend(fields);
+    all
+}
+
+/// One call of a workspace tool, and the command it builds.
+struct WorkspaceCall {
+    tool: &'static str,
+    arguments: Value,
+    frame: Value,
+}
+
+/// A call of each workspace tool with every argument it takes but `db`. An
+/// argument has the name of its operation's field, so the operation is the
+/// arguments and the `op` tag.
+fn workspace_calls() -> Vec<WorkspaceCall> {
+    let entry = format!("{WS}-1");
+    let envelope = json!({"request_id": "r1", "label": "a-model"});
+    let on = |rest: Value| joined(&json!({"workspace": WS}), &rest);
+    [
+        ("workspace_list", "read", "list", json!({"discarded": true})),
+        (
+            "workspace_state",
+            "read",
+            "state",
+            on(json!({"kinds": ["pin", "note"], "removed": true, "after": 7, "limit": 20})),
+        ),
+        (
+            "workspace_history",
+            "read",
+            "history",
+            on(json!({"after": 8, "limit": 30})),
+        ),
+        (
+            "workspace_create",
+            "write",
+            "create",
+            json!({"name": "n", "purpose": "p"}),
+        ),
+        (
+            "workspace_rename",
+            "write",
+            "rename",
+            on(json!({"name": "m", "purpose": "q"})),
+        ),
+        (
+            "workspace_add",
+            "write",
+            "add",
+            on(json!({"entries": [
+                {"kind": "item", "target": "documents/a", "excerpt": "e"},
+                {"kind": "pin", "target": "documents/b", "note": "look"},
+                {"kind": "note", "text": "t", "on": entry},
+            ]})),
+        ),
+        (
+            "workspace_change",
+            "write",
+            "change",
+            on(
+                json!({"entry": entry, "revision": 3, "excerpt": "e", "note": "n",
+                "seen": false, "text": "t"}),
+            ),
+        ),
+        (
+            "workspace_remove",
+            "write",
+            "remove",
+            on(json!({"entry": entry, "revision": 4})),
+        ),
+        ("workspace_discard", "write", "discard", on(json!({}))),
+        ("workspace_restore", "write", "restore", on(json!({}))),
+        ("workspace_delete", "decide", "delete", on(json!({}))),
+    ]
+    .into_iter()
+    .map(|(tool, command, op, own)| {
+        let operation = joined(&json!({"op": op}), &own);
+        let (arguments, params) = if command == "read" {
+            (own, json!({"operation": operation}))
+        } else {
+            (
+                joined(&envelope, &own),
+                joined(&envelope, &json!({"operation": operation})),
+            )
+        };
+        WorkspaceCall {
+            tool,
+            arguments,
+            frame: json!({"command": format!("workspace.{command}"), "params": params}),
+        }
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn a_person_and_its_agent_dispatch_as_two_callers_on_one_database() {
+    let fake = ok_fake();
+    let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
+    for (id, token) in [(200, "Bearer laptop-token"), (201, "Bearer reader-token")] {
+        call_tool_as(&router, token, id, "workspace_list", json!({})).await;
+    }
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    for (target, policy, _) in &calls {
+        assert_eq!(target.named, None);
+        assert_eq!(target.client_default.as_deref(), Some("laptop_kb"));
+        assert_eq!(target.account.as_ref().unwrap().user, "laptop-login");
+        assert_eq!(policy.acts_for.as_deref(), Some("laptop"));
+    }
+    let who = |call: &Call| (call.1.caller.clone(), call.1.role, call.1.workspace);
+    assert_eq!(
+        who(&calls[0]),
+        (
+            Some("laptop".into()),
+            CallerRole::Person,
+            WorkspaceGrant::Decide
+        )
+    );
+    assert_eq!(
+        who(&calls[1]),
+        (
+            Some("reader".into()),
+            CallerRole::Agent,
+            WorkspaceGrant::Write
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_guest_reads_with_the_shared_grant() {
+    let fake = ok_fake();
+    let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
+    call_tool_as(
+        &router,
+        "Bearer guest-token",
+        202,
+        "workspace_list",
+        json!({}),
+    )
+    .await;
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let (target, policy, frame) = &calls[0];
+    assert_eq!(target, &DbTarget::default());
+    assert_eq!(policy.caller.as_deref(), Some("guest"));
+    assert_eq!(policy.acts_for, None);
+    assert_eq!(
+        (policy.role, policy.workspace),
+        (CallerRole::Shared, WorkspaceGrant::Read)
+    );
+    assert_eq!(frame["command"], "workspace.read");
+}
+
+#[tokio::test]
+async fn each_workspace_tool_builds_its_command() {
+    let fake = ok_fake();
+    let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
+    let calls = workspace_calls();
+
+    // The table names every workspace tool there is, with every argument.
+    let mut listed: Vec<(String, Vec<String>)> = HadesMcpServer::tool_router()
+        .list_all()
+        .into_iter()
+        .filter(|tool| tool.name.starts_with("workspace_"))
+        .map(|tool| {
+            let schema = serde_json::to_value(&tool.input_schema).unwrap();
+            let properties = schema["properties"].as_object().unwrap();
+            let mut names: Vec<String> = properties.keys().cloned().collect();
+            names.sort();
+            (tool.name.to_string(), names)
+        })
+        .collect();
+    let mut table: Vec<(String, Vec<String>)> = calls
+        .iter()
+        .map(|call| {
+            let with_db = joined(&call.arguments, &json!({"db": "x"}));
+            let mut names: Vec<String> = with_db.as_object().unwrap().keys().cloned().collect();
+            names.sort();
+            (call.tool.to_string(), names)
+        })
+        .collect();
+    table.sort();
+    listed.sort();
+    assert_eq!(listed, table);
+    assert_eq!(table.len(), 11);
+
+    for (i, call) in calls.iter().enumerate() {
+        let arguments = joined(&call.arguments, &json!({"db": "named_kb"}));
+        let id = 210 + i as u64;
+        let reply = call_tool_as(&router, "Bearer reader-token", id, call.tool, arguments).await;
+        assert_ne!(
+            reply["result"]["isError"],
+            json!(true),
+            "{}: {reply}",
+            call.tool
+        );
+        let recorded = fake.calls();
+        assert_eq!(recorded.len(), i + 1, "{}: {reply}", call.tool);
+        let (target, _, frame) = &recorded[i];
+        assert_eq!(frame, &call.frame, "{}", call.tool);
+        // The lookup holds the name to the caller's own database, so each tool
+        // has to hand it over.
+        assert_eq!(target.named.as_deref(), Some("named_kb"), "{}", call.tool);
+        // The service parses the same frame and the store checks the same shape.
+        match serde_json::from_value::<DaemonCommand>(frame.clone()).unwrap() {
+            DaemonCommand::WorkspaceRead(request) => request.check(),
+            DaemonCommand::WorkspaceWrite(request) => request.check(),
+            DaemonCommand::WorkspaceDecide(request) => request.check(),
+            other => panic!("{}: {other:?}", call.tool),
+        }
+        .unwrap_or_else(|e| panic!("{}: {e}", call.tool));
+    }
+}
+
+#[tokio::test]
+async fn a_workspace_argument_left_out_takes_its_stated_default() {
+    let fake = ok_fake();
+    let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
+    let entry = format!("{WS}-1");
+    let cases = [
+        (
+            "workspace_list",
+            json!({}),
+            json!({"op": "list", "discarded": false}),
+        ),
+        (
+            "workspace_state",
+            json!({"workspace": WS}),
+            json!({"op": "state", "workspace": WS, "kinds": [], "removed": false,
+                "after": null, "limit": null}),
+        ),
+        (
+            "workspace_history",
+            json!({"workspace": WS}),
+            json!({"op": "history", "workspace": WS, "after": null, "limit": null}),
+        ),
+        (
+            "workspace_create",
+            json!({"request_id": "r1", "name": "n"}),
+            json!({"op": "create", "name": "n", "purpose": ""}),
+        ),
+        (
+            "workspace_rename",
+            json!({"request_id": "r1", "workspace": WS, "purpose": "p"}),
+            json!({"op": "rename", "workspace": WS, "name": null, "purpose": "p"}),
+        ),
+        (
+            "workspace_change",
+            json!({"request_id": "r1", "workspace": WS, "entry": entry, "revision": 1,
+                "seen": true}),
+            json!({"op": "change", "workspace": WS, "entry": entry, "revision": 1,
+                "excerpt": null, "note": null, "seen": true, "text": null}),
+        ),
+    ];
+    for (i, (tool, arguments, operation)) in cases.into_iter().enumerate() {
+        let id = 230 + i as u64;
+        let reply = call_tool_as(&router, "Bearer reader-token", id, tool, arguments).await;
+        let recorded = fake.calls();
+        assert_eq!(recorded.len(), i + 1, "{tool}: {reply}");
+        let params = &recorded[i].2["params"];
+        assert_eq!(params["operation"], operation, "{tool}");
+        assert_eq!(params.get("label").unwrap_or(&Value::Null), &Value::Null);
+    }
+}
+
+#[tokio::test]
+async fn no_tool_argument_can_name_the_caller() {
+    // The argument types do not refuse an unknown name, as on every other tool:
+    // it is dropped, and the frame is the one without it.
+    let fake = ok_fake();
+    let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
+    let person = json!({"name": "laptop", "role": "person", "user": "laptop"});
+    let claims = json!({
+        "caller": person, "role": "person", "user": "laptop", "acts_for": "laptop",
+        "agent_of": "laptop", "arango_user": "root", "account": "root", "session": "admin",
+    });
+    for (i, call) in workspace_calls().iter().enumerate() {
+        let arguments = joined(&call.arguments, &claims);
+        let id = 240 + i as u64;
+        let reply = call_tool_as(&router, "Bearer reader-token", id, call.tool, arguments).await;
+        let recorded = fake.calls();
+        assert_eq!(recorded.len(), i + 1, "{}: {reply}", call.tool);
+        let (target, policy, frame) = &recorded[i];
+        assert_eq!(frame, &call.frame, "{}", call.tool);
+        assert_eq!(target.account.as_ref().unwrap().user, "laptop-login");
+        let stamp = serde_json::to_value(policy.caller_stamp()).unwrap();
+        assert_eq!(
+            stamp,
+            json!({"name": "reader", "role": "agent", "user": "laptop"}),
+            "{}",
+            call.tool
+        );
+        assert_eq!(policy.workspace, WorkspaceGrant::Write);
+    }
+
+    // An entry's type does refuse one, so nothing is sent at all.
+    let before = fake.calls().len();
+    let entry = json!({"kind": "note", "text": "t", "caller": person});
+    let arguments = json!({"request_id": "r1", "workspace": WS, "entries": [entry]});
+    let reply = call_tool_as(
+        &router,
+        "Bearer reader-token",
+        260,
+        "workspace_add",
+        arguments,
+    )
+    .await;
+    assert!(
+        reply.to_string().contains("unknown field `caller`"),
+        "{reply}"
+    );
+    assert_eq!(fake.calls().len(), before);
+}
+
+#[tokio::test]
+async fn each_workspace_tool_is_held_to_the_callers_own_database() {
+    // The production router: the lookup refuses the name before it opens
+    // anything. Were it to let one through, the sockets named here do not
+    // exist and nothing falls back from them, so no database is reached.
+    let nowhere = tempfile::tempdir().unwrap();
+    let socket = |name: &str| Some(nowhere.path().join(name).display().to_string());
+    let mut config = HadesConfig::with_database("endpoint_kb");
+    config.database.sockets.readonly = socket("ro.sock");
+    config.database.sockets.readwrite = socket("rw.sock");
+    config.database.sockets.fallback = false;
+    let router = build_router(
+        config,
+        DispatchGate::new(DISPATCH_PERMITS),
+        workspace_clients("laptop_kb"),
+        vec!["127.0.0.1".to_string()],
+        Vec::new(),
+        &[],
+        CancellationToken::new(),
+    )
+    .unwrap();
+    for call in workspace_calls() {
+        let arguments = joined(&call.arguments, &json!({"db": "other_kb"}));
+        for token in ["Bearer laptop-token", "Bearer reader-token"] {
+            let reply = call_tool_as(&router, token, 261, call.tool, arguments.clone()).await;
+            assert_eq!(
+                reply["result"]["content"][0]["text"],
+                json!("database 'other_kb' is not held for this client (held: laptop_kb)"),
+                "{}: {reply}",
+                call.tool
+            );
+        }
+    }
+}
+
+#[test]
+fn the_workspace_texts_state_the_limits_of_the_code() {
+    use hades_core::db::transaction::MAX_TRANSACTION_BYTES;
+    use hades_core::workspace::{
+        LIST_MAX, MAX_ADD, MAX_LABEL_BYTES, MAX_LIVE_ENTRIES, MAX_NAME_BYTES, MAX_PURPOSE_BYTES,
+        MAX_REPLY_BYTES, MAX_REQUEST_BYTES, MAX_TEXT_BYTES, PAGE_DEFAULT, PAGE_MAX,
+    };
+    let tools = HadesMcpServer::tool_router().list_all();
+    let find = |name: &str| tools.iter().find(|tool| tool.name == name).unwrap();
+    let reply = format!("ends early at {} MiB", MAX_REPLY_BYTES / (1024 * 1024));
+    let page = format!("(default {PAGE_DEFAULT}, most {PAGE_MAX})");
+    for (tool, wanted) in [
+        ("workspace_list", format!("At most {LIST_MAX},")),
+        ("workspace_list", reply.clone()),
+        ("workspace_state", page.clone()),
+        ("workspace_state", reply.clone()),
+        ("workspace_history", page),
+        ("workspace_history", reply),
+        ("workspace_add", format!("Adds 1 to {MAX_ADD} entries")),
+        ("workspace_add", format!("more than {MAX_ADD} entries")),
+        (
+            "workspace_add",
+            format!("over {} KiB", MAX_REQUEST_BYTES / 1024),
+        ),
+        (
+            "workspace_add",
+            format!("pass {MAX_LIVE_ENTRIES} live entries"),
+        ),
+        (
+            "workspace_delete",
+            format!("holds, {MAX_TRANSACTION_BYTES} bytes of changes"),
+        ),
+    ] {
+        let text = find(tool).description.as_deref().unwrap_or_default();
+        assert!(text.contains(&wanted), "{tool}: no '{wanted}' in: {text}");
+    }
+    for (tool, argument, wanted) in [
+        (
+            "workspace_state",
+            "limit",
+            format!("1 to {PAGE_MAX} (default {PAGE_DEFAULT})"),
+        ),
+        (
+            "workspace_history",
+            "limit",
+            format!("1 to {PAGE_MAX} (default {PAGE_DEFAULT})"),
+        ),
+        (
+            "workspace_create",
+            "label",
+            format!("at most {MAX_LABEL_BYTES} bytes"),
+        ),
+        (
+            "workspace_create",
+            "name",
+            format!("1 to {MAX_NAME_BYTES} bytes"),
+        ),
+        (
+            "workspace_rename",
+            "name",
+            format!("1 to {MAX_NAME_BYTES} bytes"),
+        ),
+        (
+            "workspace_create",
+            "purpose",
+            format!("at most {MAX_PURPOSE_BYTES} bytes"),
+        ),
+        (
+            "workspace_rename",
+            "purpose",
+            format!("at most {MAX_PURPOSE_BYTES} bytes"),
+        ),
+        (
+            "workspace_change",
+            "excerpt",
+            format!("at most {MAX_TEXT_BYTES} bytes"),
+        ),
+        (
+            "workspace_change",
+            "note",
+            format!("at most {MAX_TEXT_BYTES} bytes"),
+        ),
+        (
+            "workspace_change",
+            "text",
+            format!("1 to {MAX_TEXT_BYTES} bytes"),
+        ),
+    ] {
+        let schema = serde_json::to_value(&find(tool).input_schema).unwrap();
+        let text = schema["properties"][argument]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.contains(&wanted),
+            "{tool}.{argument}: no '{wanted}' in: {text}"
+        );
+    }
+}
+
+/// The error code and the text a caller over MCP is refused with: the tool, the
+/// real dispatcher and the real service, over a database that gives `answers`
+/// in order. `own` is the user's database in the clients file. The pool's is
+/// always `fixture`.
+async fn workspace_refusal(
+    own: &str,
+    client: &str,
+    tool: &str,
+    arguments: Value,
+    answers: Vec<cursor_mock::Reply>,
+) -> (String, String) {
+    let mock = cursor_mock::Mock::new(answers).await;
+    let clients = workspace_clients(own);
+    let cache = PoolCache::new(HadesConfig::with_database("endpoint_kb"), &[], Vec::new())
+        .unwrap()
+        .with_owned(clients.owned_databases());
+    let entry: DbEntry = (
+        Arc::new(HadesConfig::with_database("fixture")),
+        Arc::new(mock.pool.clone()),
+    );
+    // Both logins find their pool here, so no call ever opens another.
+    cache.pools.write().await.extend([
+        ((Some("laptop-login".into()), own.into()), entry.clone()),
+        ((None, "endpoint_kb".into()), entry),
+    ]);
+    let dispatcher = ArangoDispatcher {
+        pools: Arc::new(cache),
+    };
+    let router = workspace_router(Arc::new(dispatcher), clients);
+    let token = format!("Bearer {client}-token");
+    let reply = call_tool_as(&router, &token, 270, tool, arguments).await;
+    assert_eq!(reply["result"]["isError"], json!(true), "{tool}: {reply}");
+    let refusal = envelope(&reply["result"]);
+    let field = |name: &str| {
+        refusal[name]
+            .as_str()
+            .unwrap_or_else(|| panic!("{tool}: no {name} in {reply}"))
+            .to_string()
+    };
+    (field("error_code"), field("error"))
+}
+
+/// Every refusal of the workspace operations, each from the code that makes it
+/// and each held to the words that tell it from any other failure.
+async fn workspace_refusals() -> Vec<String> {
+    use cursor_mock::Reply;
+
+    const REUSED_ID: &str = "request_id 'r1' was used by this credential with a different payload";
+    const STALE: &str = "is at revision 2, not 1";
+    const BAD_KEY: &str = "'entries[0].target': the document key \"..\" was refused because it is a relative path segment";
+
+    fn error(status: u16, number: u32, message: &str) -> Reply {
+        Reply {
+            status,
+            body: json!({"error": true, "code": status, "errorNum": number,
+                "errorMessage": message}),
+            gate: None,
+        }
+    }
+    fn rows(rows: Value) -> Reply {
+        Reply::page(json!({"result": rows, "hasMore": false}))
+    }
+    /// The answers of a transaction: it begins, the request has no event yet,
+    /// and `then` follows.
+    fn transaction(then: Vec<Reply>) -> Vec<Reply> {
+        let begun = Reply::page(json!({"result": {"id": "123", "status": "running"}}));
+        [begun, rows(json!([]))].into_iter().chain(then).collect()
+    }
+    /// An `add` asks for its event once before the transaction.
+    fn add_transaction(then: Vec<Reply>) -> Vec<Reply> {
+        let mut answers = vec![error(404, 1202, "document not found")];
+        answers.extend(transaction(then));
+        answers
+    }
+    let held = |discarded: bool, live: u64| {
+        rows(json!([{
+            "_key": WS, "format": 1, "name": "n", "purpose": "", "discarded": discarded,
+            "created_by": {"name": "laptop", "role": "person", "user": "laptop"},
+            "created_at": "t0", "updated_at": "t0", "entry_seq": 7, "live_entries": live,
+            "event_seq": 9, "last_event_hash": "h",
+        }]))
+    };
+    let pin = |removed: bool| rows(json!([{"kind": "pin", "revision": 2, "removed": removed}]));
+
+    let entry = format!("{WS}-1");
+    let write = |rest: Value| joined(&json!({"request_id": "r1", "workspace": WS}), &rest);
+    let add = |entries: Value| write(json!({"entries": entries}));
+    let change = |rest: Value| joined(&write(json!({"entry": entry, "revision": 2})), &rest);
+    let discard = || write(json!({}));
+    let note = json!({"kind": "note", "text": "t"});
+    let big = json!({"kind": "note", "text": "x".repeat(12_000)});
+    let item = |target: &str| json!([{"kind": "item", "target": target}]);
+    let size = "Maximal transaction size limit of 33554432 bytes is reached";
+
+    // By the agent, which holds every write. (tool, arguments, answers, words)
+    let by_agent: Vec<(&str, Value, Vec<Reply>, &str)> = vec![
+        // What a call's own bytes show: no answer, because none is asked for.
+        (
+            "workspace_rename",
+            discard(),
+            vec![],
+            "and this call names neither",
+        ),
+        (
+            "workspace_add",
+            add(json!([])),
+            vec![],
+            "1 to 100 entries in one call, got 0",
+        ),
+        (
+            "workspace_add",
+            add(json!(vec![big.clone(); 30])),
+            vec![],
+            "one call holds at most 262144 bytes, got ",
+        ),
+        (
+            "workspace_add",
+            add(json!([{"kind": "note", "text": "x".repeat(12_001)}])),
+            vec![],
+            "'entries[0].text': at most 12000 bytes",
+        ),
+        (
+            "workspace_add",
+            add(json!([{"kind": "note", "text": ""}])),
+            vec![],
+            "a note holds some text",
+        ),
+        (
+            "workspace_add",
+            add(item("documents")),
+            vec![],
+            "'documents' is not collection/key",
+        ),
+        (
+            "workspace_add",
+            add(item("hades_schema/x")),
+            vec![],
+            "holds HADES's own records and no entry points into it",
+        ),
+        ("workspace_add", add(item("documents/..")), vec![], BAD_KEY),
+        (
+            "workspace_change",
+            change(json!({})),
+            vec![],
+            "change names no field",
+        ),
+        (
+            "workspace_remove",
+            write(json!({"entry": "x-1", "revision": 1})),
+            vec![],
+            "is that id, a hyphen and a number",
+        ),
+        (
+            "workspace_discard",
+            json!({"request_id": "r 1", "workspace": WS}),
+            vec![],
+            "1 to 96 ASCII letters, digits, underscores or hyphens",
+        ),
+        (
+            "workspace_discard",
+            write(json!({"label": "l".repeat(201)})),
+            vec![],
+            "'label': at most 200 bytes",
+        ),
+        (
+            "workspace_restore",
+            json!({"request_id": "r1", "workspace": "x"}),
+            vec![],
+            "a workspace id is 16 hexadecimal characters",
+        ),
+        (
+            "workspace_create",
+            json!({"request_id": "r1", "name": " "}),
+            vec![],
+            "'name': 1 to 200 bytes",
+        ),
+        (
+            "workspace_create",
+            json!({"request_id": "r1", "name": "n", "purpose": "p".repeat(2_001)}),
+            vec![],
+            "'purpose': at most 2000 bytes",
+        ),
+        (
+            "workspace_state",
+            json!({"workspace": WS, "limit": 501}),
+            vec![],
+            "limit must be 1..=500, got 501",
+        ),
+        // What the database holds.
+        (
+            "workspace_state",
+            json!({"workspace": WS}),
+            vec![rows(json!([]))],
+            "document not found: hades_ws_workspaces/0123456789abcdef",
+        ),
+        (
+            "workspace_create",
+            json!({"request_id": "r1", "name": "n"}),
+            vec![Reply::page(json!({"type": 3}))],
+            "collection 'hades_ws_workspaces' is not a document collection",
+        ),
+        (
+            "workspace_add",
+            add(item("documents/gone")),
+            vec![error(404, 1202, "document not found"), rows(json!([]))],
+            "'entries[0].target': no row 'documents/gone' in database 'fixture'",
+        ),
+        (
+            "workspace_add",
+            add(json!([{"kind": "note", "text": "t", "on": entry}])),
+            add_transaction(vec![held(false, 1), rows(json!([]))]),
+            "'entries[0].on': no live entry '0123456789abcdef-1' in workspace",
+        ),
+        (
+            "workspace_add",
+            add(json!([note])),
+            add_transaction(vec![held(false, 5_000)]),
+            "one workspace holds at most 5000. This call adds 1",
+        ),
+        (
+            "workspace_discard",
+            discard(),
+            vec![
+                Reply::page(json!({"result": {"id": "123", "status": "running"}})),
+                rows(json!([{"request_hash": "of another payload"}])),
+            ],
+            REUSED_ID,
+        ),
+        (
+            "workspace_rename",
+            write(json!({"name": "m"})),
+            transaction(vec![held(true, 1)]),
+            "is discarded and takes no write until it is restored",
+        ),
+        (
+            "workspace_change",
+            change(json!({"text": "t"})),
+            transaction(vec![held(false, 1), pin(false)]),
+            "'text': a pin holds no text",
+        ),
+        (
+            "workspace_change",
+            change(json!({"seen": true, "revision": 1})),
+            transaction(vec![held(false, 1), pin(false)]),
+            STALE,
+        ),
+        (
+            "workspace_remove",
+            write(json!({"entry": entry, "revision": 2})),
+            transaction(vec![held(false, 1), pin(true)]),
+            "entry '0123456789abcdef-1' was removed",
+        ),
+        (
+            "workspace_remove",
+            write(json!({"entry": entry, "revision": 2})),
+            transaction(vec![held(false, 1), rows(json!([]))]),
+            "document not found: hades_ws_entries/0123456789abcdef-1",
+        ),
+        // What the credential holds.
+        (
+            "workspace_delete",
+            discard(),
+            vec![],
+            "workspace delete is held for the credential that owns database 'fixture'. \
+             This credential is an agent of 'laptop'.",
+        ),
+        (
+            "task_create",
+            json!({"title": "t"}),
+            vec![],
+            "an agent credential writes only the workspace collections of database 'fixture'. \
+             'task.create' writes outside them.",
+        ),
+        (
+            "kg_create",
+            json!({"name": "g"}),
+            vec![],
+            "Agent session cannot invoke Provisioning-tier command on this endpoint",
+        ),
+        (
+            "home_apply",
+            json!({"revision": 0, "ops": []}),
+            vec![],
+            "Agent session cannot invoke Provisioning-tier command on this endpoint",
+        ),
+    ];
+    let by_person = vec![
+        (
+            "workspace_delete",
+            discard(),
+            transaction(vec![held(false, 1)]),
+            "is not discarded, and delete erases only a discarded workspace",
+        ),
+        (
+            "workspace_delete",
+            discard(),
+            transaction(vec![held(true, 1), error(500, 32, size)]),
+            "one transaction holds at most 33554432 bytes of changes. \
+             This delete passed that size, was refused, and erased nothing",
+        ),
+    ];
+    let mut texts = Vec::new();
+    let mut conflicts = 0;
+    for (client, cases) in [("reader", by_agent), ("laptop", by_person)] {
+        for (tool, arguments, answers, words) in cases {
+            let (code, text) = workspace_refusal("fixture", client, tool, arguments, answers).await;
+            assert!(text.contains(words), "{tool}: no '{words}' in: {text}");
+            // The tool texts promise this code by name for these two.
+            if [REUSED_ID, STALE].contains(&words) {
+                assert_eq!(code, "CONFLICT", "{tool}: {text}");
+                conflicts += 1;
+            }
+            // The segment helper's words, under the store's own code (s37).
+            if words == BAD_KEY {
+                assert_eq!(code, "INVALID_PARAMS", "{tool}: {text}");
+            }
+            texts.push(text);
+        }
+    }
+    assert_eq!(conflicts, 2);
+    for tool in ["workspace_discard", "workspace_delete"] {
+        let (_, text) = workspace_refusal("fixture", "guest", tool, discard(), vec![]).await;
+        assert_eq!(
+            text,
+            "workspace writes are held for a credential with its own database account. \
+             This credential has none."
+        );
+        texts.push(text);
+        // The pool is on another database than the credential's own.
+        let (_, text) = workspace_refusal("laptop_kb", "laptop", tool, discard(), vec![]).await;
+        assert_eq!(
+            text,
+            format!(
+                "'{}' runs only in this client's own database 'laptop_kb'; 'fixture' is not it",
+                if tool == "workspace_delete" {
+                    "workspace.decide"
+                } else {
+                    "workspace.write"
+                }
+            )
+        );
+        texts.push(text);
+    }
+
+    // The endpoint refuses a user with no database before this gate is reached,
+    // so the service is asked directly.
+    let mock = cursor_mock::Mock::new(vec![]).await;
+    let mut policy = workspace_clients("fixture")
+        .authorize("laptop-token", None)
+        .unwrap()
+        .policy;
+    policy.database_scope = DatabaseScope::Own(None);
+    let frame = json!({"command": "workspace.write",
+        "params": {"request_id": "r1", "operation": {"op": "discard", "workspace": WS}}});
+    let reply = service::handle_request(
+        &mock.pool,
+        &HadesConfig::with_database("fixture"),
+        policy,
+        &serde_json::to_vec(&frame).unwrap(),
+        REQUEST_TIMEOUT,
+    )
+    .await;
+    let text = reply.error.unwrap();
+    assert_eq!(
+        text,
+        "this client holds no database, so 'workspace.write' cannot run in 'fixture'"
+    );
+    texts.push(text);
+    texts
+}
+
+// ---------------------------------------------------------------------------
+// The certificate and the token select the same entry (g9)
+// ---------------------------------------------------------------------------
+
+/// `alpha` lists the first certificate, `beta` the second and `gamma` none.
+fn certificate_router(fake: Arc<FakeDispatcher>, a: CertFingerprint, b: CertFingerprint) -> Router {
+    let set = ClientSet::from_entries(vec![
+        ("alpha".into(), ClientTier::Read, "alpha-token".into()),
+        ("beta".into(), ClientTier::Read, "beta-token".into()),
+        ("gamma".into(), ClientTier::Read, "gamma-token".into()),
+    ])
+    .with_cert("alpha", a)
+    .with_cert("beta", b);
+    let endpoint = ConnectionPolicy::agent_only();
+    build_router_with(
+        fake,
+        DispatchGate::new(DISPATCH_PERMITS),
+        Arc::new(ClientPolicies::new(set, &AccountSet::default(), &endpoint, None).unwrap()),
+        vec!["127.0.0.1".to_string()],
+        Vec::new(),
+        CancellationToken::new(),
+    )
+}
+
+/// Two fingerprints for the tests that make no handshake.
+fn two_fingerprints() -> (CertFingerprint, CertFingerprint) {
+    (CertFingerprint::of_der(b"a"), CertFingerprint::of_der(b"b"))
+}
+
+/// The body and headers of an `orient` call that dispatches once accepted.
+fn orient_call(id: u64) -> (Value, Vec<(String, String)>) {
+    let params = json!({"name": "orient", "arguments": {}});
+    (
+        modern_body(id, "tools/call", params, meta("2026-07-28", "t")),
+        modern_headers("2026-07-28", "tools/call", Some("orient")),
+    )
+}
+
+/// The clients the fake was called for, in order.
+fn callers(fake: &FakeDispatcher) -> Vec<String> {
+    let calls = fake.calls();
+    calls.into_iter().map(|c| c.1.caller.unwrap()).collect()
+}
+
+const WRONG_TOKEN_BODY: &str = "missing or invalid bearer token\n";
+
+#[tokio::test]
+async fn a_token_with_its_own_entrys_certificate_is_dispatched() {
+    let fake = ok_fake();
+    let (a, b) = two_fingerprints();
+    let router = certificate_router(fake.clone(), a, b);
+    let (body, headers) = orient_call(100);
+    for (case, authorization, certificate) in [
+        ("alpha", "Bearer alpha-token", Some(a)),
+        ("beta", "Bearer beta-token", Some(b)),
+        ("gamma, which lists none", "Bearer gamma-token", None),
+    ] {
+        let (status, ..) = post_with(&router, authorization, certificate, &body, &headers).await;
+        assert_eq!(status, StatusCode::OK, "{case}");
+    }
+    assert_eq!(callers(&fake), ["alpha", "beta", "gamma"]);
+}
+
+#[tokio::test]
+async fn every_certificate_mismatch_is_the_wrong_token_401_and_never_dispatched() {
+    let fake = ok_fake();
+    let (a, b) = two_fingerprints();
+    let router = certificate_router(fake.clone(), a, b);
+    let (body, headers) = orient_call(101);
+    let wrong_token = post_with(&router, "Bearer wrong", None, &body, &headers).await;
+    for (case, authorization, certificate) in [
+        ("a wrong token", "Bearer wrong", None),
+        ("no certificate", "Bearer alpha-token", None),
+        ("beta's certificate", "Bearer alpha-token", Some(b)),
+        ("an entry that lists none", "Bearer gamma-token", Some(a)),
+        ("a certificate and a wrong token", "Bearer wrong", Some(a)),
+        // Refused before the token check, by the same reply.
+        ("another scheme", "Basic alpha-token", Some(a)),
+        ("no scheme", "alpha-token", Some(a)),
+    ] {
+        let reply = post_with(&router, authorization, certificate, &body, &headers).await;
+        assert_eq!(reply.0, StatusCode::UNAUTHORIZED, "{case}");
+        assert_eq!(reply.1.get("www-authenticate").unwrap(), "Bearer", "{case}");
+        assert_eq!(reply.2, WRONG_TOKEN_BODY.as_bytes(), "{case}");
+        assert_eq!(reply, wrong_token, "{case}");
+    }
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_request_with_no_connection_fact_counts_as_no_certificate() {
+    let fake = ok_fake();
+    let (a, b) = two_fingerprints();
+    let router = certificate_router(fake.clone(), a, b);
+    let (body, headers) = orient_call(102);
+    let (status, ..) = post_bytes(&router, "Bearer gamma-token", None, &body, &headers).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, ..) = post_bytes(&router, "Bearer alpha-token", None, &body, &headers).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(callers(&fake), ["gamma"]);
+}
+
+/// A writer into one shared buffer, for the tests that read what is logged.
+pub(in crate::commands) struct LogLines(pub Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogLines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_is_logged_with_its_reason_and_a_strangers_wrong_token_is_not() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || LogLines(sink.clone()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // While only one subscriber exists, tracing lets the first thread to reach
+    // a log line decide for all threads whether it is on. Tests run in
+    // parallel, so a second one makes it ask every subscriber instead.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    let (a, b) = two_fingerprints();
+    let router = certificate_router(ok_fake(), a, b);
+    let (body, headers) = orient_call(103);
+    let mut logged = Vec::new();
+    for (authorization, certificate) in [
+        ("Bearer wrong", None),
+        ("Bearer alpha-token", Some(a)),
+        ("Bearer alpha-token", None),
+        ("Bearer alpha-token", Some(b)),
+        ("Bearer gamma-token", Some(a)),
+        ("Bearer wrong", Some(a)),
+    ] {
+        post_with(&router, authorization, certificate, &body, &headers).await;
+        let bytes = std::mem::take(&mut *lines.lock().unwrap());
+        logged.push(String::from_utf8(bytes).unwrap());
+    }
+    assert_eq!(logged[..2], ["", ""]);
+    for (line, reason) in logged[2..].iter().zip([
+        "'alpha' came with no certificate".to_string(),
+        format!("'alpha' came with certificate {b}"),
+        format!("'gamma' came with certificate {a}"),
+        "the certificate of MCP client 'alpha'".to_string(),
+    ]) {
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(
+            line.contains("MCP request refused at the token check"),
+            "{line}"
+        );
+        assert!(line.contains(&reason), "{reason}: {line}");
+        for token in ["alpha-token", "gamma-token", "wrong"] {
+            assert!(!line.contains(token), "{line}");
+        }
+    }
+}
+
+/// [`certificate_router`] behind the endpoint's own TLS listener, which asks
+/// for a certificate and lists `a` and `b`.
+async fn serve_certificates(
+    fake: Arc<FakeDispatcher>,
+    a: &ClientCert,
+    b: &ClientCert,
+) -> (std::net::SocketAddr, Pair) {
+    let server = pair();
+    let listed = ClientCertPolicy::Optional(vec![a.fingerprint, b.fingerprint]);
+    let config = load_tls(&server.cert, &server.key, &listed).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = certificate_router(fake, a.fingerprint, b.fingerprint);
+    let listener = TlsListener::new(listener, config, HANDSHAKE_TIMEOUT);
+    tokio::spawn(serve_on(listener, app, CancellationToken::new()));
+    (addr, server)
+}
+
+/// One request on a new connection by a client that holds `holds`.
+async fn send_once(
+    (addr, server): &(std::net::SocketAddr, Pair),
+    holds: Holds<'_>,
+    request: &[u8],
+) -> Reply {
+    let config = client_config(roots(server), holds, None, &[&rustls::version::TLS13]);
+    send_on(&mut tls_connect(*addr, config).await, request).await
+}
+
+/// Everything about the reply but its `date` header, which moves with the clock.
+fn assert_wrong_token_reply(reply: &Reply, case: &str) {
+    assert_eq!(reply.status, 401, "{case}: {reply:?}");
+    assert_eq!(reply.header("www-authenticate"), Some("Bearer"), "{case}");
+    assert_eq!(reply.body, WRONG_TOKEN_BODY, "{case}");
+}
+
+#[tokio::test]
+async fn the_certificate_reaches_the_token_check_over_real_tls() {
+    let fake = ok_fake();
+    let (a, b) = (client_cert("alpha"), client_cert("beta"));
+    let endpoint = serve_certificates(fake.clone(), &a, &b).await;
+
+    let reply = send_once(
+        &endpoint,
+        Holds::Cert(&a),
+        &raw_orient(110, "alpha-token", &[]),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(callers(&fake), ["alpha"]);
+
+    for (case, holds, token) in [
+        ("a wrong token", Holds::Nothing, "wrong"),
+        ("beta's certificate", Holds::Cert(&b), "alpha-token"),
+        ("no certificate", Holds::Nothing, "alpha-token"),
+        ("an entry that lists none", Holds::Cert(&a), "gamma-token"),
+    ] {
+        let reply = send_once(&endpoint, holds, &raw_orient(111, token, &[])).await;
+        assert_wrong_token_reply(&reply, case);
+    }
+    assert_eq!(callers(&fake), ["alpha"]);
+
+    let reply = send_once(
+        &endpoint,
+        Holds::Nothing,
+        &raw_orient(112, "gamma-token", &[]),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(callers(&fake), ["alpha", "gamma"]);
+}
+
+#[tokio::test]
+async fn one_connection_cannot_carry_a_second_entrys_token() {
+    let fake = ok_fake();
+    let (a, b) = (client_cert("alpha"), client_cert("beta"));
+    let (addr, server) = serve_certificates(fake.clone(), &a, &b).await;
+    let tls13 = &[&rustls::version::TLS13];
+    let config = client_config(roots(&server), Holds::Cert(&a), None, tls13);
+
+    // One connect call. The second reply can only come on this connection, and
+    // `send_on` fails if the server closed it after the first.
+    let mut connection = tls_connect(addr, config).await;
+    let first = send_on(&mut connection, &raw_orient(113, "alpha-token", &[])).await;
+    assert_eq!(first.status, 200, "{first:?}");
+    assert_ne!(first.header("connection"), Some("close"));
+    let second = send_on(&mut connection, &raw_orient(114, "beta-token", &[])).await;
+    assert_wrong_token_reply(&second, "beta's token on alpha's connection");
+    assert_eq!(callers(&fake), ["alpha"]);
+}
+
+#[tokio::test]
+async fn a_request_header_cannot_claim_a_certificate() {
+    let fake = ok_fake();
+    let (a, b) = (client_cert("alpha"), client_cert("beta"));
+    let endpoint = serve_certificates(fake.clone(), &a, &b).await;
+    let claimed = a.fingerprint.to_string();
+    let claims = [
+        "x-client-cert",
+        "x-client-cert-sha256",
+        "x-ssl-client-sha256",
+        "x-forwarded-client-cert",
+        "ssl-client-cert",
+    ]
+    .map(|name| (name, claimed.as_str()));
+    let request = raw_orient(115, "alpha-token", &claims);
+    let reply = send_once(&endpoint, Holds::Nothing, &request).await;
+    assert_wrong_token_reply(&reply, "claimed in headers");
+    assert!(fake.calls().is_empty());
+}
+
+/// The client signs for its first certificate only. Any after it are copies
+/// anyone could append, so they must select nothing.
+#[tokio::test]
+async fn the_identity_is_the_first_certificate_a_client_sends() {
+    let fake = ok_fake();
+    let (a, b) = (client_cert("alpha"), client_cert("beta"));
+    let endpoint = serve_certificates(fake.clone(), &a, &b).await;
+    let chain = || Holds::CertThen(&a, &b);
+    let reply = send_once(&endpoint, chain(), &raw_orient(116, "alpha-token", &[])).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let reply = send_once(&endpoint, chain(), &raw_orient(117, "beta-token", &[])).await;
+    assert_wrong_token_reply(&reply, "beta's certificate sent second");
+    assert_eq!(callers(&fake), ["alpha"]);
+}
+
 #[tokio::test]
 async fn the_bearer_scheme_is_case_insensitive() {
     let fake = ok_fake();
@@ -1593,4 +3163,50 @@ async fn the_bearer_scheme_is_case_insensitive() {
     let calls = fake.calls();
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(calls.iter().all(|c| c.1.caller.as_deref() == Some("alpha")));
+}
+
+/// What the viewer sends, and the daemon frame each call must become. The
+/// viewer depends on no other HADES crate, so this file is all the two sides
+/// share (g9 step 2).
+const VIEWER_CALLS: &str = include_str!("../../../hades-core/testdata/viewer/calls.json");
+
+#[tokio::test]
+async fn every_viewer_call_reaches_dispatch_as_written() {
+    let entries: Vec<Value> = serde_json::from_str(VIEWER_CALLS).unwrap();
+    assert!(!entries.is_empty(), "calls.json holds no call");
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    for (i, entry) in entries.iter().enumerate() {
+        let name = entry["name"].as_str().unwrap();
+        // The client adds the database to every call, so the file holds none.
+        let mut arguments = entry["arguments"].clone();
+        assert!(arguments.get("db").is_none(), "{name} names a database");
+        arguments["db"] = json!("laptop_kb");
+
+        let reply = call_tool(
+            &router,
+            200 + i as u64,
+            entry["tool"].as_str().unwrap(),
+            arguments,
+        )
+        .await;
+        assert_eq!(
+            envelope(&reply["result"])["success"],
+            json!(true),
+            "{name}: {reply}"
+        );
+
+        let calls = fake.calls();
+        assert_eq!(calls.len(), i + 1, "{name} dispatched other than once");
+        let (target, _, frame) = &calls[i];
+        assert_eq!(
+            target,
+            &DbTarget {
+                named: Some("laptop_kb".into()),
+                ..DbTarget::default()
+            },
+            "{name}"
+        );
+        assert_eq!(frame, &entry["command"], "{name}");
+    }
 }

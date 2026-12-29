@@ -2,8 +2,10 @@
 
 For the project overview and user-level build, see the [README](../README.md).
 This guide covers the system daemon, database account, and optional Python services.
-The browser viewer and guided-reading setup are documented separately in
-[Knowledge workspace](frontend-workspace.md) and [Guided document reading](guided-reading.md).
+The browser viewer does not go on this host. It is a client of the MCP endpoint, goes on
+the user's own machine alone, and needs no `hades` there: see
+[Knowledge workspace](frontend-workspace.md). For reading sessions see
+[Guided document reading](guided-reading.md).
 
 The repository includes an Ubuntu 24.04 container harness in
 `scripts/install/test/`. It starts the daemon manually, so passing that harness
@@ -90,13 +92,14 @@ cargo build --release --locked
 ```
 
 This produces `hades` and `hades-viewer` in the release target directory
-(`target/release` unless Cargo configuration overrides it).
+(`target/release` unless Cargo configuration overrides it). `hades-viewer` is for a
+user's machine and not for this host.
 
 ## 2. Create the ArangoDB user
 
 HADES connects to ArangoDB as a dedicated `hades` user (not `root`).
 Write restrictions on specific databases are enforced by ArangoDB
-ACLs on this user. MCP and the viewer add their own database scopes, which do
+ACLs on this user. MCP adds its own database scopes, which do
 not replace those ACLs. Bootstrap
 with arangosh, using the root password you set during install:
 
@@ -113,6 +116,14 @@ arangosh --server.endpoint unix:///run/arangodb3/arangodb.sock \
 ```
 
 Note the password you set for `hades` — you'll use it in step 5.
+
+Nightly backups use a read-only ArangoDB account of their own, which their
+[install section](operations/backend-backup-restore.md#2-install) makes.
+
+The `hades` account is the daemon's own. An MCP client can have its own: once the
+MCP endpoint is set up, `hades user add` makes one ArangoDB account and one private
+database for a client, and shuts `hades` out of that database. The steps are in
+[the runbook](../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client).
 
 ## 3. Install the systemd users + tmpfiles
 
@@ -138,7 +149,6 @@ free GID. Nothing in HADES depends on the number.
 
 ```bash
 sudo install -m 755 target/release/hades /usr/local/bin/hades
-sudo install -m 755 target/release/hades-viewer /usr/local/bin/hades-viewer
 mkdir -p ~/.local/bin && install -m 755 target/release/hades ~/.local/bin/hades
 ```
 
@@ -229,8 +239,7 @@ ARANGO_SOCKET_FALLBACK=false
 
 The daemon needs an explicit database at startup. `_system` is used here for
 administration, not as a research destination. The Unix daemon serves that one
-database. For guided reading, run a daemon against the chosen reading database
-and configure the viewer with the matching database and socket. The optional MCP
+database. For guided reading, run a daemon against the chosen reading database. The optional MCP
 transport has separate allowlist and provisioning rules.
 
 **With MCP on, do not use `_system`.** The MCP endpoint always serves the

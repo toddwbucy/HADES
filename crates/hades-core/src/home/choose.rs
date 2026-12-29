@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 use serde_json::{Value, json};
 
 use super::choice::{Choice, Choices, Rule, pattern_refusal};
-use super::list::{paths, take_page};
+use super::list::{Page, paths};
 use super::model::{ChooseParams, Unchoose};
 use super::rules::{child_path, now_stamp, valid_key};
 use super::{
@@ -62,7 +62,7 @@ const READ_BYTES: usize = 5 * 1024 * 1024;
 /// - This process: the answer of [`read`] as text and parsed ([`READ_BYTES`]
 ///   twice, and about 2 MiB for the parsed structure), 500 paths of 4 KiB from
 ///   `home::paths` (2 MiB), and a page of [`LIST_PAGE_BYTES`] built once and
-///   copied into the reply (2 MiB): 16 MiB.
+///   moved into the reply (1 MiB): 15 MiB.
 pub async fn choose(pool: &ArangoPool, params: ChooseParams) -> Result<Value, HandlerError> {
     check(&params)?;
     if params.set.is_empty() && params.remove.is_empty() {
@@ -241,7 +241,7 @@ async fn edit(
     // The length is asked for too, because `$` also matches before a last newline.
     //
     // The scan stops one row past `MOST_AFTER_A_CALL`, and so does the count. Only
-    // a map filled by hand has more, and there a later call drops the rest.
+    // a map filled by hand has more. There each call drops those that it comes to.
     let limit = MOST_AFTER_A_CALL + 1;
     let aql = format!(
         "FOR c IN {CHOICES} LIMIT {limit} \
@@ -277,12 +277,26 @@ async fn edit(
     Ok(())
 }
 
-/// Run one statement of the transaction, and give the one value it returns,
+/// Run one statement, here of the transaction, and give the one value it returns,
 /// `null` when it returns none.
 ///
 /// Sent straight to the cursor endpoint, because `query::query` sets no memory
 /// limit. One value is one batch, so no cursor stays open on the server.
-async fn statement(db: &ArangoPool, aql: &str, bind: Value) -> Result<Value, ArangoError> {
+pub(super) async fn statement(
+    db: &ArangoPool,
+    aql: &str,
+    bind: Value,
+) -> Result<Value, ArangoError> {
+    statement_within(db, aql, bind, 60).await
+}
+
+/// [`statement`], which the server ends after so many seconds.
+pub(super) async fn statement_within(
+    db: &ArangoPool,
+    aql: &str,
+    bind: Value,
+    seconds: u32,
+) -> Result<Value, ArangoError> {
     let mut answer = db
         .writer()
         .clone()
@@ -291,7 +305,7 @@ async fn statement(db: &ArangoPool, aql: &str, bind: Value) -> Result<Value, Ara
             "cursor",
             &json!({
                 "query": aql, "bindVars": bind, "batchSize": 1, "memoryLimit": SERVER_BYTES,
-                "options": {"maxRuntime": 60},
+                "options": {"maxRuntime": seconds},
             }),
         )
         .await?;
@@ -442,24 +456,29 @@ async fn reply(pool: &ArangoPool) -> Result<Value, HandlerError> {
     let folders: Vec<String> = folders.into_iter().collect();
     let paths = paths(pool, &folders).await?;
 
-    let (choices, more) = take_page(entries(&rows, &paths), MAX_CHOICES, LIST_PAGE_BYTES);
-    Ok(json!({"choices": choices, "more": more}))
+    let page = entries(&rows, &paths);
+    let mut reply = json!({"more": page.more});
+    // Moved in. `json!` would copy the entries, and hold the page twice.
+    reply["choices"] = Value::Array(page.rows);
+    Ok(reply)
 }
 
 /// The entries of the reply, up to the first one that passes the page's bytes.
 ///
-/// 500 long paths are more than a page. The one entry too many is what tells
-/// `take_page` that the list was cut.
-fn entries(rows: &[(Choice, Value)], paths: &HashMap<String, String>) -> Vec<Value> {
-    let mut used = 0;
-    rows.iter()
+/// 500 long paths are more than a page, so nothing is built after the one entry
+/// too many, which is what tells that the list was cut.
+fn entries(rows: &[(Choice, Value)], paths: &HashMap<String, String>) -> Page {
+    let mut page = Page::new(MAX_CHOICES, LIST_PAGE_BYTES);
+    for entry in rows
+        .iter()
         .filter_map(|(choice, row)| entry(choice, row, paths))
-        .take_while(|entry| {
-            let open = used <= LIST_PAGE_BYTES;
-            used += entry.to_string().len();
-            open
-        })
-        .collect()
+    {
+        page.push(entry);
+        if page.more {
+            break;
+        }
+    }
+    page
 }
 
 /// One entry of the reply.
@@ -805,18 +824,17 @@ mod tests {
         let paths = HashMap::from([(NODE.to_string(), "p".repeat(4_000))]);
         let row = json!({"file": {"present": true, "parent": NODE, "name": "a.md"}});
         let rows = vec![(include(&"a".repeat(32), &[]), row); MAX_CHOICES];
-        let built = entries(&rows, &paths);
-        let size: usize = built.iter().map(|entry| entry.to_string().len()).sum();
+        let page = entries(&rows, &paths);
+        let size = serde_json::to_string(&page.rows).unwrap().len();
         assert!(
-            size > LIST_PAGE_BYTES && size < LIST_PAGE_BYTES + 8 * 1024,
+            size > LIST_PAGE_BYTES - 8 * 1024 && size <= LIST_PAGE_BYTES,
             "{size}"
         );
-        // One was built that the page does not hold, so the cut is reported.
-        let (page, more) = take_page(built.clone(), MAX_CHOICES, LIST_PAGE_BYTES);
-        assert_eq!((page.len(), more), (built.len() - 1, true));
+        // One was left out, so the cut is reported.
+        assert!(page.more);
 
         let few = entries(&rows[..3], &paths);
-        assert_eq!(few.len(), 3);
+        assert_eq!((few.rows.len(), few.more), (3, false));
     }
 
     #[test]

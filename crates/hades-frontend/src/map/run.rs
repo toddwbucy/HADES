@@ -1,0 +1,1276 @@
+//! One run of the mapper against the backend (g13 step 1): read the stored map,
+//! compare it with the walk, and send the difference in batches.
+
+use anyhow::Context;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::diff::{Kept, diff};
+use super::settings::Settings;
+use super::walk::{Kind, Skipped, Walk};
+use super::wire::{Stored, read_page};
+use crate::mcp_client::{McpClient, ToolError};
+
+/// Rows in one page: the most that `home_list` gives.
+const PAGE_ROWS: u32 = 2_000;
+
+/// How often a run meets a map that another run has changed before it stops.
+const MAX_CONFLICTS: u32 = 3;
+
+/// How many rows a run can always take off the map. A map with a handful of
+/// entries may lose most of them without a question.
+const SMALL_REMOVAL: u64 = 4;
+
+/// Whether a run takes so much off the map that it is more likely a mistake: more
+/// than half of it, or anything at all when the mapped folder is empty.
+///
+/// Both numbers are without the rows that the settings take off the map.
+/// Privacy wins over this stop: a name that is private now must not stay because
+/// nobody reads the log of a timer.
+fn is_large_removal(gone: u64, present: u64, empty: bool) -> bool {
+    (gone > SMALL_REMOVAL && gone > present / 2) || (empty && gone > 0)
+}
+
+/// What the person is told then, after "it would".
+fn large_removal(gone: u64, present: u64, by_settings: u64) -> String {
+    let others = match by_settings {
+        0 => String::new(),
+        _ => format!(
+            " (and {by_settings} more that your settings make private or closed, which alone \
+             would stop nothing)"
+        ),
+    };
+    format!(
+        "take {gone} of the {present} folders and files off the stored map{others}. That is \
+         right only if they are meant to go. Likely causes: a disk or a network folder that is \
+         not mounted now, a --root that is not the folder mapped before, or a large folder that \
+         was deleted or is ignored now. If it is meant, add --allow-large-removal"
+    )
+}
+
+/// The calls of this module. A trait, so that a test sees every request.
+pub(crate) trait MapBackend {
+    /// The arguments of one `home_list`.
+    async fn list(&self, arguments: Value) -> Result<Value, ToolError>;
+    /// The arguments of one `home_apply`.
+    async fn apply(&self, arguments: Value) -> Result<Value, ToolError>;
+    /// The arguments of one `home_choose`.
+    async fn choose(&self, arguments: Value) -> Result<Value, ToolError>;
+    /// One page of the chosen files.
+    async fn chosen(&self, cursor: Option<String>) -> Result<Value, ToolError>;
+    /// The arguments of one `home_put`.
+    async fn put(&self, arguments: Value) -> Result<Value, ToolError>;
+}
+
+impl MapBackend for McpClient {
+    async fn list(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.call("home_list", arguments).await
+    }
+
+    async fn apply(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.call("home_apply", arguments).await
+    }
+
+    async fn choose(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.call("home_choose", arguments).await
+    }
+
+    async fn chosen(&self, cursor: Option<String>) -> Result<Value, ToolError> {
+        let mut arguments = json!({"chosen": true, "limit": PAGE_ROWS, "paths": false});
+        if let Some(cursor) = cursor {
+            arguments["cursor"] = json!(cursor);
+        }
+        self.call("home_list", arguments).await
+    }
+
+    async fn put(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.call("home_put", arguments).await
+    }
+}
+
+/// What a run did, in numbers. It is the command's output on stdout, and holds
+/// no name.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Summary {
+    pub walked: Walked,
+    pub skipped: SkippedCounts,
+    pub rules: Rules,
+    /// The present rows of the stored map after the run.
+    pub stored: u64,
+    pub sent: Sent,
+    /// Only in a dry run: the ops that a real one would have sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub would_send: Option<Ops>,
+    /// Only in a dry run: whether a real one would stop, because it would take
+    /// too much off the map.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub would_stop: Option<bool>,
+    /// Why it would, for the person's screen.
+    #[serde(skip)]
+    pub stop_text: String,
+    /// The rows that stay as they are, because their folder could not be read.
+    pub kept: u64,
+    /// The folders that hold them. They have names, so they go to the person's
+    /// screen and not to stdout.
+    #[serde(skip)]
+    pub kept_in: Vec<Kept>,
+    /// Whether the backend may still hold copies of files that this run took off the
+    /// map. It goes on removing them by itself.
+    pub copies_left: bool,
+    /// Bytes of file content. The map pass opens no file for its content, so
+    /// nothing adds to it. An upload has a count of its own.
+    pub content_bytes_sent: u64,
+    pub revision: u64,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Walked {
+    /// Without the mapped folder itself, closed ones included.
+    pub folders: u64,
+    /// Links included.
+    pub files: u64,
+    pub links: u64,
+    pub closed: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct SkippedCounts {
+    pub not_utf8: u64,
+    pub special: u64,
+    pub vanished: u64,
+    pub name_too_long: u64,
+}
+
+/// Rule lines that were not read as a rule, and what the person was told.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Rules {
+    pub left_out: u64,
+    pub notices: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+pub struct Ops {
+    pub add: u64,
+    #[serde(rename = "move")]
+    pub moves: u64,
+    pub change: u64,
+    pub gone: u64,
+    pub back: u64,
+}
+
+impl Ops {
+    fn count(&mut self, ops: &[Value]) {
+        for op in ops {
+            match op["op"].as_str() {
+                Some("add") => self.add += 1,
+                Some("move") => self.moves += 1,
+                Some("change") => self.change += 1,
+                Some("gone") => self.gone += 1,
+                Some("back") => self.back += 1,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The ops of the batches that were applied.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Sent {
+    #[serde(flatten)]
+    pub ops: Ops,
+    pub batches: u64,
+    /// The arguments of every `home_apply`, a refused one included.
+    pub bytes: u64,
+}
+
+impl Walked {
+    pub fn of(walk: &Walk) -> Self {
+        let mut walked = Self::default();
+        for entry in walk.entries.iter().filter(|entry| entry.parent.is_some()) {
+            match &entry.kind {
+                Kind::Folder { closed, .. } => {
+                    walked.folders += 1;
+                    walked.closed += u64::from(closed.is_some());
+                }
+                Kind::File { link, .. } => {
+                    walked.files += 1;
+                    walked.links += u64::from(*link);
+                }
+            }
+        }
+        walked
+    }
+}
+
+impl SkippedCounts {
+    fn of(skipped: &Skipped) -> Self {
+        Self {
+            not_utf8: skipped.not_utf8,
+            special: skipped.special,
+            vanished: skipped.vanished,
+            name_too_long: skipped.name_too_long,
+        }
+    }
+}
+
+/// What the person asked of a run.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Asked {
+    /// Only say what it would take.
+    pub dry_run: bool,
+    /// Go on when it takes much of the map away.
+    pub allow_large_removal: bool,
+}
+
+/// Brings the stored map in step with `walk`.
+///
+/// A run that is cut short leaves whole batches behind it, and the next run
+/// sends the rest.
+pub async fn run<B: MapBackend>(
+    backend: &B,
+    walk: &Walk,
+    settings: &Settings,
+    asked: Asked,
+) -> anyhow::Result<Summary> {
+    let mut summary = Summary {
+        walked: Walked::of(walk),
+        skipped: SkippedCounts::of(&walk.skipped),
+        rules: Rules {
+            left_out: walk.rules_left_out,
+            notices: walk.notices.len() as u64 + walk.notices_left_out,
+        },
+        dry_run: asked.dry_run,
+        ..Summary::default()
+    };
+    match passes(backend, walk, settings, asked, &mut summary).await {
+        // Told also when the run stops after it.
+        Err(error) if summary.copies_left => Err(error.context(COPIES_LEFT)),
+        Err(error) => Err(error),
+        Ok(()) => Ok(summary),
+    }
+}
+
+/// What the person is told when copies may be left.
+pub(crate) const COPIES_LEFT: &str = "the backend could not remove all its copies of files that \
+     left the map. It tries again by itself, and at its next start";
+
+/// The work of [`run`]: again from the start whenever another run was faster.
+async fn passes<B: MapBackend>(
+    backend: &B,
+    walk: &Walk,
+    settings: &Settings,
+    asked: Asked,
+    summary: &mut Summary,
+) -> anyhow::Result<()> {
+    let mut conflicts = 0;
+    loop {
+        let Some(stored) = read_map(backend).await? else {
+            conflicts += 1;
+            anyhow::ensure!(conflicts < MAX_CONFLICTS, NEVER_AT_REST);
+            continue;
+        };
+        let plan = diff(walk, settings, &stored, &mut new_key)?;
+        let present = stored.rows.iter().filter(|row| row.present).count() as u64;
+        let mut ops = Ops::default();
+        ops.count(&plan.ops);
+        // One entry is the mapped folder itself.
+        let empty = walk.entries.len() <= 1;
+        let by_settings = plan.by_settings;
+        let (gone, others) = (ops.gone - by_settings, present - by_settings);
+        let stops = !asked.allow_large_removal && is_large_removal(gone, others, empty);
+        let stop_text = large_removal(gone, others, by_settings);
+        summary.kept = plan.kept.iter().map(|kept| kept.rows).sum();
+        summary.kept_in = plan.kept;
+        if asked.dry_run {
+            summary.would_stop = Some(stops);
+            summary.stop_text = stop_text;
+            summary.would_send = Some(ops);
+            summary.stored = present;
+            summary.revision = stored.revision;
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !stops,
+            "this run stopped before it sent these changes, because it would {stop_text}. Add \
+             --dry-run to look first"
+        );
+        match send(backend, &stored, &plan.ops, present, summary).await? {
+            Outcome::Applied { revision, present } => {
+                summary.revision = revision;
+                summary.stored = present;
+                // The count comes from the backend's answers. It can differ only
+                // when the two sides read a rule in two ways.
+                anyhow::ensure!(
+                    present == plan.present_after,
+                    "the stored map holds {present} entries, and {} were expected",
+                    plan.present_after
+                );
+                return Ok(());
+            }
+            // The map is at another revision, or no turn came free at the
+            // backend. To read it again is right for both.
+            Outcome::Conflict(error) => {
+                conflicts += 1;
+                if conflicts == MAX_CONFLICTS {
+                    return Err(anyhow::Error::new(error).context(format!(
+                        "the backend refused {MAX_CONFLICTS} batches in turn. Another run may be \
+                         under way"
+                    )));
+                }
+            }
+        }
+    }
+}
+
+const NEVER_AT_REST: &str =
+    "the stored map changed each time it was read. Another run may be under way";
+
+/// The whole stored map, for a caller that sends no batch against its revision.
+pub(crate) async fn read_whole_map<B: MapBackend>(backend: &B) -> anyhow::Result<Stored> {
+    for _ in 0..MAX_CONFLICTS {
+        if let Some(stored) = read_map(backend).await? {
+            return Ok(stored);
+        }
+    }
+    anyhow::bail!(NEVER_AT_REST)
+}
+
+/// The whole stored map, or `None` when it changed between two pages.
+async fn read_map<B: MapBackend>(backend: &B) -> anyhow::Result<Option<Stored>> {
+    let mut stored: Option<Stored> = None;
+    let mut cursor: Option<String> = None;
+    loop {
+        // No other field: the mapper reads no path, and with `paths` the backend
+        // would make one for every row.
+        let mut arguments = json!({"limit": PAGE_ROWS, "paths": false});
+        if let Some(cursor) = &cursor {
+            arguments["cursor"] = json!(cursor);
+        }
+        let page = backend.list(arguments).await.context("home_list")?;
+        let (revision, rows, next, batch_ops) = read_page(&page)?;
+        let map = stored.get_or_insert_with(|| Stored {
+            revision,
+            batch_ops,
+            ..Stored::default()
+        });
+        if map.revision != revision {
+            return Ok(None);
+        }
+        map.rows.extend(rows);
+        if next.is_none() {
+            return Ok(stored);
+        }
+        anyhow::ensure!(next != cursor, "home_list gave the same page twice");
+        cursor = next;
+    }
+}
+
+enum Outcome {
+    Applied { revision: u64, present: u64 },
+    Conflict(ToolError),
+}
+
+/// Sends the ops, each batch against the revision that the one before made.
+/// `present` is the count of present rows, which the answers move.
+async fn send<B: MapBackend>(
+    backend: &B,
+    stored: &Stored,
+    ops: &[Value],
+    mut present: u64,
+    summary: &mut Summary,
+) -> anyhow::Result<Outcome> {
+    let mut revision = stored.revision;
+    let sent = &mut summary.sent;
+    for batch in ops.chunks(stored.batch_ops) {
+        let arguments = json!({"revision": revision, "ops": batch});
+        sent.bytes += arguments.to_string().len() as u64;
+        let reply = match backend.apply(arguments).await {
+            Ok(reply) => reply,
+            Err(error) if error.code == "CONFLICT" => return Ok(Outcome::Conflict(error)),
+            Err(error) => return Err(anyhow::Error::new(error).context("home_apply")),
+        };
+        sent.batches += 1;
+        sent.ops.count(batch);
+        summary.copies_left |= reply["copies_left"] == true;
+        let applied = |op: &str| reply["applied"][op].as_u64();
+        let counts = (applied("add"), applied("back"), applied("gone"));
+        let (Some(next), (Some(add), Some(back), Some(gone))) =
+            (reply["revision"].as_u64(), counts)
+        else {
+            anyhow::bail!("the answer of home_apply has another shape than this mapper reads");
+        };
+        revision = next;
+        present = (present + add + back).saturating_sub(gone);
+    }
+    Ok(Outcome::Applied { revision, present })
+}
+
+/// 16 random bytes as 32 lowercase hex characters. A key is made from no name
+/// and no path, so it tells nothing and never has to change.
+pub fn new_key() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::cell::RefCell;
+    use std::collections::{HashMap, VecDeque};
+    use std::path::Path;
+
+    use super::super::model::{BATCH_OPS, Model};
+    use super::super::testing::{Locked, is_superuser, put};
+    use super::super::walk::walk_for_tests;
+    use super::*;
+
+    /// The backend's rules in memory, with every request that came in.
+    #[derive(Default)]
+    pub(in crate::map) struct InMemory {
+        pub(in crate::map) model: RefCell<Model>,
+        pub(in crate::map) lists: RefCell<Vec<Value>>,
+        pub(in crate::map) applies: RefCell<Vec<Value>>,
+        pub(in crate::map) chooses: RefCell<Vec<Value>>,
+        pub(in crate::map) puts: RefCell<Vec<Value>>,
+        /// The error of each of the next `home_put` calls, or `None` for a call
+        /// that is answered by the rules.
+        pub(in crate::map) answers: RefCell<VecDeque<Option<ToolError>>>,
+        pub(in crate::map) part_bytes: usize,
+        /// Called after each `home_put` that is taken.
+        on_put: RefCell<Option<OnPut>>,
+        /// By the key of its row: `upload`, and the `content_hash`.
+        uploads: RefCell<HashMap<String, (String, Option<String>)>>,
+        copies: RefCell<HashMap<String, Vec<u8>>>,
+        unfinished: RefCell<HashMap<String, Vec<u8>>>,
+        /// How many of the next batches find that another run was faster.
+        conflicts: RefCell<u32>,
+        /// The same, from the first batch that is applied on.
+        later_conflicts: RefCell<u32>,
+        /// Whether the map changes between any two pages.
+        restless: bool,
+        /// The backend cannot be reached for anything but `chosen` and `home_put`.
+        pub(in crate::map) lists_fail: RefCell<bool>,
+        /// Whether the answer to a batch says that copies are left.
+        pub(in crate::map) copies_left: bool,
+        pub(in crate::map) max_file: Option<u64>,
+        pub(in crate::map) page_rows: usize,
+    }
+
+    type OnPut = Box<dyn FnMut(&Value)>;
+
+    impl InMemory {
+        pub(in crate::map) fn new() -> Self {
+            Self {
+                page_rows: 2_000,
+                part_bytes: 8 << 20,
+                ..Self::default()
+            }
+        }
+
+        /// Puts a file in the list of the chosen ones, or changes its state there.
+        pub(in crate::map) fn set_upload(&self, path: &str, state: &str) {
+            let key = self.model.borrow().key(path);
+            self.uploads.borrow_mut().entry(key).or_default().0 = state.into();
+        }
+
+        pub(in crate::map) fn on_put(&self, then: impl FnMut(&Value) + 'static) {
+            *self.on_put.borrow_mut() = Some(Box::new(then));
+        }
+
+        pub(in crate::map) fn copy(&self, path: &str) -> Vec<u8> {
+            self.copies.borrow()[&self.model.borrow().key(path)].clone()
+        }
+
+        /// The rules of `home.put` as `docs/daemon-protocol.md` states them.
+        fn take(&self, call: &Value) -> Result<Value, ToolError> {
+            use base64::Engine as _;
+            use sha2::Digest;
+            let sha = |bytes: &[u8]| -> String {
+                let digest = sha2::Sha256::digest(bytes);
+                digest.iter().map(|byte| format!("{byte:02x}")).collect()
+            };
+            let refused = |text: &str| {
+                Err(ToolError {
+                    code: "UPLOAD_REFUSED".into(),
+                    message: text.into(),
+                })
+            };
+            let key = call["key"].as_str().unwrap().to_owned();
+            let (hash, size) = (call["sha256"].as_str().unwrap(), call["size"].as_u64());
+            let stored = self.model.borrow().stored();
+            let Some(row) = stored.rows.iter().find(|row| row.key == key) else {
+                return refused("not_mapped: no such file");
+            };
+            let mut uploads = self.uploads.borrow_mut();
+            let Some(upload) = uploads.get_mut(&key) else {
+                return refused("not_chosen: no choice");
+            };
+            if row.size != size || row.mtime.as_deref() != call["mtime"].as_str() {
+                return refused("changed: another size or time");
+            }
+            let mut copies = self.copies.borrow_mut();
+            let mut unfinished = self.unfinished.borrow_mut();
+            let whole = if let Some(data) = call["data"].as_str() {
+                let data = base64::engine::general_purpose::STANDARD.decode(data);
+                let data = data.unwrap();
+                assert!(!data.is_empty() && data.len() <= self.part_bytes);
+                let held = unfinished.entry(key.clone()).or_default();
+                let offset = call["offset"].as_u64().unwrap() as usize;
+                if offset == 0 {
+                    held.clear();
+                }
+                if held.len() != offset {
+                    return refused("out_of_order: another number of bytes is there");
+                }
+                held.extend(data);
+                assert!(held.len() as u64 <= size.unwrap());
+                (held.len() as u64 == size.unwrap()).then(|| held.clone())
+            } else {
+                assert!(call.get("offset").is_none());
+                let same = copies.values().find(|copy| sha(copy) == hash).cloned();
+                same.or_else(|| (size == Some(0)).then(Vec::new))
+            };
+            let received = match &whole {
+                Some(whole) => whole.len(),
+                None if call.get("data").is_none() => 0,
+                None => unfinished[&key].len(),
+            };
+            let held = whole.is_some();
+            if let Some(whole) = whole {
+                if sha(&whole) != hash {
+                    return refused("hash_mismatch: other bytes");
+                }
+                copies.insert(key.clone(), whole);
+                *upload = ("kept".into(), Some(hash.to_owned()));
+            }
+            Ok(json!({"key": key, "held": held, "received": received,
+                      "part_bytes": self.part_bytes}))
+        }
+
+        pub(in crate::map) fn bodies(&self) -> Vec<Value> {
+            let all = [&self.lists, &self.applies, &self.chooses, &self.puts];
+            all.iter().flat_map(|sent| sent.borrow().clone()).collect()
+        }
+    }
+
+    impl MapBackend for InMemory {
+        async fn list(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.lists.borrow_mut().push(arguments.clone());
+            if *self.lists_fail.borrow() {
+                return Err(ToolError {
+                    code: crate::mcp_client::TRANSPORT.into(),
+                    message: "no route".into(),
+                });
+            }
+            let mut model = self.model.borrow_mut();
+            let from = arguments["cursor"].as_str().map_or(0, |cursor| {
+                cursor.strip_prefix("row:").unwrap().parse().unwrap()
+            });
+            if self.restless && from > 0 {
+                model.revision += 1;
+            }
+            let stored = model.stored();
+            let rows: Vec<Value> = stored
+                .rows
+                .iter()
+                .skip(from)
+                .take(self.page_rows)
+                .map(|row| {
+                    json!({
+                        "_key": row.key, "kind": match row.kind {
+                            super::super::wire::RowKind::Folder => "folder",
+                            super::super::wire::RowKind::File => "file",
+                        },
+                        "parent": row.parent, "name": row.name, "present": row.present,
+                        "dev": row.dev, "ino": row.ino, "btime": row.btime,
+                        "closed": row.closed, "repo": row.repo, "size": row.size,
+                        "mtime": row.mtime, "link": row.link,
+                        "first_seen": "2026-12-24T10:11:12.000000000Z",
+                    })
+                })
+                .collect();
+            let after = from + rows.len();
+            let next = (after < stored.rows.len()).then(|| format!("row:{after}"));
+            Ok(json!({
+                "revision": stored.revision, "rows": rows, "next": next,
+                "limits": {"batch_ops": BATCH_OPS, "list_limit": 2000},
+            }))
+        }
+
+        async fn apply(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.applies.borrow_mut().push(arguments.clone());
+            let refused = |code: &str, message: &str| {
+                Err(ToolError {
+                    code: code.into(),
+                    message: message.into(),
+                })
+            };
+            let mut model = self.model.borrow_mut();
+            if *self.conflicts.borrow() > 0 {
+                *self.conflicts.borrow_mut() -= 1;
+                model.revision += 1;
+            }
+            let revision = arguments["revision"].as_u64().unwrap();
+            if revision != model.revision {
+                return refused("CONFLICT", "the map is at another revision");
+            }
+            let ops = arguments["ops"].as_array().unwrap();
+            model
+                .apply_batch(revision, ops)
+                .or_else(|why| refused("INVALID_PARAMS", &why))
+                .map(|mut reply| {
+                    *self.conflicts.borrow_mut() += self.later_conflicts.take();
+                    if self.copies_left {
+                        reply["copies_left"] = json!(true);
+                    }
+                    reply
+                })
+        }
+
+        /// It keeps the request. What a choice covers is the backend's to say.
+        async fn choose(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.chooses.borrow_mut().push(arguments);
+            Ok(json!({"choices": [], "more": false}))
+        }
+
+        /// Pages over all rows, as the backend does, so one can hold no chosen file.
+        async fn chosen(&self, cursor: Option<String>) -> Result<Value, ToolError> {
+            let from: usize = cursor.map_or(0, |cursor| cursor.parse().unwrap());
+            let stored = self.model.borrow().stored();
+            let uploads = self.uploads.borrow();
+            let page = stored.rows.iter().skip(from).take(self.page_rows);
+            let rows = page.filter_map(|row| {
+                let (upload, hash) = uploads.get(&row.key).filter(|_| row.present)?;
+                Some(json!({"_key": row.key, "kind": "file", "name": row.name,
+                            "upload": upload, "content_hash": hash}))
+            });
+            let after = from + self.page_rows;
+            let next = (after < stored.rows.len()).then(|| after.to_string());
+            Ok(
+                json!({"revision": stored.revision, "rows": rows.collect::<Vec<_>>(),
+                      "next": next, "limits": {"batch_ops": BATCH_OPS, "list_limit": 2000,
+                                               "max_file": self.max_file}}),
+            )
+        }
+
+        async fn put(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.puts.borrow_mut().push(arguments.clone());
+            if let Some(Some(error)) = self.answers.borrow_mut().pop_front() {
+                return Err(error);
+            }
+            let answer = self.take(&arguments)?;
+            if let Some(then) = self.on_put.borrow_mut().as_mut() {
+                then(&arguments);
+            }
+            Ok(answer)
+        }
+    }
+
+    /// Walks a tree that a test made, with no git configuration of the machine.
+    fn walk(root: &Path, settings: &Settings) -> Walk {
+        walk_for_tests(root, settings).unwrap()
+    }
+
+    const REAL: Asked = Asked {
+        dry_run: false,
+        allow_large_removal: false,
+    };
+    const DRY: Asked = Asked {
+        dry_run: true,
+        allow_large_removal: false,
+    };
+
+    pub(in crate::map) async fn map_with(
+        backend: &InMemory,
+        root: &Path,
+        settings: &Settings,
+    ) -> Summary {
+        let walk = walk(root, settings);
+        run(backend, &walk, settings, REAL).await.unwrap()
+    }
+
+    pub(in crate::map) async fn map(backend: &InMemory, root: &Path) -> Summary {
+        map_with(backend, root, &Settings::default()).await
+    }
+
+    #[tokio::test]
+    async fn a_run_pages_the_map_and_chains_the_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..4_500 {
+            put(dir.path(), &format!("d/{n:04}"), "");
+        }
+        let backend = InMemory::new();
+        let first = map(&backend, dir.path()).await;
+        assert_eq!((first.stored, first.revision), (4_501, 3));
+        assert_eq!((first.sent.ops.add, first.sent.batches), (4_501, 3));
+        let revisions: Vec<_> = backend
+            .applies
+            .borrow()
+            .iter()
+            .map(|body| body["revision"].clone())
+            .collect();
+        assert_eq!(revisions, [0, 1, 2]);
+
+        backend.lists.borrow_mut().clear();
+        let second = map(&backend, dir.path()).await;
+        let cursors: Vec<_> = backend
+            .lists
+            .borrow()
+            .iter()
+            .map(|body| body.get("cursor").cloned())
+            .collect();
+        assert_eq!(
+            cursors,
+            [None, Some(json!("row:2000")), Some(json!("row:4000"))]
+        );
+        assert_eq!(second.sent, Sent::default(), "a second run sends nothing");
+        assert_eq!((second.stored, second.revision), (4_501, 3));
+    }
+
+    #[tokio::test]
+    async fn a_conflict_starts_the_read_again_and_a_third_one_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a/x", "");
+        let backend = InMemory::new();
+        *backend.conflicts.borrow_mut() = 2;
+        let summary = map(&backend, dir.path()).await;
+        assert_eq!((summary.stored, summary.sent.batches), (2, 1));
+        assert_eq!(backend.lists.borrow().len(), 3);
+        assert_eq!(backend.applies.borrow().len(), 3);
+
+        let backend = InMemory::new();
+        *backend.conflicts.borrow_mut() = 3;
+        let walk = walk(dir.path(), &Settings::default());
+        let error = format!(
+            "{:#}",
+            run(&backend, &walk, &Settings::default(), REAL)
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            error.contains("CONFLICT") && error.contains("3 batches"),
+            "{error}"
+        );
+        assert_eq!(backend.applies.borrow().len(), 3);
+        assert_eq!(backend.model.borrow().present(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_map_that_changes_between_its_pages_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a/x", "");
+        let mut backend = InMemory::new();
+        map(&backend, dir.path()).await;
+        backend.lists.borrow_mut().clear();
+        (backend.restless, backend.page_rows) = (true, 1);
+        let walk = walk(dir.path(), &Settings::default());
+        let error = run(&backend, &walk, &Settings::default(), REAL)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("changed each time"), "{error}");
+        assert_eq!(backend.lists.borrow().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn another_refusal_stops_the_run_with_its_code_and_text() {
+        struct Refuses;
+        impl MapBackend for Refuses {
+            async fn list(&self, _: Value) -> Result<Value, ToolError> {
+                Err(ToolError {
+                    code: "ACCESS_DENIED".into(),
+                    message: "this client holds no database".into(),
+                })
+            }
+            async fn choose(&self, _: Value) -> Result<Value, ToolError> {
+                unreachable!("a map run chooses nothing")
+            }
+            async fn chosen(&self, _: Option<String>) -> Result<Value, ToolError> {
+                unreachable!("a map run asks for no chosen file")
+            }
+            async fn put(&self, _: Value) -> Result<Value, ToolError> {
+                unreachable!("a map run sends no file")
+            }
+            async fn apply(&self, _: Value) -> Result<Value, ToolError> {
+                unreachable!("nothing is sent after a refused read")
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let walk = walk(dir.path(), &Settings::default());
+        let error = format!(
+            "{:#}",
+            run(&Refuses, &walk, &Settings::default(), REAL)
+                .await
+                .unwrap_err()
+        );
+        assert_eq!(
+            error,
+            "home_list: ACCESS_DENIED: this client holds no database"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_sends_no_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a/x", "");
+        put(dir.path(), "a/y", "");
+        let backend = InMemory::new();
+        map(&backend, dir.path()).await;
+        backend.applies.borrow_mut().clear();
+        std::fs::remove_file(dir.path().join("a/x")).unwrap();
+        put(dir.path(), "b", "");
+        let walk = walk(dir.path(), &Settings::default());
+        let summary = run(&backend, &walk, &Settings::default(), DRY)
+            .await
+            .unwrap();
+        assert!(backend.applies.borrow().is_empty());
+        assert_eq!(summary.sent, Sent::default());
+        let would_send = summary.would_send.unwrap();
+        assert_eq!((would_send.add, would_send.gone), (1, 1));
+        // What is stored now, and not what would be.
+        assert_eq!((summary.stored, summary.revision), (3, 1));
+        assert!(summary.dry_run);
+    }
+
+    /// The whole of what leaves the machine, field by field.
+    #[tokio::test]
+    async fn every_request_holds_only_listed_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "Documents/a.md", "the text of a file");
+        put(root, "Documents/letters/b.md", "the text of a file");
+        put(root, "proj/.git/HEAD", "the text of a file");
+        put(root, "proj/.gitignore", "marker-of-a-rule\n[z-a]\n");
+        put(root, "Big/data", "the text of a file");
+        put(root, "marker-private/marker-inside", "the text of a file");
+        std::os::unix::fs::symlink("marker-link-target", root.join("link")).unwrap();
+        let settings = Settings {
+            private: vec!["marker-private".into(), "Documents/letters".into()],
+            closed: vec!["Big".into()],
+            ..Settings::default()
+        };
+        let backend = InMemory::new();
+        let seen = walk(root, &settings);
+        assert_eq!(seen.notices.len(), 1);
+        run(&backend, &seen, &settings, REAL).await.unwrap();
+        // A second run with a changed tree, for the other ops.
+        std::fs::rename(root.join("Documents"), root.join("Papers")).unwrap();
+        std::fs::remove_file(root.join("link")).unwrap();
+        put(root, "Papers/a.md", "the longer text of a file");
+        let settings = Settings {
+            private: vec!["marker-private".into(), "Papers/letters".into()],
+            ..settings
+        };
+        let summary = map_with(&backend, root, &settings).await;
+        let ops = &summary.sent.ops;
+        assert_eq!((ops.moves, ops.change, ops.gone), (1, 1, 1));
+
+        let within = |value: &Value, allowed: &[&str]| {
+            for field in value.as_object().unwrap().keys() {
+                assert!(allowed.contains(&field.as_str()), "{field} in {value}");
+            }
+        };
+        for body in backend.applies.borrow().iter() {
+            within(body, &["revision", "ops"]);
+            for op in body["ops"].as_array().unwrap() {
+                within(op, &["op", "key", "parent", "name", "node"]);
+                if let Some(node) = op.get("node") {
+                    within(
+                        node,
+                        &[
+                            "kind", "dev", "ino", "btime", "size", "mtime", "link", "closed",
+                            "repo",
+                        ],
+                    );
+                }
+            }
+        }
+        for body in backend.lists.borrow().iter() {
+            within(body, &["limit", "cursor", "paths"]);
+            assert_eq!(body["paths"], json!(false));
+        }
+        for body in backend.bodies() {
+            let text = body.to_string();
+            for marker in ["text of a file", "marker-", "letters", "data", "z-a"] {
+                assert!(!text.contains(marker), "{marker} in {text}");
+            }
+        }
+        let summary = serde_json::to_string(&summary).unwrap();
+        for name in ["marker", "Papers", "Big", "letters"] {
+            assert!(!summary.contains(name), "{summary}");
+        }
+    }
+
+    /// S21: a folder is mapped, then listed as private. The next run takes its
+    /// rows off the map, and names it in no request.
+    #[tokio::test]
+    async fn a_folder_made_private_later_leaves_no_row() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "diary/2026/may", "");
+        put(dir.path(), "x", "");
+        let backend = InMemory::new();
+        assert_eq!(map(&backend, dir.path()).await.stored, 4);
+        backend.applies.borrow_mut().clear();
+        backend.lists.borrow_mut().clear();
+        let settings = Settings {
+            private: vec!["diary".into()],
+            ..Settings::default()
+        };
+        let summary = map_with(&backend, dir.path(), &settings).await;
+        assert_eq!((summary.sent.ops.gone, summary.stored), (3, 1));
+        let rows = backend.model.borrow().stored().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "x");
+        for body in backend.bodies() {
+            assert!(!body.to_string().contains("diary"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_file_is_mapped_without_being_opened() {
+        if is_superuser() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "shut", "12345");
+        let _locked = Locked::new(dir.path().join("shut"));
+        let backend = InMemory::new();
+        map(&backend, dir.path()).await;
+        let applies = backend.applies.borrow();
+        assert_eq!(applies[0]["ops"][0]["node"]["size"], json!(5));
+    }
+
+    #[tokio::test]
+    async fn the_root_path_never_leaves() {
+        let dir = tempfile::Builder::new()
+            .prefix("marker-root")
+            .tempdir()
+            .unwrap();
+        put(dir.path(), "a/x", "");
+        let backend = InMemory::new();
+        map(&backend, dir.path()).await;
+        for body in backend.bodies() {
+            assert!(!body.to_string().contains("marker-root"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tree_of_20000_files_maps_in_bounded_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in 0..100 {
+            let folder = dir.path().join(format!("d{folder:02}"));
+            std::fs::create_dir(&folder).unwrap();
+            for file in 0..200 {
+                std::fs::File::create(folder.join(format!("{file:03}"))).unwrap();
+            }
+        }
+        let backend = InMemory::new();
+        let summary = map(&backend, dir.path()).await;
+        assert_eq!(summary.stored, 20_100);
+        assert_eq!(
+            summary.stored,
+            summary.walked.folders + summary.walked.files
+        );
+        let sizes: Vec<_> = backend
+            .applies
+            .borrow()
+            .iter()
+            .map(|body| body["ops"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(sizes.iter().max(), Some(&BATCH_OPS));
+        assert_eq!(sizes.len(), 11);
+    }
+
+    #[tokio::test]
+    async fn copies_that_the_backend_could_not_remove_are_told() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..=BATCH_OPS {
+            put(dir.path(), &format!("{n}.md"), "");
+        }
+        let settings = Settings::default();
+        let walk = walk(dir.path(), &settings);
+        for (copies_left, later_conflicts) in [(false, 0), (true, 0), (true, 9)] {
+            let backend = InMemory {
+                copies_left,
+                later_conflicts: RefCell::new(later_conflicts),
+                ..InMemory::new()
+            };
+            let told = run(&backend, &walk, &settings, REAL).await;
+            if later_conflicts == 0 {
+                assert_eq!(told.unwrap().copies_left, copies_left);
+            } else {
+                // The first batch was stored, and the run stopped after it.
+                let error = format!("{:#}", told.unwrap_err());
+                assert!(error.starts_with(COPIES_LEFT), "{error}");
+                assert!(error.contains("CONFLICT"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_summary_counts_what_was_walked_and_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "a/x", "12");
+        put(root, ".hidden/x", "");
+        put(root, "proj/.git/HEAD", "");
+        put(root, "proj/.gitignore", "[z-a]\n");
+        std::os::unix::fs::symlink("a", root.join("link")).unwrap();
+        super::super::testing::make_pipe(&root.join("pipe"));
+        let summary = map(&InMemory::new(), root).await;
+        let bytes = summary.sent.bytes;
+        assert!(bytes > 0);
+        let expected = json!({
+            "walked": {"folders": 4, "files": 2, "links": 1, "closed": 2},
+            "skipped": {"not_utf8": 0, "special": 1, "vanished": 0, "name_too_long": 0},
+            "rules": {"left_out": 1, "notices": 1},
+            "stored": 6, "kept": 0, "copies_left": false,
+            "sent": {"add": 6, "move": 0, "change": 0, "gone": 0, "back": 0,
+                     "batches": 1, "bytes": bytes},
+            "content_bytes_sent": 0, "revision": 1, "dry_run": false,
+        });
+        assert_eq!(serde_json::to_value(&summary).unwrap(), expected);
+    }
+
+    /// Nine rows: `Media`, `Work` with six files, and a file.
+    fn nine(root: &Path) {
+        put(root, "Media/a", "");
+        for n in 0..5 {
+            put(root, &format!("Work/{n}"), "");
+        }
+        put(root, "x", "");
+    }
+
+    /// A missing mount, or one try of `--root` with another folder.
+    #[tokio::test]
+    async fn a_run_that_would_empty_the_map_stops_before_it_sends() {
+        let dir = tempfile::tempdir().unwrap();
+        nine(dir.path());
+        let backend = InMemory::new();
+        assert_eq!(map(&backend, dir.path()).await.stored, 9);
+        backend.applies.borrow_mut().clear();
+        let none = Settings::default();
+
+        let empty = tempfile::tempdir().unwrap();
+        let media = dir.path().join("Media");
+        for (root, gone) in [(empty.path(), 9), (media.as_path(), 8)] {
+            let walk = walk(root, &none);
+            let error = run(&backend, &walk, &none, REAL).await.unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains(&format!("{gone} of the 9 ")), "{error}");
+            assert!(error.contains("--allow-large-removal"), "{error}");
+            let summary = run(&backend, &walk, &none, DRY).await.unwrap();
+            assert_eq!(summary.would_stop, Some(true));
+            assert_eq!(summary.would_send.unwrap().gone, gone);
+        }
+        assert!(backend.applies.borrow().is_empty());
+
+        let meant = Asked {
+            allow_large_removal: true,
+            ..REAL
+        };
+        let walk = walk(&media, &none);
+        let summary = run(&backend, &walk, &none, meant).await.unwrap();
+        assert_eq!((summary.sent.ops.gone, summary.stored), (8, 1));
+    }
+
+    #[tokio::test]
+    async fn an_empty_folder_always_stops_and_a_small_map_may_shrink() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c", "d"] {
+            put(dir.path(), name, "");
+        }
+        let backend = InMemory::new();
+        map(&backend, dir.path()).await;
+        for name in ["a", "b", "c"] {
+            std::fs::remove_file(dir.path().join(name)).unwrap();
+        }
+        assert_eq!(map(&backend, dir.path()).await.stored, 1);
+        std::fs::remove_file(dir.path().join("d")).unwrap();
+        let none = Settings::default();
+        let walk = walk(dir.path(), &none);
+        assert!(run(&backend, &walk, &none, REAL).await.is_err());
+        // With nothing on the map there is nothing to lose.
+        assert!(run(&InMemory::new(), &walk, &none, REAL).await.is_ok());
+    }
+
+    /// Privacy wins over the stop: the first run after an entry is written takes
+    /// the names off the map, and nobody has to look at a timer's log for it.
+    #[tokio::test]
+    async fn what_the_settings_take_off_the_map_stops_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for n in 0..8 {
+            put(root, &format!("Diary/{n}"), "");
+        }
+        put(root, "x", "");
+        let private = Settings {
+            private: vec!["Diary".into()],
+            ..Settings::default()
+        };
+        let closed = Settings {
+            closed: vec!["Diary".into()],
+            ..Settings::default()
+        };
+        for (settings, stored) in [(&closed, 2), (&private, 1)] {
+            let backend = InMemory::new();
+            assert_eq!(map(&backend, root).await.stored, 10);
+            assert_eq!(map_with(&backend, root, settings).await.stored, stored);
+        }
+
+        // The folder holds nothing but what is private, and so did the map.
+        let backend = InMemory::new();
+        std::fs::remove_file(root.join("x")).unwrap();
+        map(&backend, root).await;
+        assert_eq!(map_with(&backend, root, &private).await.stored, 0);
+    }
+
+    /// The label of the row says "ignored", because that check comes first. The
+    /// settings close the folder all the same.
+    #[tokio::test]
+    async fn a_closed_folder_that_a_rule_ignores_too_stops_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for n in 0..8 {
+            put(root, &format!("Big/{n}"), "");
+        }
+        put(root, "x", "");
+        let backend = InMemory::new();
+        map(&backend, root).await;
+        put(root, ".hadesignore", "Big\n");
+        let closed = Settings {
+            closed: vec!["Big".into()],
+            ..Settings::default()
+        };
+        let seen = walk(root, &closed);
+        let error = run(&backend, &seen, &Settings::default(), REAL).await;
+        assert_eq!(error.unwrap().stored, 2, "the walk knows the closed folder");
+        let rows = backend.model.borrow().stored().rows;
+        assert!(
+            rows.iter()
+                .any(|row| row.closed.as_deref() == Some("ignored"))
+        );
+
+        // The rule alone still stops the run.
+        let backend = InMemory::new();
+        std::fs::remove_file(root.join(".hadesignore")).unwrap();
+        map(&backend, root).await;
+        put(root, ".hadesignore", "Big\n");
+        let none = Settings::default();
+        assert!(
+            run(&backend, &walk(root, &none), &none, REAL)
+                .await
+                .is_err()
+        );
+    }
+
+    /// A missing disk is not hidden by a private entry.
+    #[tokio::test]
+    async fn the_rest_of_the_map_still_counts_beside_a_private_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for n in 0..20 {
+            put(root, &format!("Diary/{n}"), "");
+        }
+        for n in 0..5 {
+            put(root, &format!("Work/{n}"), "");
+        }
+        put(root, "x", "");
+        let backend = InMemory::new();
+        assert_eq!(map(&backend, root).await.stored, 28);
+        backend.applies.borrow_mut().clear();
+        let private = Settings {
+            private: vec!["Diary".into()],
+            ..Settings::default()
+        };
+        // Six of the seven others, which are few beside the 28.
+        std::fs::remove_dir_all(root.join("Work")).unwrap();
+        let seen = walk(root, &private);
+        let error = run(&backend, &seen, &private, REAL).await.unwrap_err();
+        assert!(error.to_string().contains("6 of the 7 "), "{error}");
+        // And with nothing but the private folder there.
+        std::fs::remove_file(root.join("x")).unwrap();
+        let seen = walk(root, &private);
+        let error = run(&backend, &seen, &private, REAL).await.unwrap_err();
+        assert!(error.to_string().contains("7 of the 7 "), "{error}");
+        assert!(error.to_string().contains("21 more"), "{error}");
+        assert!(backend.applies.borrow().is_empty());
+        let dry = run(&backend, &seen, &private, DRY).await.unwrap();
+        assert_eq!(dry.would_stop, Some(true));
+        assert!(dry.stop_text.contains("7 of the 7 "), "{}", dry.stop_text);
+    }
+
+    #[tokio::test]
+    async fn half_of_the_map_may_go() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..10 {
+            put(dir.path(), &format!("{n}"), "");
+        }
+        let backend = InMemory::new();
+        map(&backend, dir.path()).await;
+        for n in 0..5 {
+            std::fs::remove_file(dir.path().join(format!("{n}"))).unwrap();
+        }
+        assert_eq!(map(&backend, dir.path()).await.stored, 5);
+    }
+
+    /// Both ways in which a folder is not read, on a real tree.
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_read_once_keeps_its_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "Docs/a/b", "");
+        put(root, "Docs/diary/may", "");
+        put(root, "x", "");
+        let backend = InMemory::new();
+        map(&backend, root).await;
+        let before = backend.model.borrow().stored().rows;
+        backend.applies.borrow_mut().clear();
+
+        put(root, "Docs/.hadesignore", "./a\n");
+        let summary = map(&backend, root).await;
+        assert!(backend.applies.borrow().is_empty());
+        assert_eq!((summary.stored, summary.kept), (6, 4));
+        assert_eq!(summary.kept_in[0].place, "Docs");
+        std::fs::remove_file(root.join("Docs/.hadesignore")).unwrap();
+        if !is_superuser() {
+            let _locked = Locked::new(root.join("Docs"));
+            assert_eq!(map(&backend, root).await.kept, 4);
+        }
+        assert_eq!(map(&backend, root).await.sent, Sent::default());
+        assert_eq!(backend.model.borrow().stored().rows, before);
+
+        put(root, "Docs/.hadesignore", "./a\n");
+        let private = Settings {
+            private: vec!["Docs/diary".into()],
+            ..Settings::default()
+        };
+        let summary = map_with(&backend, root, &private).await;
+        assert_eq!((summary.sent.ops.gone, summary.kept), (2, 2));
+        let paths = backend.model.borrow().paths();
+        assert_eq!(paths, ["Docs", "Docs/a", "Docs/a/b", "x"]);
+    }
+
+    #[tokio::test]
+    async fn a_folder_moved_with_a_link_left_behind_keeps_its_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "Media/a", "");
+        put(root, "proj/src/main", "");
+        put(root, "proj/b", "");
+        let backend = InMemory::new();
+        map(&backend, root).await;
+        std::fs::rename(root.join("proj"), root.join("Media/proj")).unwrap();
+        std::os::unix::fs::symlink("Media/proj", root.join("proj")).unwrap();
+        let ops = map(&backend, root).await.sent.ops;
+        assert_eq!((ops.moves, ops.add, ops.gone), (1, 1, 0));
+    }
+
+    #[test]
+    fn a_new_key_is_32_lowercase_hex_and_two_are_never_equal() {
+        let keys: std::collections::HashSet<String> = (0..1_000).map(|_| new_key()).collect();
+        assert_eq!(keys.len(), 1_000);
+        for key in keys {
+            let hex = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+            assert!(key.len() == 32 && key.bytes().all(hex), "{key}");
+        }
+    }
+}

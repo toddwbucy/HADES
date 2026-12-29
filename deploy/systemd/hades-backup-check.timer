@@ -1,0 +1,13 @@
+# Runs hades-backup-check.service (s33). Install: see hades-backup.service.
+
+[Unit]
+Description=Morning check that every database has a fresh HADES backup
+
+[Timer]
+# After the night's run has had its time, and again after a boot, so that a host
+# that is only on for part of the day is still checked (s33).
+OnCalendar=*-*-* 09:00:00
+OnBootSec=20min
+
+[Install]
+WantedBy=timers.target

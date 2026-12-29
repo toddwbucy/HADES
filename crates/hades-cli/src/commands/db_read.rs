@@ -354,50 +354,103 @@ fn export_page<'a>(
 
 /// `hades db index-status [--collection C] [--format F]`
 ///
-/// CLI-only — shows vector index info for embedding collections.
+/// CLI-only: what is on each vector collection, and what `create-index` would
+/// do next.
 pub async fn run_index_status(
     config: &HadesConfig,
     collection: Option<&str>,
     format: &str,
 ) -> Result<()> {
+    use hades_core::db::vector_index;
+
     let fmt = OutputFormat::parse(format)?;
-    use hades_core::db::collections::CollectionProfile;
-    use hades_core::db::index;
-
-    let pool = ArangoPool::from_config(config).context("failed to connect to ArangoDB")?;
-
-    let collections: Vec<&str> = if let Some(c) = collection {
-        vec![c]
-    } else {
-        CollectionProfile::all()
+    let collections = match collection {
+        Some(collection) => {
+            vector_index::check_collection(collection).map_err(anyhow::Error::msg)?;
+            vec![collection]
+        }
+        None => vector_index::vector_sources()
             .iter()
-            .map(|(_, p)| p.embeddings)
-            .collect()
+            .map(|source| source.collection)
+            .collect(),
     };
 
-    let mut results = Vec::new();
-    for col in &collections {
-        let indexes = match index::list_indexes(&pool, col).await {
-            Ok(idx) => idx,
-            Err(e) if e.is_not_found() => Vec::new(),
-            Err(e) => {
-                anyhow::bail!("failed to list indexes for '{col}': {e}");
-            }
-        };
-        let vector_idx = indexes.iter().find(|i| i.index_type == "vector");
-        results.push(json!({
-            "collection": col,
-            "has_vector_index": vector_idx.is_some(),
-            "vector_index": vector_idx.map(|i| json!({
-                "id": i.id,
-                "fields": i.fields,
-                "params": i.params,
-            })),
-            "total_indexes": indexes.len(),
-        }));
+    let pool = ArangoPool::from_config(config).context("failed to connect to ArangoDB")?;
+    let mut indexes = Vec::new();
+    for collection in collections {
+        indexes.push(
+            vector_index::status(&pool, &config.vector_index, collection)
+                .await
+                .with_context(|| format!("failed to read the vector index of '{collection}'"))?,
+        );
     }
 
-    output::print_output("db.index-status", json!({ "indexes": results }), &fmt);
+    output::print_output("db.index-status", json!({ "indexes": indexes }), &fmt);
+    Ok(())
+}
+
+/// `hades db index-verify [--collection C] [--probes N] [--limit N] [--min-overlap X] [--format F]`
+///
+/// CLI-only: the operator's check of the vector index against the scan (s32).
+pub async fn run_index_verify(
+    config: &HadesConfig,
+    collection: Option<&str>,
+    probes: u32,
+    limit: u32,
+    min_overlap: f64,
+    format: &str,
+) -> Result<()> {
+    use hades_core::db::collections::CollectionProfile;
+    use hades_core::db::vector_index::{self, VectorSource};
+    use hades_core::db::vector_rank::{self, VerifyError};
+
+    const COMMAND: &str = "db.index-verify";
+
+    let fmt = OutputFormat::parse(format)?;
+    let source = match collection {
+        Some(collection) => vector_index::source_of(collection).map_err(anyhow::Error::msg)?,
+        None => VectorSource::text(CollectionProfile::default_profile()),
+    };
+    let pool = ArangoPool::from_config(config).context("failed to connect to ArangoDB")?;
+    let verified = vector_rank::verify(
+        &pool,
+        &config.vector_index,
+        &source,
+        probes,
+        limit,
+        min_overlap,
+    )
+    .await;
+    let report = match verified {
+        Ok(report) => report,
+        // A refusal is an answer to the question asked, so a script gets it on
+        // stdout. `main` puts the same words on stderr.
+        Err(
+            refusal @ (VerifyError::NoIndex { .. }
+            | VerifyError::AboveScanCap { .. }
+            | VerifyError::IndexChanged { .. }),
+        ) => {
+            output::print_error_envelope(COMMAND, &refusal.to_string(), None);
+            return Err(refusal.into());
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to verify the index of '{}'", source.collection));
+        }
+    };
+
+    output::print_output_with_success(COMMAND, serde_json::to_value(&report)?, &fmt, report.pass);
+    if !report.pass {
+        anyhow::bail!(
+            "the vector index of '{}' did not pass: mean overlap {} where {} is required, \
+             and {} of {} probes were not answered by the index. The index was not changed",
+            report.collection,
+            report.mean_overlap,
+            report.required_overlap,
+            report.fallbacks,
+            report.probes
+        );
+    }
     Ok(())
 }
 
@@ -429,4 +482,44 @@ pub async fn run_databases(config: &HadesConfig, format: &str) -> Result<()> {
         &fmt,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every name but the first would leave a request path, had it reached one
+    /// (s37).
+    const REFUSED: [&str; 5] = ["documents", "../../_api/version", "..", "embeddings/..", ""];
+
+    #[tokio::test]
+    async fn index_status_refuses_a_collection_no_profile_names_before_any_io() {
+        // No database is configured, so getting as far as a client would fail
+        // with another message.
+        for collection in REFUSED {
+            let error = run_index_status(&HadesConfig::default(), Some(collection), "json")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("'{collection}'")), "{error}");
+            for source in hades_core::db::vector_index::vector_sources() {
+                assert!(error.contains(source.collection), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn index_verify_refuses_a_collection_no_profile_names_before_any_io() {
+        let config = HadesConfig::default();
+        for collection in REFUSED {
+            let error = run_index_verify(&config, Some(collection), 20, 10, 0.95, "json")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("'{collection}'")), "{error}");
+            for source in hades_core::db::vector_index::vector_sources() {
+                assert!(error.contains(source.collection), "{error}");
+            }
+        }
+    }
 }

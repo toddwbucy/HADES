@@ -322,7 +322,7 @@ pub(super) fn absolute(path: &Path) -> Result<(), SetupError> {
 }
 
 /// Compare effective ownership without consulting process environment variables.
-fn owned(info: &std::fs::Metadata) -> bool {
+pub(crate) fn owned(info: &std::fs::Metadata) -> bool {
     // SAFETY: geteuid takes no arguments and has no memory ownership requirements.
     info.uid() == unsafe { libc::geteuid() }
 }

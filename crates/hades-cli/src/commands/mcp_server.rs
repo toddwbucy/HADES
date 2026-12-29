@@ -26,12 +26,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::Router;
+use axum::extract::connect_info::{ConnectInfo, Connected};
 use axum::extract::{Request, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, Version, header::AUTHORIZATION};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::serve::IncomingStream;
 use futures::future::{BoxFuture, FutureExt};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::Extension;
@@ -48,6 +50,7 @@ use tokio_util::task::TaskTracker;
 
 use hades_core::config::HadesConfig;
 use hades_core::db::ArangoPool;
+use hades_core::db::vector_rank::Ranking;
 use hades_core::dispatch::{
     DaemonCommand, DaemonResponse, DbCountParams, DbCreateDatabaseParams, DbFigureParams,
     DbGetParams, DbGraphNeighborsParams, DbGraphTraverseParams, DbListParams, DbSchemaInitParams,
@@ -55,17 +58,24 @@ use hades_core::dispatch::{
     OrientParams, SmellReportParams, TaskCreateParams, TaskListParams, TaskShowParams,
     TaskUpdateParams,
 };
-#[cfg(test)]
-use hades_core::service::DatabaseScope;
+use hades_core::home::files::UserFiles;
 use hades_core::service::{self, ConnectionPolicy};
+#[cfg(test)]
+use hades_core::service::{DatabaseScope, WorkspaceGrant};
+use hades_core::workspace::{
+    CallerRole, DecideOp, DecideRequest, EntryKind, NewEntry, ReadOp, ReadRequest, WriteOp,
+    WriteRequest,
+};
 
 use super::mcp_accounts::{Account, AccountSet};
+use super::mcp_client_certs::{CertFingerprint, PeerCertificate};
 #[cfg(test)]
 use super::mcp_clients::ClientTier;
 use super::mcp_clients::{ClientSet, policy_for};
+use super::mcp_user_files::UserFilesRoot;
 
 /// Per-request execution timeout — matches the Unix daemon transport.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum request body size (16 MiB, matching the daemon protocol limit).
 const MAX_BODY: usize = 16 * 1024 * 1024;
 /// Largest serialized tool result the endpoint will send (2 MiB). It covers
@@ -125,11 +135,13 @@ pub struct ClientPolicies {
 
 impl ClientPolicies {
     /// Resolve every client in `clients` against the endpoint's policy and its
-    /// login in `accounts`.
+    /// login in `accounts`. `files` holds the users' kept copies, when the
+    /// endpoint keeps any (g13 step 2).
     pub fn new(
         clients: ClientSet,
         accounts: &AccountSet,
         endpoint: &ConnectionPolicy,
+        files: Option<&UserFilesRoot>,
     ) -> Result<Self> {
         let owned = account_databases(&clients);
         let authorities = clients
@@ -140,8 +152,27 @@ impl ClientPolicies {
                 // client that names an account must never end up with it: that
                 // would read as `hades` without a word (s34). Checked here,
                 // where the authority is built, whatever the caller passed.
-                let account = match &client.arango_user {
-                    Some(user) => {
+                let account = match (&client.agent_of, &client.arango_user) {
+                    // An agent runs as its user (g8), so the login must be the
+                    // one of that entry's account.
+                    (Some(user), _) => {
+                        let login = clients
+                            .clients()
+                            .iter()
+                            .find(|c| c.name == *user)
+                            .and_then(|c| c.arango_user.as_deref());
+                        let account = accounts
+                            .for_client(&client.name)
+                            .filter(|account| login == Some(account.user.as_str()));
+                        Some(account.with_context(|| {
+                            format!(
+                                "MCP client '{}' is an agent of '{user}', but no login was \
+                                 loaded for that user's account",
+                                client.name
+                            )
+                        })?)
+                    }
+                    (None, Some(user)) => {
                         let account = accounts
                             .for_client(&client.name)
                             .filter(|account| account.user == *user);
@@ -153,13 +184,14 @@ impl ClientPolicies {
                             )
                         })?)
                     }
-                    None => None,
+                    (None, None) => None,
                 };
-                let mut policy = policy_for(endpoint, client)?;
-                // An account client is held to its own name by its scope. Every
-                // other client is told which names are taken, so it cannot
-                // create a user's database on the shared login (g7, s34).
-                if client.arango_user.is_none() {
+                let mut policy = policy_for(endpoint, client, files)?;
+                // An account client and its agents are held to its own name by
+                // their scope. Every other client is told which names are
+                // taken, so it cannot create a user's database on the shared
+                // login (g7, s34, g8).
+                if client.user().is_none() {
                     policy.reserved_databases = owned.clone();
                 }
                 let authority = Authority {
@@ -170,10 +202,14 @@ impl ClientPolicies {
                 Ok((client.name.clone(), authority))
             })
             .collect::<Result<_>>()?;
+        let mut endpoint = endpoint.clone();
+        if let Some(files) = files {
+            endpoint.closed_dir = Some(files.dir().to_owned());
+        }
         Ok(Self {
             clients,
             authorities,
-            endpoint: endpoint.clone(),
+            endpoint,
         })
     }
 
@@ -198,10 +234,46 @@ impl ClientPolicies {
     }
 
     /// The authority (policy, default database and account) of the client
-    /// whose token is `presented`, if any.
-    pub(crate) fn authorize(&self, presented: &str) -> Option<Authority> {
-        let client = self.clients.authenticate(presented)?;
-        self.authorities.get(&client.name).cloned()
+    /// whose token is `presented`, when `certificate`, the one the connection
+    /// proved, selects the same clients file entry (g9). An entry that lists a
+    /// certificate needs it, and one that lists none works only without one.
+    pub(crate) fn authorize(
+        &self,
+        presented: &str,
+        certificate: Option<&CertFingerprint>,
+    ) -> Result<Authority, Refused> {
+        let Some(client) = self.clients.authenticate(presented) else {
+            let holder = certificate.and_then(|cert| self.clients.by_cert(cert));
+            return Err(Refused::UnknownToken {
+                certificate_of: holder.map(|c| c.name.clone()),
+            });
+        };
+        let name = client.name.clone();
+        match (client.cert.as_ref(), certificate) {
+            (None, None) => {}
+            (Some(listed), Some(proved)) if listed == proved => {}
+            (Some(_), None) => return Err(Refused::CertificateMissing { client: name }),
+            (Some(_), Some(proved)) => {
+                return Err(Refused::CertificateOfAnother {
+                    client: name,
+                    presented: *proved,
+                });
+            }
+            (None, Some(proved)) => {
+                return Err(Refused::CertificateNotListed {
+                    client: name,
+                    presented: *proved,
+                });
+            }
+        }
+        // `new` resolved an authority for every client, so this always finds
+        // one. If it ever did not, the request is refused, as before g9.
+        self.authorities
+            .get(&name)
+            .cloned()
+            .ok_or(Refused::UnknownToken {
+                certificate_of: None,
+            })
     }
 
     /// The client names, in file order, for the startup log.
@@ -214,9 +286,49 @@ impl ClientPolicies {
     }
 
     /// The databases that belong to a client with an account (g7), which
-    /// `PoolCache` serves to nobody else.
+    /// `PoolCache` serves to nobody but that client and its agents (g8).
     pub fn owned_databases(&self) -> Vec<String> {
         account_databases(&self.clients)
+    }
+
+    /// Each client that has a folder for uploaded files, with that folder, in
+    /// file order (g13 step 2). An agent sees its user's folder, which is named
+    /// once, with the user.
+    pub fn user_files(&self) -> Vec<(String, UserFiles)> {
+        self.names()
+            .into_iter()
+            .filter_map(|name| {
+                let policy = &self.authorities.get(name)?.policy;
+                if policy.role == CallerRole::Agent {
+                    return None;
+                }
+                Some((name.to_owned(), policy.user_files.clone()?))
+            })
+            .collect()
+    }
+
+    /// Each folder of [`user_files`](Self::user_files) with a pool on its user's
+    /// database, under that user's own login (g13 step 2). Which rows belong to
+    /// which folder comes from one entry, as it does for a call.
+    ///
+    /// An entry whose pool cannot be built is left out, and the log names it.
+    pub fn user_pools(&self, config: &HadesConfig) -> Vec<(ArangoPool, UserFiles)> {
+        let pool = |(client, files): (String, UserFiles)| {
+            let authority = self.authorities.get(&client)?;
+            let account = authority.account.as_deref()?;
+            let config = config_for(config, authority.default_db.as_deref()?, Some(account));
+            match ArangoPool::from_config(&config) {
+                Ok(pool) => Some((pool, files)),
+                Err(error) => {
+                    tracing::warn!(
+                        %client, %error,
+                        "the client's kept copies are not compared with its home map"
+                    );
+                    None
+                }
+            }
+        };
+        self.user_files().into_iter().filter_map(pool).collect()
     }
 
     /// The endpoint policy the clients were resolved against, which also
@@ -224,6 +336,17 @@ impl ClientPolicies {
     pub fn endpoint(&self) -> &ConnectionPolicy {
         &self.endpoint
     }
+}
+
+/// `base` for the database `name`, under the login of `account` when there is one.
+fn config_for(base: &HadesConfig, name: &str, account: Option<&Account>) -> HadesConfig {
+    let mut config = base.clone();
+    config.apply_cli_overrides(Some(name), None);
+    if let Some(account) = account {
+        config.database.username = account.user.clone();
+        config.database.password = Some(account.password.clone());
+    }
+    config
 }
 
 /// The `default_db` of every client that has an account: the databases that are
@@ -237,8 +360,74 @@ fn account_databases(clients: &ClientSet) -> Vec<String> {
         .collect()
 }
 
+/// Why a request was refused at the token check (g9). It holds no token, so
+/// its text can go to the log. The client is told none of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Refused {
+    UnknownToken {
+        /// The client whose certificate the connection proved, if it proved one.
+        certificate_of: Option<String>,
+    },
+    CertificateMissing {
+        client: String,
+    },
+    CertificateOfAnother {
+        client: String,
+        presented: CertFingerprint,
+    },
+    CertificateNotListed {
+        client: String,
+        presented: CertFingerprint,
+    },
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownToken {
+                certificate_of: Some(name),
+            } => write!(
+                f,
+                "a connection that proved the certificate of MCP client '{name}' sent a token \
+                 that is no client's"
+            ),
+            Self::UnknownToken {
+                certificate_of: None,
+            } => f.write_str("the token is no client's"),
+            Self::CertificateMissing { client } => write!(
+                f,
+                "the token of MCP client '{client}' came with no certificate, and its entry \
+                 lists one"
+            ),
+            Self::CertificateOfAnother { client, presented } => write!(
+                f,
+                "the token of MCP client '{client}' came with certificate {presented}, and its \
+                 entry lists another"
+            ),
+            Self::CertificateNotListed { client, presented } => write!(
+                f,
+                "the token of MCP client '{client}' came with certificate {presented}, and its \
+                 entry lists none"
+            ),
+        }
+    }
+}
+
+/// The one reply to every request that fails the token check, whatever failed,
+/// so it cannot tell a caller which half was right (g9).
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [("www-authenticate", "Bearer")],
+        "missing or invalid bearer token\n",
+    )
+        .into_response()
+}
+
 /// Axum middleware: require `Authorization: Bearer <token>` naming a known
-/// client, then attach the [`Authority`] that client's requests run under.
+/// client, over a connection that proved that client's certificate if its entry
+/// lists one (g9), then attach the [`Authority`] that client's requests run
+/// under.
 ///
 /// This is the only writer of that extension. Extensions are server-side
 /// request state, not headers, so no byte a client sends can supply or widen
@@ -249,25 +438,39 @@ async fn require_bearer(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let authority = request
+    // Written by `serve_on` from the connection's own handshake. A request
+    // without it counts as one with no certificate, never as one to let by (g9).
+    let certificate = request
+        .extensions()
+        .get::<ConnectInfo<PeerCertificate>>()
+        .and_then(|ConnectInfo(peer)| peer.0);
+    let token = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .and_then(|(_, token)| clients.authorize(token));
+        .map(|(_, token)| token);
+    let Some(token) = token else {
+        return unauthorized();
+    };
 
-    match authority {
-        Some(authority) => {
+    match clients.authorize(token, certificate.as_ref()) {
+        Ok(authority) => {
             request.extensions_mut().insert(authority);
             next.run(request).await
         }
-        None => (
-            StatusCode::UNAUTHORIZED,
-            [("www-authenticate", "Bearer")],
-            "missing or invalid bearer token\n",
-        )
-            .into_response(),
+        Err(refused) => {
+            // Any stranger can send a wrong token, and that must not fill the
+            // journal. Each other refusal took a real token or a listed key.
+            let stranger = Refused::UnknownToken {
+                certificate_of: None,
+            };
+            if refused != stranger {
+                tracing::warn!(reason = %refused, "MCP request refused at the token check");
+            }
+            unauthorized()
+        }
     }
 }
 
@@ -403,12 +606,7 @@ impl PoolCache {
         if let Some(entry) = pools.get(&key) {
             return Ok(entry.clone());
         }
-        let mut config = self.base_config.clone();
-        config.apply_cli_overrides(Some(name), None);
-        if let Some(account) = account {
-            config.database.username = account.user.clone();
-            config.database.password = Some(account.password.clone());
-        }
+        let config = config_for(&self.base_config, name, account);
         let pool = ArangoPool::from_config(&config)
             .map_err(|e| format!("failed to open database '{name}': {e}"))?;
         let entry = (Arc::new(config), Arc::new(pool));
@@ -445,12 +643,24 @@ impl PoolCache {
     }
 
     /// The database of a client on the shared login: the one the call named,
-    /// else the client's default, else the endpoint's own (s30). A client's
-    /// default is served to that client only, and an owned database to none of
-    /// these clients (s34).
+    /// else the client's default, else the endpoint's own (s30), except for a
+    /// call that takes no endpoint default (g9 step 2). A client's default is
+    /// served to that client only, and an owned database to none of these
+    /// clients (s34).
     fn served_name<'a>(&'a self, target: &'a DbTarget) -> Result<&'a str, String> {
         let own = target.client_default.as_deref();
-        let name = target.named.as_deref().or(own).unwrap_or(&self.default_db);
+        let name = match target.named.as_deref().or(own) {
+            Some(name) => name,
+            None if target.no_endpoint_default => {
+                return Err(format!(
+                    "this credential has no database of its own, and a reading call runs \
+                     only against a named one: `db` was empty (served: {}){}",
+                    self.served_list(None),
+                    self.prefix_hint()
+                ));
+            }
+            None => &self.default_db,
+        };
         if !is_valid_db_name(name) {
             return Err(format!(
                 "invalid database name '{name}': expected [A-Za-z0-9_-], max 64 chars"
@@ -464,27 +674,38 @@ impl PoolCache {
         if served && !self.owned.contains(name) {
             return Ok(name);
         }
-        // What this client can read: the endpoint's set plus its own default,
-        // less every owned database. Another client's default is listed only
-        // when it is one of those, so a refusal never reveals one this client
-        // cannot read (s30).
+        Err(format!(
+            "database '{name}' is not served by this endpoint (served: {}); \
+             add it to --mcp-dbs on the daemon to expose it{}",
+            self.served_list(own),
+            self.prefix_hint()
+        ))
+    }
+
+    /// What a client with the default `own` can read by name: the endpoint's
+    /// set plus that default, less every owned database. Another client's
+    /// default is listed only when it is one of those, so a refusal never
+    /// reveals one this client cannot read (s30). Both refusals of
+    /// [`Self::served_name`] list from here.
+    fn served_list(&self, own: Option<&str>) -> String {
         let mut served: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
         served.extend(own);
         served.retain(|name| !self.owned.contains(*name));
         served.sort_unstable();
         served.dedup();
-        let mut message = format!(
-            "database '{name}' is not served by this endpoint (served: {}); \
-             add it to --mcp-dbs on the daemon to expose it",
-            served.join(", ")
-        );
-        if !self.provision_prefixes.is_empty() {
-            message.push_str(&format!(
-                ", or name it with one of the provisionable prefixes: {}",
-                self.provision_prefixes.join(", ")
-            ));
+        served.join(", ")
+    }
+
+    /// The end of a refusal on an endpoint with provisionable prefixes, which
+    /// also serves names that are in no list.
+    fn prefix_hint(&self) -> String {
+        if self.provision_prefixes.is_empty() {
+            return String::new();
         }
-        Err(message)
+        format!(
+            ", or name it with one of the provisionable prefixes: {}",
+            self.provision_prefixes.join(", ")
+        )
     }
 }
 
@@ -504,7 +725,8 @@ pub(crate) struct Authority {
     /// only from there, so no request byte can choose or widen it.
     pub default_db: Option<String>,
     /// The ArangoDB login the client's calls run as (s34). `None` is the
-    /// shared login, and only for a client whose entry names no account.
+    /// shared login, and only for a client whose entry names neither an account
+    /// nor a user it is an agent of (g8).
     pub account: Option<Arc<Account>>,
 }
 
@@ -517,6 +739,8 @@ pub(crate) struct DbTarget {
     pub named: Option<String>,
     pub client_default: Option<String>,
     pub account: Option<Arc<Account>>,
+    /// The endpoint's own database is not a fallback for this call (g9 step 2).
+    pub no_endpoint_default: bool,
 }
 
 /// Why a dispatch produced no daemon response.
@@ -729,10 +953,13 @@ impl DispatchGate {
 /// Stop `gate` admitting as soon as `requested` resolves.
 ///
 /// The daemon stops the MCP endpoint only after its Unix listener has shut
-/// down, which includes an unbounded wait for reading chats. A call admitted
-/// in that window would start a dispatch the drain then has to wait for, so
-/// admission stops when shutdown is first requested; [`EndpointShutdown::stop`]
-/// flips it again later, which is harmless.
+/// down. Since g9 step 2 the listener waits for nothing there: it leaves its
+/// accept loop and removes its socket file, and connections still open run
+/// detached. The window is short but not empty, and a call admitted in it
+/// would start a dispatch the drain then has to wait for. So admission follows
+/// the request itself, and stays right if the listener ever has something to
+/// wait for again. [`EndpointShutdown::stop`] flips it again later, which is
+/// harmless.
 pub fn stop_admitting_when(
     gate: DispatchGate,
     requested: impl std::future::Future<Output = ()> + Send + 'static,
@@ -885,14 +1112,19 @@ macro_rules! db_field_doc {
     };
 }
 
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct ReadingExchangeArgs {
-    db: Option<String>,
-    exchange_id: String,
+/// Doc text for `db` on the two reading tools, whose default stops short of the
+/// endpoint's own database (g9 step 2).
+macro_rules! reading_db_field_doc {
+    () => {
+        "Database holding the readings (default: the database the operator set for this \
+         credential). A credential with none names one here: a reading call never falls back \
+         to the endpoint's own database."
+    };
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ReadingReadArgs {
+    #[schemars(description = reading_db_field_doc!())]
     db: Option<String>,
     session: Option<String>,
     /// context gives bounded focus and decisions; state gives proposal details; export gives history.
@@ -900,6 +1132,7 @@ struct ReadingReadArgs {
 }
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ReadingProposeArgs {
+    #[schemars(description = reading_db_field_doc!())]
     db: Option<String>,
     session: String,
     request_id: String,
@@ -1074,6 +1307,30 @@ struct DbQueryArgs {
                        the list carries no image."
     )]
     figure_limit: Option<u32>,
+    #[schemars(
+        description = "How the stored vectors are ranked. `auto` (the default) goes through \
+                       the collection's vector index where one is ready, and reads every \
+                       stored vector where none is. `exact` reads every stored vector: \
+                       slower, and refused above 100,000 vectors. An index answer can miss \
+                       a row that `exact` returns. `ranking` in the response names which ran \
+                       (`index` or `exact`) and `ranking_reason` says why."
+    )]
+    ranking: Option<String>,
+}
+
+/// `db_query`'s `ranking` argument.
+///
+/// Read here and not by serde, so that a refused value is answered with the
+/// two that are held (s32).
+fn parse_ranking(value: Option<&str>) -> Result<Ranking, McpError> {
+    match value {
+        None | Some("auto") => Ok(Ranking::Auto),
+        Some("exact") => Ok(Ranking::Exact),
+        Some(other) => Err(McpError::invalid_params(
+            format!("ranking '{other}' is not held; the values are `auto` and `exact`"),
+            None,
+        )),
+    }
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -1253,6 +1510,206 @@ struct TaskUpdateArgs {
     remove_tags: Option<Vec<String>>,
 }
 
+// The workspace tools (g8). None of these types has a field for the caller:
+// the service layer sets it from the credential.
+
+/// Shared doc texts of the workspace arguments.
+macro_rules! workspace_field_doc {
+    () => {
+        "A workspace id, as workspace_list and workspace_create return it."
+    };
+}
+macro_rules! request_id_field_doc {
+    () => {
+        "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential \
+         with the event of the call. The same id with other arguments is refused with CONFLICT on \
+         every workspace tool and in every workspace. A call that changes nothing leaves no \
+         event, and its request_id is not remembered."
+    };
+}
+macro_rules! label_field_doc {
+    () => {
+        "Free text such as a model name, at most 200 bytes. Stored as a label on the event of \
+         the call and on each entry it adds, never as identity."
+    };
+}
+macro_rules! entry_field_doc {
+    () => {
+        "An entry id, as workspace_add and workspace_state return it."
+    };
+}
+macro_rules! revision_field_doc {
+    () => {
+        "The entry's revision, as workspace_state reports it."
+    };
+}
+macro_rules! after_field_doc {
+    () => {
+        "The more value of the page before. Omitted: the first page. more is null on the last page."
+    };
+}
+macro_rules! limit_field_doc {
+    () => {
+        "The most rows of one page, 1 to 500 (default 100)."
+    };
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceListArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(
+        description = "True returns the discarded workspaces in place of the live ones. Default false."
+    )]
+    discarded: Option<bool>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceStateArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = "The kinds of entry returned. Omitted: every kind.")]
+    kinds: Option<Vec<EntryKind>>,
+    #[schemars(description = "True returns the removed entries too. Default false.")]
+    removed: Option<bool>,
+    #[schemars(description = after_field_doc!())]
+    after: Option<u64>,
+    #[schemars(description = limit_field_doc!())]
+    limit: Option<u32>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceHistoryArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = after_field_doc!())]
+    after: Option<u64>,
+    #[schemars(description = limit_field_doc!())]
+    limit: Option<u32>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceCreateArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(
+        description = "The workspace's name, 1 to 200 bytes. Spaces at its ends are dropped."
+    )]
+    name: String,
+    #[schemars(description = "What the workspace is for, at most 2000 bytes. Omitted: empty.")]
+    purpose: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceRenameArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(
+        description = "The new name, 1 to 200 bytes. Spaces at its ends are dropped. Omitted: unchanged."
+    )]
+    name: Option<String>,
+    #[schemars(description = "The new purpose, at most 2000 bytes. Omitted: unchanged.")]
+    purpose: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceAddArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = "The entries, each an item, a pin or a note.")]
+    entries: Vec<NewEntry>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceChangeArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = entry_field_doc!())]
+    entry: String,
+    #[schemars(description = revision_field_doc!())]
+    revision: u64,
+    #[schemars(
+        description = "An item's new excerpt, at most 12000 bytes. Omitted: unchanged. Only an item holds one."
+    )]
+    excerpt: Option<String>,
+    #[schemars(
+        description = "A pin's new note, at most 12000 bytes. Omitted: unchanged. Only a pin holds one."
+    )]
+    note: Option<String>,
+    #[schemars(description = "A pin's seen flag. Omitted: unchanged. Only a pin holds one.")]
+    seen: Option<bool>,
+    #[schemars(
+        description = "A note's new text, 1 to 12000 bytes. Omitted: unchanged. Only a note holds one."
+    )]
+    text: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceRemoveArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = entry_field_doc!())]
+    entry: String,
+    #[schemars(description = revision_field_doc!())]
+    revision: u64,
+}
+
+/// For discard, restore and delete, which name a workspace and nothing in it.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceOnlyArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+}
+
+/// The command of a workspace write. The caller stays empty: the service layer
+/// sets it from this request's transport authority (g8).
+fn workspace_write(request_id: String, label: Option<String>, operation: WriteOp) -> DaemonCommand {
+    DaemonCommand::WorkspaceWrite(WriteRequest {
+        request_id,
+        label,
+        operation,
+        caller: None,
+    })
+}
+
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct HomeListArgs {
     #[schemars(description = db_field_doc!())]
@@ -1293,6 +1750,10 @@ struct HomeListArgs {
     to: Option<String>,
     #[schemars(description = "Whether each row carries its `path`. Default true.")]
     paths: Option<bool>,
+    #[schemars(
+        description = "True gives only the present files that a choice covers, each with `upload`. Default false."
+    )]
+    chosen: Option<bool>,
     #[schemars(description = "Maximum rows in the page, 1 to 2000 (default 1000)")]
     limit: Option<u32>,
     #[schemars(description = "The `next` value of the page before")]
@@ -1313,6 +1774,110 @@ struct HomeApplyArgs {
         description = "The changes, in order. Each is an object with `op`, a `key`, and for add, change and back a `node` that holds the row's kind and metadata."
     )]
     ops: Vec<serde_json::Value>,
+}
+
+// No type of the choices drops a field that it does not know (g13 step 2). A
+// `pattern` for `patterns`, dropped without a word, would choose a whole folder.
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HomeChooseArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(
+        description = "Choices to set. One replaces the choice that its node holds with the same rule. At most 100 in `set` and `remove` together."
+    )]
+    set: Option<Vec<HomeChoiceArg>>,
+    #[schemars(description = "Choices to remove. One that is not held changes nothing.")]
+    remove: Option<Vec<HomeUnchooseArg>>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+struct HomeChoiceArg {
+    #[schemars(
+        description = "Row key of a folder or a file in the home map, `root` for the home folder"
+    )]
+    node: String,
+    #[schemars(description = "What the choice says about what it covers: `include` or `exclude`")]
+    rule: HomeRuleArg,
+    #[schemars(
+        description = "File name patterns with `*` and `?`, letter case ignored: at most 16, each of at most 64 bytes. Omitted: every name."
+    )]
+    patterns: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+struct HomeUnchooseArg {
+    #[schemars(description = "Row key of the folder or file, `root` for the home folder")]
+    node: String,
+    #[schemars(description = "Rule of the choice to remove. Omitted: both.")]
+    rule: Option<HomeRuleArg>,
+}
+
+#[derive(Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+enum HomeRuleArg {
+    Include,
+    Exclude,
+}
+
+impl From<HomeRuleArg> for hades_core::home::choice::Rule {
+    fn from(rule: HomeRuleArg) -> Self {
+        match rule {
+            HomeRuleArg::Include => Self::Include,
+            HomeRuleArg::Exclude => Self::Exclude,
+        }
+    }
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HomePutFields {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = "Row key of the file in the home map")]
+    key: String,
+    #[schemars(description = "SHA-256 of the whole file, 64 lowercase hex characters")]
+    sha256: String,
+    #[schemars(description = "Size of the whole file in bytes, as the map holds it")]
+    size: u64,
+    #[schemars(description = "Modification time of the file, as the map holds it")]
+    mtime: String,
+    #[schemars(description = "Byte of the file at which `data` starts (default 0)")]
+    offset: Option<u64>,
+    #[schemars(
+        description = "One part of the file in base64 with padding. Omitted: the call asks whether the copy is held."
+    )]
+    data: Option<String>,
+}
+
+/// The arguments of `home_put`, with a parse of their own (g13 step 2).
+///
+/// rmcp parses the arguments before any code of this endpoint runs and answers
+/// with the error of that parse, and serde's errors repeat what was sent. Here that can be the content of a file, so every error is
+/// [`PUT_SHAPE`](hades_core::home::model::PUT_SHAPE).
+struct HomePutArgs(HomePutFields);
+
+impl<'de> serde::Deserialize<'de> for HomePutArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        HomePutFields::deserialize(from)
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom(hades_core::home::model::PUT_SHAPE))
+    }
+}
+
+impl schemars::JsonSchema for HomePutArgs {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        HomePutFields::schema_name()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        HomePutFields::json_schema(generator)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1415,10 +1980,20 @@ impl HadesMcpServer {
             named: db,
             client_default: default_db,
             account,
+            // Set from the parsed command, so no request byte can clear it:
+            // a reading call names its database, or has a default (g9 step 2).
+            no_endpoint_default: matches!(
+                cmd,
+                DaemonCommand::ReadingRead(_) | DaemonCommand::ReadingPropose(_)
+            ),
         };
         // Chosen by the command itself, so no other tool can end up in the
         // context that skips the served-database check (s34).
-        let dispatch = if matches!(cmd, DaemonCommand::DbCreateDatabase(_)) {
+        let creates = matches!(cmd, DaemonCommand::DbCreateDatabase(_));
+        // The payload holds it all. A part of an upload is 10.7 MiB, and this
+        // would keep a second one until the dispatch ends (g13 step 2).
+        drop(cmd);
+        let dispatch = if creates {
             self.dispatcher.dispatch_creation(target, policy, payload)
         } else {
             self.dispatcher.dispatch(target, policy, payload)
@@ -1503,26 +2078,17 @@ const _: () = assert!(
     "db_figure's base64 budget leaves no room for its text block"
 );
 
+// A workspace page must fit under the cap too (g8). The store bounds the page as
+// JSON, and `run` sends that JSON as a string, whose escaping at most doubles a
+// byte. The few bytes of the envelope around it need no room of their own: a
+// row's ids, times and field names are never escaped, so no page doubles whole.
+const _: () = assert!(
+    2 * hades_core::workspace::MAX_REPLY_BYTES <= MAX_RESPONSE,
+    "a full workspace page can pass the response cap once it is escaped"
+);
+
 #[tool_router]
 impl HadesMcpServer {
-    #[tool(
-        description = "Read the immutable reading or knowledge-workspace context sent for one HADES chat exchange, including explicitly selected conversation references. Unlike live reading_context or graph lookups, this snapshot does not change when a passage or graph object changes. Keyed by the exchange_id supplied with the user message."
-    )]
-    async fn reading_exchange_context(
-        &self,
-        Extension(parts): Extension<Parts>,
-        Parameters(a): Parameters<ReadingExchangeArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run(
-            "reading_exchange_context",
-            &parts,
-            a.db,
-            DaemonCommand::ReadingExchangeContext {
-                exchange_id: a.exchange_id,
-            },
-        )
-        .await
-    }
     #[tool(
         description = "Read guided-reading sessions, current human focus, pins, and proposal decisions. Source references are text: no view of the browser is included. Each call returns the state at that moment, and reading starts nothing."
     )]
@@ -1757,13 +2323,14 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection."
+        description = "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection. Vectors are ranked through a vector index where the database has one, and by exact scan otherwise."
     )]
     async fn db_query(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbQueryArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let ranking = parse_ranking(a.ranking.as_deref())?;
         self.run(
             "db_query",
             &parts,
@@ -1780,6 +2347,7 @@ impl HadesMcpServer {
                 rerank: a.rerank.unwrap_or(false),
                 structural: a.structural.unwrap_or(false),
                 figure_limit: a.figure_limit,
+                ranking,
             },
         )
         .await
@@ -2034,7 +2602,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "The stored map of the home folder of the client that owns this database: one row for each mapped folder and file, with its name, the key of its folder, its path below the home folder, size, times, route (code, document or unrouted) and state (mapped, current, drifted, gone). The map holds no file content. A path is made when a page is read and is not a stored field, so `db_get`, `db_lookup` and the graph tools return rows without one. Without a folder the whole map is paged. With `folder` (a row key) or `path`, the rows directly inside that folder, or everything below it with `below`. A `path` that names a file gives that file's one row. A page below a folder walks every row below it, so its cost follows the size of that folder. `paths: false` leaves the path out of the rows. Filters: part of a name, extension, state, kind, and a date range on first_seen, mtime or gone_at. A closed folder is one row with the reason, and nothing inside it is held. Limit defaults to 1000, capped at 2000, and a page also ends at 1 MiB. `next` holds the cursor of the following page. `revision` changes whenever the map changes. Held only for a client with its own database account."
+        description = "The stored map of the home folder of the client that owns this database: one row for each mapped folder and file, with its name, the key of its folder, its path below the home folder, size, times, route (code, document or unrouted) and state (mapped, current, drifted, gone). The map holds no file content. A path is made when a page is read and is not a stored field, so `db_get`, `db_lookup` and the graph tools return rows without one. Without a folder the whole map is paged. With `folder` (a row key) or `path`, the rows directly inside that folder, or everything below it with `below`. A `path` that names a file gives that file's one row. A page below a folder walks every row below it, so its cost follows the size of that folder. At most two such walks run at once, for all clients together, and one more is refused with CONFLICT. `paths: false` leaves the path out of the rows. `chosen: true` gives only the present files that a choice covers, each with `upload`: kept, wanted, or not_taken with the reason in `why`. Such a page can be empty while `next` is set. Filters: part of a name, extension, state, kind, and a date range on first_seen, mtime or gone_at. A closed folder is one row with the reason. No present row is below it, but a gone row from an earlier run can still be listed there. Limit defaults to 1000, capped at 2000, and a page also ends at 1 MiB. `next` holds the cursor of the following page. `revision` changes whenever the map changes. Held only for a client with its own database account, and for an agent of one."
     )]
     async fn home_list(
         &self,
@@ -2057,15 +2625,18 @@ impl HadesMcpServer {
                 from: a.from,
                 to: a.to,
                 paths: a.paths,
+                chosen: a.chosen,
                 limit: a.limit,
                 cursor: a.cursor,
+                // The service sets it.
+                max_file: None,
             }),
         )
         .await
     }
 
     #[tool(
-        description = "Apply one batch of changes to the stored map of the home folder: add, move, change, gone and back, each naming a row by its key. The front end's mapper sends it after comparing the home folder with the stored map. A batch names the map revision it was made against, and is refused whole with CONFLICT when the map has changed since. A batch is applied whole or not at all, and a refusal names the first op that failed. At most 2000 ops in a batch. A move writes one row, whatever the folder holds, and every row below keeps its key. An op holds names, sizes, times, device and inode numbers, and no file content is accepted. Requires provisioning, and writes only into the client's own database."
+        description = "Apply one batch of changes to the stored map of the home folder: add, move, change, gone and back, each naming a row by its key. The front end's mapper sends it after comparing the home folder with the stored map. A batch names the map revision it was made against, and is refused whole with CONFLICT when the map has changed since. A batch is applied whole or not at all, and a refusal names the first op that failed. At most 2000 ops in a batch. At most two batches are applied at once, for all clients together. A third, for another database, waits up to 5 seconds for a turn and is refused with CONFLICT when none comes free. A second batch for one database waits up to 5 seconds for the first, and fails with QUERY_FAILED when that has not ended. A move writes one row, whatever the folder holds, and every row below keeps its key. An op holds names, sizes, times, device and inode numbers, and no file content is accepted. Requires provisioning, and writes only into the client's own database."
     )]
     async fn home_apply(
         &self,
@@ -2079,7 +2650,313 @@ impl HadesMcpServer {
             DaemonCommand::HomeApply(hades_core::home::model::ApplyParams {
                 revision: a.revision,
                 ops: a.ops,
-                // The service sets it from the credential (g13 step 1).
+                // The service sets both from the credential (g13).
+                caller: None,
+                files: None,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set and remove the choices of the home map, and list the choices held. A choice names a folder or a file by its row key, with the rule `include` or `exclude`. A file follows the nearest choice at or above it, and a file with none is not chosen. A choice on a folder may hold patterns such as `*.pdf`, matched against file names. With patterns, `include` covers only the names that match, and `exclude` takes out only the names that match. A choice follows its folder when the folder is renamed. The reply lists every choice with its path, at most 500 in one map. A call with neither `set` nor `remove` changes no choice. The backend's copy of a file that is no longer chosen is removed later, and what was read from it stays. Requires provisioning, and writes only into the client's own database."
+    )]
+    async fn home_choose(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<HomeChooseArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        use hades_core::home::{choice::Choice, model};
+        let set = a.set.unwrap_or_default().into_iter().map(|choice| Choice {
+            node: choice.node,
+            rule: choice.rule.into(),
+            patterns: choice.patterns.unwrap_or_default(),
+        });
+        let remove = a.remove.unwrap_or_default().into_iter();
+        let remove = remove.map(|choice| model::Unchoose {
+            node: choice.node,
+            rule: choice.rule.map(Into::into),
+        });
+        self.run(
+            "home_choose",
+            &parts,
+            a.db,
+            DaemonCommand::HomeChoose(model::ChooseParams {
+                set: set.collect(),
+                remove: remove.collect(),
+                // The service sets it from the credential (g13).
+                caller: None,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Store the backend's copy of one chosen file of the home folder. The front end sends it. A call names the file by its row key, with its SHA-256, size and modification time, and never by a path. Without `data`, the reply says whether the copy is held, and bytes this user already holds under that hash are taken with nothing sent. `data` is one part of the file in base64, at most 8 MiB before encoding, and `offset` is where the part starts. The copy is in place only when the whole file has arrived and its hash is the one named. One copy is held for each file, and a later upload replaces it. A refusal comes back as UPLOAD_REFUSED with a reason first: off, not_mapped, gone, not_chosen, not_taken, too_large, changed, out_of_order, hash_mismatch, quota, no_space, busy or unavailable. Requires provisioning, and writes only into the client's own folder."
+    )]
+    async fn home_put(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(HomePutArgs(a)): Parameters<HomePutArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "home_put",
+            &parts,
+            a.db,
+            DaemonCommand::HomePut(hades_core::home::model::PutParams {
+                key: a.key,
+                sha256: a.sha256,
+                size: a.size,
+                mtime: a.mtime,
+                offset: a.offset,
+                data: a.data,
+                // The service sets it from the credential (g13).
+                files: None,
+            }),
+        )
+        .await
+    }
+
+    // One tool for each workspace operation (g8). Which credential may call
+    // which is the service's to say, so every client is shown all eleven.
+
+    #[tool(
+        description = "The workspaces of a database: id, name, purpose, who created each, its live entry count and its last change, newest change first. At most 100, a reply ends early at 1 MiB, and partial is true when more exist. No argument returns the rest. A workspace is scratch space, and nothing in one is in the graph. discarded lists the discarded ones in place of the live ones. A database with no workspace returns none."
+    )]
+    async fn workspace_list(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceListArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_list",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceRead(ReadRequest {
+                operation: ReadOp::List {
+                    discarded: a.discarded.unwrap_or(false),
+                },
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "One workspace and its entries, oldest first. An entry is an item (a pointer to a row, with an optional excerpt), a pin (a pointer with a note and a seen flag) or a note (text on the workspace or on another entry). Each entry names who added it: the credential, its role and the user it acts for. At most limit entries a call (default 100, most 500), and a reply ends early at 1 MiB. more is the after value of the next page. kinds keeps only the named kinds. Removed entries are left out unless removed is true. Refused: an id that is not a workspace of this database."
+    )]
+    async fn workspace_state(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceStateArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_state",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceRead(ReadRequest {
+                operation: ReadOp::State {
+                    workspace: a.workspace,
+                    kinds: a.kinds.unwrap_or_default(),
+                    removed: a.removed.unwrap_or(false),
+                    after: a.after,
+                    limit: a.limit,
+                },
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "The events of one workspace, oldest first: each write with the credential that made it, its role, the user it acts for, the time, the request and its result. Each event carries the hash of the one before it. At most limit events a call (default 100, most 500), and a reply ends early at 1 MiB. more is the after value of the next page. A deleted workspace returns one event, the delete."
+    )]
+    async fn workspace_history(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceHistoryArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_history",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceRead(ReadRequest {
+                operation: ReadOp::History {
+                    workspace: a.workspace,
+                    after: a.after,
+                    limit: a.limit,
+                },
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Makes a workspace with a name and a purpose and returns its id. It is scratch space in the caller's own database, and nothing in it is in the graph. Held for a credential with its own database account, and for an agent of one. Names are not unique. A request_id is remembered for the credential that sent it: the same id with the same arguments returns the first result, and the same id with other arguments is refused with CONFLICT."
+    )]
+    async fn workspace_create(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceCreateArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Create {
+            name: a.name,
+            purpose: a.purpose.unwrap_or_default(),
+        };
+        self.run(
+            "workspace_create",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Changes a workspace's name, its purpose, or both. Refused: a discarded workspace, and a call that names neither."
+    )]
+    async fn workspace_rename(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceRenameArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Rename {
+            workspace: a.workspace,
+            name: a.name,
+            purpose: a.purpose,
+        };
+        self.run(
+            "workspace_rename",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Adds 1 to 100 entries to a workspace in one call, all or none. An item points at a row as collection/key and may carry an excerpt. A pin points at a row and carries a note for the other party. A note carries text, on the workspace or on another entry's id. A pointer names an existing row of this database, in a collection whose name holds only ASCII letters, digits, _ and -, and does not start with _ or hades_. A pointer to a row whose key is . or .. is refused. An item with no excerpt that the workspace already holds is not added again: its id comes back with added false. Returns each entry's id in the order sent. Refused: a pointer to a row that is not there, named by the entry's position counted from 0, more than 100 entries, a call over 256 KiB, and a workspace that would pass 5000 live entries."
+    )]
+    async fn workspace_add(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceAddArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Add {
+            workspace: a.workspace,
+            entries: a.entries,
+        };
+        self.run(
+            "workspace_add",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Changes one entry: an item's excerpt, a pin's note or seen flag, or a note's text. revision is the entry's revision as workspace_state reports it, and a stale one is refused with CONFLICT. Refused: a call that names no field, a field the entry's kind does not hold, and a removed entry."
+    )]
+    async fn workspace_change(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceChangeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Change {
+            workspace: a.workspace,
+            entry: a.entry,
+            revision: a.revision,
+            excerpt: a.excerpt,
+            note: a.note,
+            seen: a.seen,
+            text: a.text,
+        };
+        self.run(
+            "workspace_change",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Marks one entry removed. It stays in history, and workspace_state leaves it out unless removed is true. Nothing is erased, and no tool brings a removed entry back. revision is the entry's revision, and a stale one is refused with CONFLICT."
+    )]
+    async fn workspace_remove(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceRemoveArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Remove {
+            workspace: a.workspace,
+            entry: a.entry,
+            revision: a.revision,
+        };
+        self.run(
+            "workspace_remove",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Hides a workspace from workspace_list. Its entries and history stay, and workspace_restore brings it back. The one write a discarded workspace takes is workspace_restore, and workspace_delete erases it."
+    )]
+    async fn workspace_discard(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceOnlyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Discard {
+            workspace: a.workspace,
+        };
+        self.run(
+            "workspace_discard",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(description = "Brings a discarded workspace back into workspace_list.")]
+    async fn workspace_restore(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceOnlyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = WriteOp::Restore {
+            workspace: a.workspace,
+        };
+        self.run(
+            "workspace_restore",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Erases a discarded workspace with its entries and its history, and leaves one event that records who deleted it and when. The request_ids of the erased writes are forgotten with them. Held for the credential that owns the database, so an agent's credential is refused. Refused: a workspace that is not discarded, and a delete that passes what one transaction holds, 33554432 bytes of changes: it erases nothing."
+    )]
+    async fn workspace_delete(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceOnlyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_delete",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceDecide(DecideRequest {
+                request_id: a.request_id,
+                label: a.label,
+                operation: DecideOp::Delete {
+                    workspace: a.workspace,
+                },
                 caller: None,
             }),
         )
@@ -2135,6 +3012,15 @@ impl ServerHandler for HadesMcpServer {
              into the same graph. It returns a job id at once, because ingests \
              run for minutes, and `ingest_status` reports progress. Files \
              nothing claims are listed under `unrouted` rather than skipped.\n\n\
+             Workspaces: a workspace is scratch space in a database, kept in the hades_ws_ \
+             collections. workspace_list, workspace_state and workspace_history read it. \
+             workspace_create, workspace_rename, workspace_add, workspace_change, \
+             workspace_remove, workspace_discard and workspace_restore write it, for a \
+             credential with its own database account and for an agent of one. \
+             workspace_delete is held for the credential that owns the database. Each write \
+             is recorded with the credential that made it and the user it acts for. An \
+             agent's credential writes workspaces only: task_create, task_update and every \
+             provisioning tool are refused to it.\n\n\
              Limits: this endpoint runs at the agent access tier, so raw AQL, \
              purge, insert and graph drop are unavailable. `create_database`, \
              `db_schema_init`, `ingest_start`, and `kg_*` writes need provisioning, \
@@ -2156,7 +3042,10 @@ impl ServerHandler for HadesMcpServer {
              `graph_neighbors` and `graph_traverse` on the graph `home_map` read the stored \
              rows, which hold a folder key and a name and no path. A traversal with no graph \
              named is refused while the database holds two graphs. The map holds names, sizes \
-             and times, never file content. `home_apply` writes it and needs provisioning.\n\n\
+             and times, never file content. An agent of that client reads the same map. \
+             `home_apply` writes it. `home_choose` holds which folders and files are chosen \
+             for reading, and `home_put` takes the front end's copy of a chosen file. All \
+             three need provisioning.\n\n\
              Ownership: `ingest_start` rewrites rows and edges its files own. \
              `kg_add_node` and `kg_add_edge` write into separate authored \
              collections, so re-ingest does not replace those rows. An authored \
@@ -2206,8 +3095,41 @@ async fn enforce_body_limit_with_timeout(
             return (StatusCode::REQUEST_TIMEOUT, "MCP request body timed out").into_response();
         }
     };
+    if let Some(refusal) = refuse_arguments_that_are_no_object(&bytes) {
+        return refusal;
+    }
     next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
         .await
+}
+
+/// Refuse a call whose `arguments` are not an object, before rmcp reads it.
+///
+/// rmcp answers such a call with the value itself and logs that answer, and in a
+/// `home_put` the value can be a part of a file (g13 step 2). Every other call
+/// goes on as it is, one that cannot be read here too.
+fn refuse_arguments_that_are_no_object(body: &[u8]) -> Option<Response> {
+    #[derive(serde::Deserialize)]
+    struct Call<'a> {
+        id: serde_json::Value,
+        #[serde(borrow)]
+        params: Params<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Params<'a> {
+        #[serde(borrow)]
+        arguments: &'a serde_json::value::RawValue,
+    }
+    let call: Call = serde_json::from_slice(body).ok()?;
+    let arguments = call.params.arguments.get();
+    if arguments.starts_with('{') || arguments == "null" {
+        return None;
+    }
+    let refusal = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": call.id,
+        "error": {"code": -32602, "message": "the arguments of a call are a JSON object"},
+    });
+    Some(axum::Json(refusal).into_response())
 }
 
 /// Refuse any `/mcp` request that is not HTTP/1.0 or HTTP/1.1 with 505.
@@ -2494,13 +3416,17 @@ pub async fn serve_app(
 /// [`serve_app`] over any listener. Tests serve a plain `TcpListener` here so
 /// they do not take slots from the process-wide connection cap, which another
 /// test fills on purpose.
-async fn serve_on<L>(listener: L, app: Router, shutdown: CancellationToken) -> Result<()>
+pub(super) async fn serve_on<L>(listener: L, app: Router, shutdown: CancellationToken) -> Result<()>
 where
     L: axum::serve::Listener,
     L::Addr: std::fmt::Display + std::fmt::Debug,
+    PeerCertificate: for<'a> Connected<IncomingStream<'a, L>>,
 {
     let addr = listener.local_addr().context("mcp listener local_addr")?;
     tracing::info!(%addr, "mcp endpoint listening");
+    // Each request carries the certificate its connection proved, which is
+    // where `require_bearer` reads it (g9).
+    let app = app.into_make_service_with_connect_info::<PeerCertificate>();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move { shutdown.cancelled_owned().await })
         .await
@@ -2844,6 +3770,15 @@ mod tests {
             named: named.map(str::to_string),
             client_default: own.map(str::to_string),
             account: None,
+            no_endpoint_default: false,
+        }
+    }
+
+    /// The target of a reading call on the shared login (g9 step 2).
+    fn reading(named: Option<&str>, own: Option<&str>) -> DbTarget {
+        DbTarget {
+            no_endpoint_default: true,
+            ..t(named, own)
         }
     }
 
@@ -2860,6 +3795,7 @@ mod tests {
             named: named.map(str::to_string),
             client_default: own.map(str::to_string),
             account: account(user),
+            no_endpoint_default: false,
         }
     }
 
@@ -2972,6 +3908,72 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(served(&err), "bident_burn", "{err}");
+    }
+
+    // --- a reading call names its database (g9 step 2) ----------------------
+
+    #[tokio::test]
+    async fn a_reading_call_with_no_database_is_refused_and_lists_the_served_names() {
+        let cache = wide_cache();
+        let err = cache.entry_for(&reading(None, None)).await.unwrap_err();
+        assert_eq!(
+            err,
+            "this credential has no database of its own, and a reading call runs only \
+             against a named one: `db` was empty (served: bident_burn, weavertools_v2), \
+             or name it with one of the provisionable prefixes: mcp_"
+        );
+        assert!(cache.pools.read().await.is_empty());
+
+        // With no prefix there is nothing to add after the list.
+        let narrow = PoolCache::new(test_config(), &[], Vec::new()).unwrap();
+        let err = narrow.entry_for(&reading(None, None)).await.unwrap_err();
+        assert!(
+            err.ends_with("`db` was empty (served: bident_burn)"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_reading_call_database_name_is_refused_as_a_name() {
+        // `""` and blank text are names to this lookup, invalid ones, so
+        // neither can end up at the endpoint's own database.
+        let cache = wide_cache();
+        for named in ["", "  "] {
+            let err = cache
+                .entry_for(&reading(Some(named), None))
+                .await
+                .unwrap_err();
+            assert!(err.starts_with("invalid database name"), "{err}");
+        }
+        assert!(cache.pools.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reading_call_uses_the_clients_own_default() {
+        let cache = wide_cache();
+        let (config, _) = cache
+            .entry_for(&reading(None, Some("alpha_kg")))
+            .await
+            .unwrap();
+        assert_eq!(config.database.name.as_deref(), Some("alpha_kg"));
+    }
+
+    #[tokio::test]
+    async fn a_reading_call_may_name_the_endpoint_database() {
+        let cache = wide_cache();
+        let (config, _) = cache
+            .entry_for(&reading(Some("bident_burn"), None))
+            .await
+            .unwrap();
+        assert_eq!(config.database.name.as_deref(), Some("bident_burn"));
+    }
+
+    #[tokio::test]
+    async fn the_refusal_lists_no_owned_database() {
+        let cache = wide_cache().with_owned(["weavertools_v2".to_string()]);
+        let err = cache.entry_for(&reading(None, None)).await.unwrap_err();
+        assert!(err.contains("a reading call runs only"), "{err}");
+        assert!(!err.contains("weavertools_v2"), "{err}");
     }
 
     // --- a client's own account (s34) --------------------------------------
@@ -3126,7 +4128,7 @@ mod tests {
             database_prefixes: vec!["mcp_".into()],
             ingest_roots: vec![],
         });
-        let policies = ClientPolicies::new(clients, &accounts, &endpoint).unwrap();
+        let policies = ClientPolicies::new(clients, &accounts, &endpoint, None).unwrap();
 
         // Pinned to two sockets of this test, so nothing here can reach a real
         // ArangoDB. Nothing listens on the read one.
@@ -3150,7 +4152,9 @@ mod tests {
         );
         let create = async |token: &str, name: &str| {
             let (mut parts, ()) = HttpRequest::new(()).into_parts();
-            parts.extensions.insert(policies.authorize(token).unwrap());
+            parts
+                .extensions
+                .insert(policies.authorize(token, None).unwrap());
             let args = CreateDatabaseArgs { name: name.into() };
             let result = server
                 .create_database(Extension(parts), Parameters(args))
@@ -3212,9 +4216,9 @@ mod tests {
         .with_default_db("alpha", "alpha_kb");
         let accounts = AccountSet::from_entries(&[("alpha", "alpha-login", "pw-alpha")]);
         let policies =
-            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None).unwrap();
 
-        let alpha = policies.authorize("tok-a").unwrap();
+        let alpha = policies.authorize("tok-a", None).unwrap();
         assert_eq!(
             alpha.account.as_ref().map(|a| a.user.as_str()),
             Some("alpha-login")
@@ -3225,9 +4229,115 @@ mod tests {
             DatabaseScope::Own(Some("alpha_kb".into()))
         );
 
-        let beta = policies.authorize("tok-b").unwrap();
+        let beta = policies.authorize("tok-b", None).unwrap();
         assert_eq!(beta.account, None);
         assert_eq!(beta.policy.database_scope, DatabaseScope::Transport);
+    }
+
+    /// `alpha` lists the first fingerprint, `beta` the second and `gamma` none
+    /// (g9). Every token holds `S3cret`, so one search finds any that leaks.
+    fn certificate_policies() -> (ClientPolicies, CertFingerprint, CertFingerprint) {
+        let (a, b) = (CertFingerprint::of_der(b"a"), CertFingerprint::of_der(b"b"));
+        let entry = |name: &str| {
+            let token = format!("{name}-token-S3cret");
+            (name.to_string(), ClientTier::Read, token)
+        };
+        let clients = ClientSet::from_entries(vec![entry("alpha"), entry("beta"), entry("gamma")])
+            .with_cert("alpha", a)
+            .with_cert("beta", b);
+        let endpoint = ConnectionPolicy::agent_only();
+        let policies =
+            ClientPolicies::new(clients, &AccountSet::default(), &endpoint, None).unwrap();
+        (policies, a, b)
+    }
+
+    #[test]
+    fn a_token_and_a_certificate_must_select_the_same_entry() {
+        let (policies, a, b) = certificate_policies();
+        let select = |token: &str, certificate: Option<CertFingerprint>| {
+            policies
+                .authorize(token, certificate.as_ref())
+                .map(|authority| authority.policy.caller.unwrap())
+        };
+        assert_eq!(select("alpha-token-S3cret", Some(a)), Ok("alpha".into()));
+        assert_eq!(select("beta-token-S3cret", Some(b)), Ok("beta".into()));
+        assert_eq!(select("gamma-token-S3cret", None), Ok("gamma".into()));
+        assert_eq!(
+            select("alpha-token-S3cret", None),
+            Err(Refused::CertificateMissing {
+                client: "alpha".into()
+            })
+        );
+        assert_eq!(
+            select("alpha-token-S3cret", Some(b)),
+            Err(Refused::CertificateOfAnother {
+                client: "alpha".into(),
+                presented: b
+            })
+        );
+        assert_eq!(
+            select("gamma-token-S3cret", Some(a)),
+            Err(Refused::CertificateNotListed {
+                client: "gamma".into(),
+                presented: a
+            })
+        );
+        assert_eq!(
+            select("wrong-S3cret", Some(a)),
+            Err(Refused::UnknownToken {
+                certificate_of: Some("alpha".into())
+            })
+        );
+        assert_eq!(
+            select("wrong-S3cret", None),
+            Err(Refused::UnknownToken {
+                certificate_of: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_the_client_and_the_fingerprint_and_never_the_token() {
+        let (policies, a, b) = certificate_policies();
+        for (token, certificate, want) in [
+            (
+                "alpha-token-S3cret",
+                None,
+                "the token of MCP client 'alpha' came with no certificate, and its entry lists one"
+                    .to_string(),
+            ),
+            (
+                "alpha-token-S3cret",
+                Some(b),
+                format!(
+                    "the token of MCP client 'alpha' came with certificate {b}, and its entry \
+                     lists another"
+                ),
+            ),
+            (
+                "gamma-token-S3cret",
+                Some(a),
+                format!(
+                    "the token of MCP client 'gamma' came with certificate {a}, and its entry \
+                     lists none"
+                ),
+            ),
+            (
+                "wrong-S3cret",
+                Some(a),
+                "a connection that proved the certificate of MCP client 'alpha' sent a token \
+                 that is no client's"
+                    .to_string(),
+            ),
+            ("wrong-S3cret", None, "the token is no client's".to_string()),
+        ] {
+            let refused = policies
+                .authorize(token, certificate.as_ref())
+                .err()
+                .unwrap();
+            assert_eq!(refused.to_string(), want);
+            assert!(!format!("{refused} {refused:?}").contains("S3cret"));
+        }
     }
 
     #[test]
@@ -3245,9 +4355,9 @@ mod tests {
         let accounts =
             AccountSet::from_entries(&[("alpha", "alpha", "pw-a"), ("gamma", "gamma", "pw-g")]);
         let policies =
-            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None).unwrap();
         let mut reserved = policies
-            .authorize("tok-b")
+            .authorize("tok-b", None)
             .unwrap()
             .policy
             .reserved_databases;
@@ -3259,7 +4369,7 @@ mod tests {
         // An account client is held by its Own scope instead.
         assert!(
             policies
-                .authorize("tok-a")
+                .authorize("tok-a", None)
                 .unwrap()
                 .policy
                 .reserved_databases
@@ -3283,8 +4393,8 @@ mod tests {
             database_prefixes: vec!["alpha_".into()],
             ingest_roots: vec![],
         });
-        let policies = ClientPolicies::new(clients, &accounts, &endpoint).unwrap();
-        let beta = policies.authorize("tok-b").unwrap().policy;
+        let policies = ClientPolicies::new(clients, &accounts, &endpoint, None).unwrap();
+        let beta = policies.authorize("tok-b", None).unwrap().policy;
         assert!(!beta.permits_database("alpha_kb"));
         // The prefix is in effect, so only the reserved name was refused.
         assert!(beta.permits_database("alpha_other"));
@@ -3297,13 +4407,52 @@ mod tests {
                 .with_account("alpha", "alpha")
                 .with_default_db("alpha", "alpha_kb");
         let endpoint = ConnectionPolicy::agent_only();
-        let error = ClientPolicies::new(clients.clone(), &AccountSet::default(), &endpoint)
+        let error = ClientPolicies::new(clients.clone(), &AccountSet::default(), &endpoint, None)
             .err()
             .expect("a missing login must stop startup");
         assert!(format!("{error:#}").contains("'alpha'"), "{error:#}");
         // A login for a different account is no better than none.
         let wrong = AccountSet::from_entries(&[("alpha", "someone-else", "pw")]);
-        assert!(ClientPolicies::new(clients, &wrong, &endpoint).is_err());
+        assert!(ClientPolicies::new(clients, &wrong, &endpoint, None).is_err());
+    }
+
+    /// g13 step 2: no policy of the endpoint, its own included, leaves the user
+    /// files open, and only an account client that holds a database has a folder.
+    #[test]
+    fn the_user_files_are_closed_on_every_policy_of_the_endpoint() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let limits = super::super::mcp_user_files::limits(1, 1, 0).unwrap();
+        let files = UserFilesRoot::load(tmp.path(), limits, &[]).unwrap();
+        let clients = ClientSet::from_entries(vec![
+            ("plain".into(), ClientTier::Read, "tok-p".into()),
+            // Before its user, whose folder it sees (g8).
+            ("reader".into(), ClientTier::Read, "tok-r".into()),
+            ("alpha".into(), ClientTier::Read, "tok-a".into()),
+        ])
+        .with_account("alpha", "alpha")
+        .with_default_db("alpha", "alpha_kb")
+        .with_agent("reader", "alpha");
+        let accounts =
+            AccountSet::from_entries(&[("alpha", "alpha", "pw"), ("reader", "alpha", "pw")]);
+        let endpoint = ConnectionPolicy::agent_only();
+        let policies = ClientPolicies::new(clients, &accounts, &endpoint, Some(&files)).unwrap();
+
+        let closed = Some(files.dir());
+        assert_eq!(policies.endpoint().closed_dir.as_deref(), closed);
+        for token in ["tok-p", "tok-r", "tok-a"] {
+            let policy = policies.authorize(token, None).unwrap().policy;
+            assert_eq!(policy.closed_dir.as_deref(), closed, "{token}");
+        }
+        assert_eq!(
+            policies.user_files(),
+            [("alpha".to_string(), files.for_database("alpha_kb").unwrap())]
+        );
+        let pools = policies.user_pools(&test_config());
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].0.database(), "alpha_kb");
+        assert_eq!(pools[0].1, files.for_database("alpha_kb").unwrap());
     }
 
     #[test]
@@ -3320,8 +4469,322 @@ mod tests {
         let accounts =
             AccountSet::from_entries(&[("alpha", "alpha", "pw-a"), ("gamma", "gamma", "pw-g")]);
         let policies =
-            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None).unwrap();
         assert_eq!(policies.owned_databases(), vec!["alpha_kb".to_string()]);
+    }
+
+    // --- an agent of a user (g8) -------------------------------------------
+
+    /// The user `alpha` on the account `alpha-login`, its agent `reader`, and
+    /// `beta` with neither.
+    fn a_user_and_its_agent() -> ClientSet {
+        ClientSet::from_entries(vec![
+            ("alpha".into(), ClientTier::Read, "tok-a".into()),
+            ("reader".into(), ClientTier::Read, "tok-r".into()),
+            ("beta".into(), ClientTier::Read, "tok-b".into()),
+        ])
+        .with_account("alpha", "alpha-login")
+        .with_default_db("alpha", "alpha_kb")
+        .with_agent("reader", "alpha")
+    }
+
+    #[test]
+    fn an_agent_gets_its_users_database_and_login() {
+        let accounts = AccountSet::from_entries(&[
+            ("alpha", "alpha-login", "pw-alpha"),
+            ("reader", "alpha-login", "pw-alpha"),
+        ]);
+        let endpoint = ConnectionPolicy::agent_with_provisioning(service::ProvisioningLimits {
+            database_prefixes: vec!["mcp_".into()],
+            ingest_roots: vec!["/srv/hades-ingest".into()],
+        });
+        let policies =
+            ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint, None).unwrap();
+        let reader = policies.authorize("tok-r", None).unwrap();
+        assert_eq!(reader.default_db.as_deref(), Some("alpha_kb"));
+        assert_eq!(
+            reader.account.as_ref().map(|a| a.user.as_str()),
+            Some("alpha-login")
+        );
+        // The agent is held by its scope, as its user is. The names are for the
+        // client that has neither.
+        assert!(reader.policy.reserved_databases.is_empty());
+        assert_eq!(
+            policies
+                .authorize("tok-b", None)
+                .unwrap()
+                .policy
+                .reserved_databases,
+            vec!["alpha_kb".to_string()]
+        );
+        assert_eq!(policies.owned_databases(), vec!["alpha_kb".to_string()]);
+
+        assert_eq!(reader.policy.role, CallerRole::Agent);
+        assert_eq!(reader.policy.workspace, WorkspaceGrant::Write);
+        assert_eq!(reader.policy.acts_for.as_deref(), Some("alpha"));
+        assert_eq!(reader.policy.caller.as_deref(), Some("reader"));
+        assert!(!reader.policy.allow_provisioning);
+        assert_eq!(
+            reader.policy.database_scope,
+            DatabaseScope::Own(Some("alpha_kb".into()))
+        );
+    }
+
+    /// Two users and an agent of each, from the files an operator writes to the
+    /// authority of a request (g8). With one user, code that gave an agent some
+    /// user's database or login would look right.
+    #[test]
+    fn each_agent_gets_its_own_users_database_and_login() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        for account in ["login-a", "login-b"] {
+            let path = dir.path().join(format!("{account}.password"));
+            std::fs::write(&path, format!("pw-{account}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let entry = |name: &str, rest: &str| {
+            let hash: String = Sha256::digest(format!("tok-{name}"))
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            format!("  - name: {name}\n    tier: read\n    token_sha256: {hash}\n{rest}")
+        };
+        let entries = [
+            entry(
+                "laptop",
+                "    arango_user: login-a\n    default_db: laptop_kb\n",
+            ),
+            entry("reader", "    agent_of: laptop\n"),
+            entry(
+                "desk",
+                "    arango_user: login-b\n    default_db: desk_kb\n",
+            ),
+            entry("scout", "    agent_of: desk\n"),
+        ];
+        // Users first, agents first, and each user before the other.
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]] {
+            let file = dir.path().join("mcp-clients.yaml");
+            let body = order.map(|i| entries[i].as_str()).concat();
+            std::fs::write(&file, format!("clients:\n{body}")).unwrap();
+            let clients = ClientSet::load(&file).unwrap();
+            let accounts = AccountSet::load(&clients, Some(dir.path()), true).unwrap();
+            // Two accounts, whatever number of clients logs in to them.
+            assert_eq!(accounts.len(), 2);
+            let policies =
+                ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None)
+                    .unwrap();
+
+            use CallerRole::{Agent, Person};
+            use WorkspaceGrant::{Decide, Write};
+            for (name, role, workspace, user, database, login) in [
+                ("laptop", Person, Decide, "laptop", "laptop_kb", "login-a"),
+                ("reader", Agent, Write, "laptop", "laptop_kb", "login-a"),
+                ("desk", Person, Decide, "desk", "desk_kb", "login-b"),
+                ("scout", Agent, Write, "desk", "desk_kb", "login-b"),
+            ] {
+                let got = policies.authorize(&format!("tok-{name}"), None).unwrap();
+                let at = format!("{name} in order {order:?}");
+                assert_eq!(got.policy.role, role, "{at}");
+                assert_eq!(got.policy.workspace, workspace, "{at}");
+                assert_eq!(got.policy.acts_for.as_deref(), Some(user), "{at}");
+                assert_eq!(got.policy.caller.as_deref(), Some(name), "{at}");
+                assert_eq!(
+                    got.policy.database_scope,
+                    DatabaseScope::Own(Some(database.into())),
+                    "{at}"
+                );
+                assert_eq!(got.default_db.as_deref(), Some(database), "{at}");
+                let account = got.account.unwrap();
+                assert_eq!(account.user, login, "{at}");
+                assert_eq!(account.password.expose(), format!("pw-{login}"), "{at}");
+            }
+
+            let held = |name: &str| {
+                let got = policies.authorize(&format!("tok-{name}"), None).unwrap();
+                (got.account.unwrap(), got.default_db)
+            };
+            let (reader, scout) = (held("reader"), held("scout"));
+            assert_eq!(reader, held("laptop"));
+            assert_eq!(scout, held("desk"));
+            assert_ne!(reader.0, scout.0);
+            assert_ne!(reader.1, scout.1);
+        }
+    }
+
+    /// Without this an agent would run on the shared login, which `None` means.
+    #[test]
+    fn an_agent_with_no_loaded_login_stops_startup() {
+        for reader in [
+            None,
+            // Its user's entry name is not its user's account.
+            Some(("reader", "alpha", "pw-other")),
+            Some(("reader", "someone-else", "pw-other")),
+        ] {
+            let mut entries = vec![("alpha", "alpha-login", "pw-alpha")];
+            entries.extend(reader);
+            let error = ClientPolicies::new(
+                a_user_and_its_agent(),
+                &AccountSet::from_entries(&entries),
+                &ConnectionPolicy::agent_only(),
+                None,
+            )
+            .err()
+            .expect("a missing login must stop startup");
+            assert_eq!(
+                format!("{error:#}"),
+                "MCP client 'reader' is an agent of 'alpha', but no login was loaded for that \
+                 user's account"
+            );
+        }
+    }
+
+    /// A certificate selects an entry and not the user behind it (g8, g9), so an
+    /// agent is not reached with its user's certificate, nor the user with its
+    /// agent's.
+    #[test]
+    fn a_certificate_selects_the_agent_or_its_user_and_never_both() {
+        let (a, b) = (CertFingerprint::of_der(b"a"), CertFingerprint::of_der(b"b"));
+        let accounts = AccountSet::from_entries(&[
+            ("alpha", "alpha-login", "pw-alpha"),
+            ("reader", "alpha-login", "pw-alpha"),
+        ]);
+        let resolve = |clients: ClientSet| {
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None).unwrap()
+        };
+        let policies = resolve(
+            a_user_and_its_agent()
+                .with_cert("alpha", a)
+                .with_cert("reader", b),
+        );
+        for (token, certificate, name, role, workspace) in [
+            (
+                "tok-r",
+                b,
+                "reader",
+                CallerRole::Agent,
+                WorkspaceGrant::Write,
+            ),
+            (
+                "tok-a",
+                a,
+                "alpha",
+                CallerRole::Person,
+                WorkspaceGrant::Decide,
+            ),
+        ] {
+            let got = policies.authorize(token, Some(&certificate)).unwrap();
+            assert_eq!(got.policy.caller.as_deref(), Some(name));
+            assert_eq!((got.policy.role, got.policy.workspace), (role, workspace));
+            assert_eq!(got.policy.acts_for.as_deref(), Some("alpha"));
+            assert_eq!(
+                got.policy.database_scope,
+                DatabaseScope::Own(Some("alpha_kb".into()))
+            );
+            assert_eq!(got.default_db.as_deref(), Some("alpha_kb"));
+            assert_eq!(got.account.unwrap().user, "alpha-login");
+        }
+
+        let refusal = |policies: &ClientPolicies, token: &str, certificate: Option<&_>| {
+            policies.authorize(token, certificate).err().unwrap()
+        };
+        let another = |client: &str, presented| Refused::CertificateOfAnother {
+            client: client.into(),
+            presented,
+        };
+        assert_eq!(refusal(&policies, "tok-r", Some(&a)), another("reader", a));
+        assert_eq!(refusal(&policies, "tok-a", Some(&b)), another("alpha", b));
+        assert_eq!(
+            refusal(&policies, "tok-r", None),
+            Refused::CertificateMissing {
+                client: "reader".into()
+            }
+        );
+
+        // The agent's entry lists none, and its user's lists one.
+        let policies = resolve(a_user_and_its_agent().with_cert("alpha", a));
+        let got = policies.authorize("tok-r", None).unwrap();
+        assert_eq!(got.policy.role, CallerRole::Agent);
+        for presented in [a, b] {
+            assert_eq!(
+                refusal(&policies, "tok-r", Some(&presented)),
+                Refused::CertificateNotListed {
+                    client: "reader".into(),
+                    presented,
+                }
+            );
+        }
+    }
+
+    /// An agent runs in the pool its user runs in, `create_database` included:
+    /// that call never gets the `_system` context on the shared login, which
+    /// has no cached pool to be seen by (s34, g8).
+    #[tokio::test]
+    async fn an_agent_shares_its_users_pool_and_never_gets_the_creation_context() {
+        let accounts = AccountSet::from_entries(&[
+            ("alpha", "alpha-login", "pw-alpha"),
+            ("reader", "alpha-login", "pw-alpha"),
+        ]);
+        let endpoint = ConnectionPolicy::agent_with_provisioning(service::ProvisioningLimits {
+            database_prefixes: vec!["mcp_".into()],
+            ingest_roots: vec![],
+        });
+        let policies =
+            ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint, None).unwrap();
+        // Pinned to sockets nothing listens on, so no call can connect.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let mut config = test_config();
+        config.database.sockets.readonly = Some(socket("ro.sock"));
+        config.database.sockets.readwrite = Some(socket("rw.sock"));
+        config.database.sockets.fallback = false;
+        let pools = Arc::new(PoolCache::new(config, &[], vec!["mcp_".into()]).unwrap());
+        let server = HadesMcpServer::new(
+            Arc::new(ArangoDispatcher {
+                pools: pools.clone(),
+            }),
+            DispatchGate::new(DISPATCH_PERMITS),
+        );
+        let (mut parts, ()) = HttpRequest::new(()).into_parts();
+        parts
+            .extensions
+            .insert(policies.authorize("tok-r", None).unwrap());
+        let result = server
+            .create_database(
+                Extension(parts),
+                Parameters(CreateDatabaseArgs {
+                    name: "mcp_new".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        let text = serde_json::to_string(&result).unwrap();
+        assert!(
+            result.is_error == Some(true) && text.contains("ACCESS_DENIED"),
+            "{text}"
+        );
+        // The refused call went by the agent's own pool. The creation context
+        // is never cached, so with it this would be empty.
+        let held = (Some("alpha-login".to_string()), "alpha_kb".to_string());
+        assert_eq!(
+            pools.pools.read().await.keys().cloned().collect::<Vec<_>>(),
+            vec![held]
+        );
+
+        let mut entries = Vec::new();
+        for token in ["tok-a", "tok-r"] {
+            let authority = policies.authorize(token, None).unwrap();
+            let target = DbTarget {
+                named: None,
+                client_default: authority.default_db,
+                account: authority.account,
+                no_endpoint_default: false,
+            };
+            entries.push(pools.entry_for(&target).await.unwrap());
+        }
+        assert!(Arc::ptr_eq(&entries[0].1, &entries[1].1));
+        assert_eq!(pools.pools.read().await.len(), 1);
     }
 
     // --- database names ----------------------------------------------------
@@ -3512,7 +4975,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 28);
+        assert_eq!(listed.len(), 40);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -3552,7 +5015,9 @@ mod tests {
                 "graph_neighbors",
                 "graph_traverse",
                 "home_apply",
+                "home_choose",
                 "home_list",
+                "home_put",
                 "ingest_start",
                 "ingest_status",
                 "kg_add_edge",
@@ -3560,13 +5025,25 @@ mod tests {
                 "kg_create",
                 "orient",
                 "reading_context",
-                "reading_exchange_context",
                 "reading_propose",
                 "smell_report",
                 "task_create",
                 "task_list",
                 "task_show",
                 "task_update",
+                // The workspace tools are listed for every client in the same
+                // way, and the service refuses by credential (g8).
+                "workspace_add",
+                "workspace_change",
+                "workspace_create",
+                "workspace_delete",
+                "workspace_discard",
+                "workspace_history",
+                "workspace_list",
+                "workspace_remove",
+                "workspace_rename",
+                "workspace_restore",
+                "workspace_state",
             ]
         );
     }
@@ -3894,7 +5371,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 28);
+        assert_eq!(tools.len(), 40);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);
@@ -3930,4 +5407,4 @@ mod memory_benchmark;
 
 #[cfg(test)]
 #[path = "mcp_protocol_tests.rs"]
-mod protocol_tests;
+pub(super) mod protocol_tests;

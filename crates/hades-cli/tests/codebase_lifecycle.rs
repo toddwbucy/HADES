@@ -5,7 +5,9 @@ use axum::{
     routing::{get, post},
 };
 use hades_core::db::{ArangoPool, keys};
-use hades_core::test_support::{Fixtures, with_temp_accounts, with_temp_db};
+use hades_core::test_support::{
+    AccountFixture, AuthServer, Fixtures, with_auth_server, with_temp_accounts, with_temp_db,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -21,6 +23,7 @@ include!("fixtures/ingest_vector_freshness.rs");
 include!("fixtures/db_insert_outcomes.rs");
 include!("fixtures/materialize_outcomes.rs");
 include!("fixtures/document_metadata_outcomes.rs");
+include!("fixtures/document_key_outcomes.rs");
 include!("fixtures/schema_apply_outcomes.rs");
 include!("fixtures/lsp_request_outcomes.rs");
 include!("fixtures/libclang_edge_ownership_outcomes.rs");
@@ -805,28 +808,174 @@ fn tool_envelope(result: &Value) -> Value {
     serde_json::from_str(text).unwrap_or_else(|_| panic!("unexpected tool envelope: {text}"))
 }
 
+const ALPHA_TOKEN: &str = "fake-alpha-token-for-tests";
+const BETA_TOKEN: &str = "fake-beta-token-for-tests";
+
+/// A daemon with the clients alpha and beta, each with its own account of `fx`.
+struct WallDaemon {
+    daemon: PrivateDaemon,
+    address: std::net::SocketAddr,
+    log: PathBuf,
+    /// Holds the token file, the password files, the socket and the log.
+    _private: tempfile::TempDir,
+}
+
+/// Start it. Alpha's tier is `provision`. The daemon's own login is the shared
+/// account, which ArangoDB shuts out of both users' databases.
+async fn start_wall_daemon(
+    fx: &AccountFixture,
+    beta_tier: &str,
+    embedder: &Embedder,
+    ingest_root: &Path,
+    extra: &[&str],
+) -> WallDaemon {
+    use sha2::Digest;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Apart from the ingest root, so no password file is ingestible.
+    let private = tempfile::tempdir().unwrap();
+    // `mcp_endpoint_file` rewrites its own one-client file on every call,
+    // so the two-client file has another name.
+    let token = private.path().join("token");
+    std::fs::write(&token, "private-fixture-token\n").unwrap();
+    let clients = private.path().join("wall-clients.yaml");
+    let mut entries = String::from("clients:\n");
+    for (name, tier, secret, account) in [
+        ("alpha", "provision", ALPHA_TOKEN, &fx.a),
+        ("beta", beta_tier, BETA_TOKEN, &fx.b),
+    ] {
+        let hash: String = sha2::Sha256::digest(secret.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        entries.push_str(&format!(
+            "  - name: {name}\n    tier: {tier}\n    token_sha256: {hash}\n    \
+             default_db: {}\n    arango_user: {}\n",
+            account.database, account.user
+        ));
+    }
+    std::fs::write(&clients, entries).unwrap();
+    let users = private.path().join("users");
+    std::fs::create_dir(&users).unwrap();
+    std::fs::set_permissions(&users, std::fs::Permissions::from_mode(0o750)).unwrap();
+    for account in [&fx.a, &fx.b] {
+        let path = users.join(format!("{}.password", account.user));
+        std::fs::write(&path, format!("{}\n", account.password)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    let socket = private.path().join("daemon.sock");
+    let log = private.path().join("daemon.log");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let child = Command::new(env!("CARGO_BIN_EXE_hades"))
+        .args(["--db", &fx.shared.database, "daemon", "--socket"])
+        .arg(&socket)
+        .args(["--mcp-bind", &address.to_string()])
+        .arg("--mcp-clients-file")
+        .arg(&clients)
+        .args([
+            "--mcp-tls-cert",
+            mcp_endpoint_file(&token, McpFile::Cert).as_str(),
+            "--mcp-tls-key",
+            mcp_endpoint_file(&token, McpFile::Key).as_str(),
+            "--mcp-require-accounts",
+            // Matches neither user database, so only the own-database rule
+            // can let alpha's writes through.
+            "--mcp-db-prefix",
+            "zz_unused_",
+        ])
+        .arg("--mcp-users-dir")
+        .arg(&users)
+        .arg("--mcp-ingest-root")
+        .arg(ingest_root)
+        .args(extra)
+        .env("ARANGO_SOCKET", &fx.socket)
+        .env("ARANGO_RO_SOCKET", &fx.socket)
+        .env("ARANGO_RW_SOCKET", &fx.socket)
+        .env("ARANGO_USERNAME", &fx.shared.user)
+        .env("ARANGO_PASSWORD", &fx.shared.password)
+        // The root login must not be what makes a call work.
+        .env_remove("ARANGO_AUTH_ROOT_PASSWORD")
+        .env("HADES_EMBEDDER_SOCKET", &embedder.socket)
+        .env(
+            "HADES_EXTRACTOR_SOCKET",
+            embedder._directory.path().join("absent-extractor.sock"),
+        )
+        .env_remove("HADES_DISABLE_LATE_CHUNKING")
+        .env_remove("HADES_DEFAULT_COLLECTION")
+        .env("HADES_USE_GPU", "false")
+        .env("TOKIO_WORKER_THREADS", "2")
+        // The secret check below reads this log, so its level is fixed.
+        .env("RUST_LOG", "info")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut daemon = PrivateDaemon {
+        child,
+        ingests: Vec::new(),
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+            assert!(
+                daemon.child.try_wait().unwrap().is_none(),
+                "{}",
+                std::fs::read_to_string(&log).unwrap()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    WallDaemon {
+        daemon,
+        address,
+        log,
+        _private: private,
+    }
+}
+
+/// Call a tool and keep its result for the secret check at the end.
+async fn call_seen(mcp: &PrivateMcp, seen: &mut Vec<String>, tool: &str, args: Value) -> Value {
+    let result = mcp.call_tool_result(tool, args).await;
+    seen.push(result.to_string());
+    result
+}
+
+/// No secret of the two users reached the log or a client. A failure names the
+/// kind of secret and never prints it.
+fn assert_wall_kept_its_secrets(fx: &AccountFixture, log: &Path, seen: &[String]) {
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(
+        log.contains("mcp tool call"),
+        "the daemon log was not captured"
+    );
+    for (kind, secret) in [
+        ("the shared account's password", fx.shared.password.as_str()),
+        ("alpha's password", fx.a.password.as_str()),
+        ("beta's password", fx.b.password.as_str()),
+        ("alpha's token", ALPHA_TOKEN),
+        ("beta's token", BETA_TOKEN),
+    ] {
+        assert!(!log.contains(secret), "the daemon log holds {kind}");
+        assert!(
+            !seen.iter().any(|result| result.contains(secret)),
+            "a tool result holds {kind}"
+        );
+    }
+}
+
 /// Two MCP clients, two ArangoDB accounts, two databases, and a daemon whose
 /// own login ArangoDB shuts out of both (g7, s34). It needs a server with
 /// logins on, so only `test_isolated_database.py --accounts` runs it for real.
 #[tokio::test]
 async fn account_wall_over_mcp() {
-    use sha2::Digest;
-    use std::os::unix::fs::PermissionsExt;
-
-    const ALPHA_TOKEN: &str = "fake-alpha-token-for-tests";
-    const BETA_TOKEN: &str = "fake-beta-token-for-tests";
-
-    /// Call a tool and keep its result for the secret check at the end.
-    async fn call(mcp: &PrivateMcp, seen: &mut Vec<String>, tool: &str, args: Value) -> Value {
-        let result = mcp.call_tool_result(tool, args).await;
-        seen.push(result.to_string());
-        result
-    }
-
     with_temp_accounts("mcpwall", |fx| async move {
         let embedder = Embedder::new().await;
-        // Apart from the ingest root, so no password file is ingestible.
-        let private = tempfile::tempdir().unwrap();
         let tree = tempfile::tempdir().unwrap();
         let source = tree.path().join("source");
         std::fs::create_dir(&source).unwrap();
@@ -836,113 +985,23 @@ async fn account_wall_over_mcp() {
         )
         .unwrap();
 
-        // `mcp_endpoint_file` rewrites its own one-client file on every call,
-        // so the two-client file has another name.
-        let token = private.path().join("token");
-        std::fs::write(&token, "private-fixture-token\n").unwrap();
-        let clients = private.path().join("wall-clients.yaml");
-        let mut entries = String::from("clients:\n");
-        for (name, tier, secret, account) in [
-            ("alpha", "provision", ALPHA_TOKEN, &fx.a),
-            ("beta", "read", BETA_TOKEN, &fx.b),
-        ] {
-            let hash: String = sha2::Sha256::digest(secret.as_bytes())
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            entries.push_str(&format!(
-                "  - name: {name}\n    tier: {tier}\n    token_sha256: {hash}\n    \
-                 default_db: {}\n    arango_user: {}\n",
-                account.database, account.user
-            ));
-        }
-        std::fs::write(&clients, entries).unwrap();
-        let users = private.path().join("users");
-        std::fs::create_dir(&users).unwrap();
-        std::fs::set_permissions(&users, std::fs::Permissions::from_mode(0o750)).unwrap();
-        for account in [&fx.a, &fx.b] {
-            let path = users.join(format!("{}.password", account.user));
-            std::fs::write(&path, format!("{}\n", account.password)).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-        }
-
-        let socket = private.path().join("daemon.sock");
-        let log = private.path().join("daemon.log");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-        let child = Command::new(env!("CARGO_BIN_EXE_hades"))
-            .args(["--db", &fx.shared.database, "daemon", "--socket"])
-            .arg(&socket)
-            .args(["--mcp-bind", &address.to_string()])
-            .arg("--mcp-clients-file")
-            .arg(&clients)
-            .args([
-                "--mcp-tls-cert",
-                mcp_endpoint_file(&token, McpFile::Cert).as_str(),
-                "--mcp-tls-key",
-                mcp_endpoint_file(&token, McpFile::Key).as_str(),
-                "--mcp-require-accounts",
-                // Matches neither user database, so only the own-database rule
-                // can let alpha's writes through.
-                "--mcp-db-prefix",
-                "zz_unused_",
-            ])
-            .arg("--mcp-users-dir")
-            .arg(&users)
-            .arg("--mcp-ingest-root")
-            .arg(tree.path())
-            .env("ARANGO_SOCKET", &fx.socket)
-            .env("ARANGO_RO_SOCKET", &fx.socket)
-            .env("ARANGO_RW_SOCKET", &fx.socket)
-            .env("ARANGO_USERNAME", &fx.shared.user)
-            .env("ARANGO_PASSWORD", &fx.shared.password)
-            // The root login must not be what makes a call work.
-            .env_remove("ARANGO_AUTH_ROOT_PASSWORD")
-            .env("HADES_EMBEDDER_SOCKET", &embedder.socket)
-            .env(
-                "HADES_EXTRACTOR_SOCKET",
-                embedder._directory.path().join("absent-extractor.sock"),
-            )
-            .env_remove("HADES_DISABLE_LATE_CHUNKING")
-            .env_remove("HADES_DEFAULT_COLLECTION")
-            .env("HADES_USE_GPU", "false")
-            .env("TOKIO_WORKER_THREADS", "2")
-            // The secret check below reads this log, so its level is fixed.
-            .env("RUST_LOG", "info")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut daemon = PrivateDaemon {
-            child,
-            ingests: Vec::new(),
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while tokio::net::UnixStream::connect(&socket).await.is_err() {
-                assert!(
-                    daemon.child.try_wait().unwrap().is_none(),
-                    "{}",
-                    std::fs::read_to_string(&log).unwrap()
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let WallDaemon {
+            mut daemon,
+            address,
+            log,
+            _private,
+        } = start_wall_daemon(&fx, "read", &embedder, tree.path(), &[]).await;
         let alpha = PrivateMcp::connect_as(address, ALPHA_TOKEN).await;
         let beta = PrivateMcp::connect_as(address, BETA_TOKEN).await;
         let mut seen = Vec::new();
 
         // 1. Alpha seeds its own database, which matches no prefix.
-        let seeded = call(&alpha, &mut seen, "db_schema_init", json!({"seed":"empty"})).await;
+        let seeded = call_seen(&alpha, &mut seen, "db_schema_init", json!({"seed":"empty"})).await;
         assert_eq!(tool_envelope(&seeded)["success"], true, "{seeded}");
 
         // 2. Alpha ingests. The daemon's own login holds `none` on alpha's
         // database, so only a child that logged in as alpha can write there.
-        let started = call(&alpha, &mut seen, "ingest_start", json!({"path":source})).await;
+        let started = call_seen(&alpha, &mut seen, "ingest_start", json!({"path":source})).await;
         let started = tool_envelope(&started);
         if let Some(pid) = started["data"]["pid"].as_u64() {
             daemon.ingests.push((pid as u32, source.clone()));
@@ -952,7 +1011,8 @@ async fn account_wall_over_mcp() {
         let job = started["data"]["job_id"].as_str().unwrap();
         let finished = tokio::time::timeout(std::time::Duration::from_secs(120), async {
             loop {
-                let status = call(&alpha, &mut seen, "ingest_status", json!({"job_id":job})).await;
+                let status =
+                    call_seen(&alpha, &mut seen, "ingest_status", json!({"job_id":job})).await;
                 let status = tool_envelope(&status);
                 assert_eq!(status["success"], true, "{status}");
                 if !matches!(
@@ -1011,7 +1071,7 @@ async fn account_wall_over_mcp() {
                 &fx.shared.database,
             ),
         ] {
-            let refused = call(&alpha, &mut seen, tool, args).await;
+            let refused = call_seen(&alpha, &mut seen, tool, args).await;
             assert_eq!(refused["isError"], true, "{tool}: {refused}");
             assert_eq!(
                 refused["content"][0]["text"],
@@ -1025,7 +1085,7 @@ async fn account_wall_over_mcp() {
 
         // 5. The name matches the endpoint's prefix, so only the account rule
         // refuses it.
-        let created = call(
+        let created = call_seen(
             &alpha,
             &mut seen,
             "create_database",
@@ -1050,7 +1110,7 @@ async fn account_wall_over_mcp() {
         assert!(!names.contains(&json!("zz_unused_x")), "{databases}");
 
         // 6. Beta names no database and gets its own, not the endpoint default.
-        let oriented = call(&beta, &mut seen, "orient", json!({})).await;
+        let oriented = call_seen(&beta, &mut seen, "orient", json!({})).await;
         let oriented = tool_envelope(&oriented);
         assert_eq!(oriented["success"], true, "{oriented}");
         assert_eq!(oriented["data"]["database"], fx.b.database, "{oriented}");
@@ -1070,7 +1130,7 @@ async fn account_wall_over_mcp() {
                 .await
                 .unwrap();
         }
-        let empty = call(&alpha, &mut seen, "home_list", json!({})).await;
+        let empty = call_seen(&alpha, &mut seen, "home_list", json!({})).await;
         let empty = tool_envelope(&empty);
         assert_eq!(empty["success"], true, "{empty}");
         assert_eq!(empty["data"]["revision"], 0, "{empty}");
@@ -1085,13 +1145,13 @@ async fn account_wall_over_mcp() {
              "node": {"kind": "file", "dev": "66306", "ino": "1835044", "size": 2318,
                       "mtime": "2026-12-24T10:11:12.123456789Z", "link": false}},
         ]});
-        let applied = call(&alpha, &mut seen, "home_apply", batch.clone()).await;
+        let applied = call_seen(&alpha, &mut seen, "home_apply", batch.clone()).await;
         let applied = tool_envelope(&applied);
         assert_eq!(applied["success"], true, "{applied}");
         assert_eq!(applied["data"]["revision"], 1, "{applied}");
         assert_eq!(applied["data"]["applied"]["add"], 2, "{applied}");
 
-        let listed = call(&alpha, &mut seen, "home_list", json!({})).await;
+        let listed = call_seen(&alpha, &mut seen, "home_list", json!({})).await;
         let listed = tool_envelope(&listed);
         assert_eq!(listed["data"]["revision"], 1, "{listed}");
         let rows: Vec<_> = listed["data"]["rows"]
@@ -1123,7 +1183,7 @@ async fn account_wall_over_mcp() {
 
         // Beta's tier stops the write, the pool lookup keeps it out of alpha's
         // database, and its own database has no map.
-        let denied = call(&beta, &mut seen, "home_apply", batch).await;
+        let denied = call_seen(&beta, &mut seen, "home_apply", batch).await;
         assert_eq!(denied["isError"], true, "{denied}");
         let denied = tool_envelope(&denied);
         assert_eq!(denied["error_code"], "ACCESS_DENIED", "{denied}");
@@ -1131,7 +1191,7 @@ async fn account_wall_over_mcp() {
             denied["error"],
             "Agent session cannot invoke Provisioning-tier command on this endpoint"
         );
-        let refused = call(&beta, &mut seen, "home_list", json!({"db": fx.a.database})).await;
+        let refused = call_seen(&beta, &mut seen, "home_list", json!({"db": fx.a.database})).await;
         assert_eq!(refused["isError"], true, "{refused}");
         assert_eq!(
             refused["content"][0]["text"],
@@ -1140,7 +1200,7 @@ async fn account_wall_over_mcp() {
                 fx.a.database, fx.b.database
             )
         );
-        let absent = call(&beta, &mut seen, "home_list", json!({})).await;
+        let absent = call_seen(&beta, &mut seen, "home_list", json!({})).await;
         assert_eq!(absent["isError"], true, "{absent}");
         let absent = tool_envelope(&absent);
         assert_eq!(absent["error_code"], "NOT_FOUND", "{absent}");
@@ -1153,8 +1213,803 @@ async fn account_wall_over_mcp() {
             "{absent}"
         );
 
-        // 8. No secret reached the log or a client. A failure names the kind of
-        // secret and never prints it.
+        // 8. No secret reached the log or a client.
+        assert_wall_kept_its_secrets(&fx, &log, &seen);
+    })
+    .await;
+}
+
+/// A user's kept copies over MCP, with logins on: each user stores the files that
+/// it chose, and neither upload, ingest nor a picture reaches the other user's
+/// (g13 step 2). As for `account_wall_over_mcp`, only `--accounts` runs it.
+#[tokio::test]
+async fn account_wall_user_files() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use hades_core::db::crud;
+    use hades_core::home::{FILES, ROOT_KEY};
+    use hades_core::schema_apply;
+    use sha2::Digest;
+    use std::os::unix::fs::PermissionsExt;
+
+    const PAPERS: &str = "3f8a1c5e9b2d4760a1c3e5f7092b4d68";
+    const CHOSEN: &str = "5c0e7a21d9f64b8a93c1e4d6a8b02f75";
+    const OTHER: &str = "7be1d3f05a964c28b1e07d92c4a6f813";
+    const BETAS: &str = "0a6f3b8c2e1d49f5a7c4b9e8d2f10563";
+    const MTIME: &str = "2026-12-24T10:11:12.123456789Z";
+    // Three pictures of 3 by 2 pixels, each in another colour.
+    let pictures = [
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGPgEomCIAY4CwAaVALRmygVXwAAAABJRU5ErkJggg==",
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGOIEuGCIAY4CwAeFALR2jdxhgAAAABJRU5ErkJggg==",
+        "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGMQieKCIAY4CwAccALR9SHKQgAAAABJRU5ErkJggg==",
+    ]
+    .map(|text| STANDARD.decode(text).unwrap());
+    let sha = |bytes: &[u8]| -> String {
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let put = |key: &str, whole: &[u8], offset: usize, part: &[u8]| {
+        json!({"key": key, "sha256": sha(whole), "size": whole.len(), "mtime": MTIME,
+               "offset": offset, "data": STANDARD.encode(part)})
+    };
+    let file = |key: &str, name: &str, ino: &str, whole: &[u8]| {
+        json!({"op": "add", "key": key, "parent": PAPERS, "name": name,
+               "node": {"kind": "file", "dev": "66306", "ino": ino, "size": whole.len(),
+                        "mtime": MTIME, "link": false}})
+    };
+    let papers = json!({"op": "add", "key": PAPERS, "parent": ROOT_KEY, "name": "Papers",
+        "node": {"kind": "folder", "dev": "66306", "ino": "1835021", "repo": false}});
+    let refused = |result: &Value, code: &str, start: &str| {
+        assert_eq!(result["isError"], true, "{result}");
+        let envelope = tool_envelope(result);
+        assert_eq!(envelope["error_code"], code, "{envelope}");
+        let error = envelope["error"].as_str().unwrap();
+        assert!(error.starts_with(start), "{error}");
+    };
+
+    with_temp_accounts("userfile", |fx| async move {
+        let [chosen, other, betas] = &pictures;
+        let embedder = Embedder::new().await;
+        let tree = tempfile::tempdir().unwrap();
+        let files_dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(files_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // The daemon may resolve the path, so the check below knows both.
+        let real_dir = files_dir.path().canonicalize().unwrap();
+        let schema = schema_apply::parse(include_str!("../../../config/schemas/home.yaml"))
+            .expect("home.yaml must parse");
+        let mut pools = Vec::new();
+        for account in [&fx.a, &fx.b] {
+            let pool = ArangoPool::new(
+                fx.client(account, &account.database),
+                fx.client(account, &account.database),
+            );
+            schema_apply::apply(&pool, &schema, schema_apply::ApplyOptions::default())
+                .await
+                .expect("home.yaml must apply with the user's own login");
+            // home.yaml makes `documents`. Only an ingest makes `figures`.
+            crud::create_collection(&pool, "figures", Some(2))
+                .await
+                .unwrap();
+            pools.push(pool);
+        }
+        let alpha_db = &pools[0];
+
+        let wall = start_wall_daemon(
+            &fx,
+            "provision",
+            &embedder,
+            tree.path(),
+            &[
+                "--mcp-user-files-dir",
+                files_dir.path().to_str().unwrap(),
+                "--mcp-user-files-reserve-mib",
+                "0",
+            ],
+        )
+        .await;
+        let alpha = PrivateMcp::connect_as(wall.address, ALPHA_TOKEN).await;
+        let beta = PrivateMcp::connect_as(wall.address, BETA_TOKEN).await;
+        let mut seen = Vec::new();
+        let home = |database: &str| files_dir.path().join(database).join("home");
+        let (alpha_home, beta_home) = (home(&fx.a.database), home(&fx.b.database));
+
+        // 1. Alpha maps two pictures and chooses the first by its key.
+        let batch = json!({"revision": 0, "ops": [
+            papers.clone(),
+            file(CHOSEN, "chosen.png", "1835044", chosen),
+            file(OTHER, "other.png", "1835045", other),
+        ]});
+        let applied = call_seen(&alpha, &mut seen, "home_apply", batch).await;
+        assert_eq!(tool_envelope(&applied)["success"], true, "{applied}");
+        let choice = json!({"set": [{"node": CHOSEN, "rule": "include"}]});
+        let chose = call_seen(&alpha, &mut seen, "home_choose", choice).await;
+        let chose = tool_envelope(&chose);
+        assert_eq!(chose["data"]["choices"][0]["node"], CHOSEN, "{chose}");
+        let wanted = call_seen(&alpha, &mut seen, "home_list", json!({"chosen": true})).await;
+        let wanted = tool_envelope(&wanted);
+        assert_eq!(wanted["data"]["rows"][0]["_key"], CHOSEN, "{wanted}");
+        assert_eq!(wanted["data"]["rows"][0]["upload"], "wanted", "{wanted}");
+
+        // 2. It uploads that one in two parts.
+        let (first, second) = chosen.split_at(40);
+        let sent = put(CHOSEN, chosen, 0, first);
+        let sent = tool_envelope(&call_seen(&alpha, &mut seen, "home_put", sent).await);
+        assert_eq!(sent["data"]["held"], false, "{sent}");
+        assert_eq!(sent["data"]["received"], 40, "{sent}");
+        let sent = put(CHOSEN, chosen, 40, second);
+        let sent = tool_envelope(&call_seen(&alpha, &mut seen, "home_put", sent).await);
+        assert_eq!(sent["data"]["held"], true, "{sent}");
+        let copy = alpha_home.join(CHOSEN);
+        assert_eq!(sha(&std::fs::read(&copy).unwrap()), sha(chosen));
+        let row = crud::get_document(alpha_db, FILES, CHOSEN).await.unwrap();
+        assert_eq!(row["content_hash"], sha(chosen), "{row}");
+
+        // 3. The other one is not chosen, and nothing of it reaches the disk.
+        let answer = put(OTHER, other, 0, other);
+        let answer = call_seen(&alpha, &mut seen, "home_put", answer).await;
+        refused(&answer, "UPLOAD_REFUSED", "not_chosen: ");
+        let on_disk = |folder: &Path, key: &str| {
+            std::fs::read_dir(folder).unwrap().any(|entry| {
+                let name = entry.unwrap().file_name();
+                name.to_string_lossy().starts_with(key)
+            })
+        };
+        assert!(on_disk(&alpha_home, CHOSEN));
+        assert!(!on_disk(&alpha_home, OTHER));
+
+        // 4. Beta maps, chooses and uploads a file of its own.
+        let batch = json!({"revision": 0, "ops": [
+            papers, file(BETAS, "betas.png", "1835046", betas),
+        ]});
+        let applied = call_seen(&beta, &mut seen, "home_apply", batch).await;
+        assert_eq!(tool_envelope(&applied)["success"], true, "{applied}");
+        let choice = json!({"set": [{"node": PAPERS, "rule": "include", "patterns": ["*.PNG"]}]});
+        let chose = call_seen(&beta, &mut seen, "home_choose", choice).await;
+        assert_eq!(tool_envelope(&chose)["success"], true, "{chose}");
+        let sent = put(BETAS, betas, 0, betas);
+        let sent = tool_envelope(&call_seen(&beta, &mut seen, "home_put", sent).await);
+        assert_eq!(sent["data"]["held"], true, "{sent}");
+        let betas_copy = beta_home.join(BETAS);
+        assert_eq!(&std::fs::read(&betas_copy).unwrap(), betas);
+
+        // 5. No upload of alpha reaches beta's file.
+        let answer = put(BETAS, chosen, 0, chosen);
+        let answer = call_seen(&alpha, &mut seen, "home_put", answer).await;
+        refused(&answer, "UPLOAD_REFUSED", "not_mapped: ");
+        let mut named = put(BETAS, chosen, 0, chosen);
+        named["db"] = json!(fx.b.database);
+        let answer = call_seen(&alpha, &mut seen, "home_put", named).await;
+        assert_eq!(answer["isError"], true, "{answer}");
+        assert_eq!(
+            answer["content"][0]["text"],
+            format!(
+                "database '{}' is not held for this client (held: {})",
+                fx.b.database, fx.a.database
+            )
+        );
+        assert_eq!(&std::fs::read(&betas_copy).unwrap(), betas);
+        assert!(!on_disk(&alpha_home, BETAS));
+
+        // 6. No ingest reads a kept copy, of the other user or of its own. These
+        // two refusals repeat the path that was sent, so they are not kept.
+        for folder in [&beta_home, &alpha_home] {
+            let answer = alpha
+                .call_tool_result("ingest_start", json!({"path": folder}))
+                .await;
+            refused(&answer, "ACCESS_DENIED", "this endpoint may not ingest ");
+        }
+        let collections = alpha_db.reader().get("collection").await.unwrap();
+        let names: Vec<_> = collections["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .collect();
+        assert!(names.contains(&FILES), "{names:?}");
+        assert!(!names.contains(&"hades_ingest_jobs"), "{names:?}");
+
+        // 7. A row that alpha's login writes shows alpha's copy, and not beta's.
+        for (key, path, whole) in [("own", &copy, chosen), ("others", &betas_copy, betas)] {
+            let document = json!({"_key": key, "source_path": path, "source_rel": key,
+                "content_hash": sha(whole)});
+            crud::insert_document(alpha_db, "documents", &document)
+                .await
+                .unwrap();
+            let figure = json!({"_key": format!("{key}_fig_0"), "parent_key": key,
+                "kind": "file", "index": 0, "image_sha256": sha(whole)});
+            crud::insert_document(alpha_db, "figures", &figure)
+                .await
+                .unwrap();
+        }
+        let own = json!({"figure_key": "own_fig_0"});
+        let own = call_seen(&alpha, &mut seen, "db_figure", own).await;
+        assert_ne!(own["isError"], true, "{own}");
+        assert_eq!(own["content"][1]["type"], "image", "{own}");
+        let others = json!({"figure_key": "others_fig_0"});
+        let others = call_seen(&alpha, &mut seen, "db_figure", others).await;
+        refused(&others, "FIGURE_REFUSED", "outside_attach_root: ");
+
+        // 8. The choice is taken back. That alone removes no copy, and no new upload
+        // is taken.
+        let choice = json!({"remove": [{"node": CHOSEN}]});
+        let chose = call_seen(&alpha, &mut seen, "home_choose", choice).await;
+        let chose = tool_envelope(&chose);
+        assert_eq!(chose["data"]["choices"], json!([]), "{chose}");
+        assert!(copy.exists());
+        let answer = put(CHOSEN, chosen, 0, chosen);
+        let answer = call_seen(&alpha, &mut seen, "home_put", answer).await;
+        refused(&answer, "UPLOAD_REFUSED", "not_chosen: ");
+
+        // 9. No secret reached the log or a client, and no client learned where
+        // the copies lie.
+        assert_wall_kept_its_secrets(&fx, &wall.log, &seen);
+        for dir in [files_dir.path(), &real_dir] {
+            let dir = dir.to_str().unwrap();
+            assert!(!seen.iter().any(|result| result.contains(dir)));
+        }
+    })
+    .await;
+}
+
+/// Whether ArangoDB says this client's database has no such collection. Asked
+/// for by name, as in the test above: 1203 is given only for true absence, so a
+/// refused login does not pass for a missing collection.
+async fn collection_is_absent(client: &hades_core::db::ArangoClient, name: &str) -> bool {
+    match client.get(&format!("collection/{name}")).await {
+        Ok(_) => false,
+        Err(hades_core::db::ArangoError::Api {
+            status: 404,
+            error_num: 1203,
+            ..
+        }) => true,
+        Err(error) => panic!("asking for collection {name}: {error}"),
+    }
+}
+
+/// Two users, an agent of each, and one workspace (g8). An agent's calls log in
+/// to ArangoDB as its user's account, so the database would let `a-agent` do
+/// everything `a` can. The tier check and the agent's gate in `handle_request`
+/// are the only wall between an agent and its user's graph, and this test is
+/// the end-to-end proof of that wall. Provisioning is off on this endpoint: that
+/// an agent never holds it where it is on is proven by the unit test
+/// `an_agent_never_provisions_or_decides_whatever_its_entry_holds` in
+/// `mcp_clients.rs`. This test needs a server with logins on, so only
+/// `test_isolated_database.py --accounts` runs it for real.
+#[tokio::test]
+async fn account_wall_workspace_over_mcp() {
+    use hades_core::db::crud;
+    use hades_core::workspace::COLLECTIONS;
+    use sha2::Digest;
+    use std::os::unix::fs::PermissionsExt;
+
+    const A_TOKEN: &str = "fake-token-of-user-a-for-tests";
+    const A_AGENT_TOKEN: &str = "fake-token-of-agent-a-for-tests";
+    const B_TOKEN: &str = "fake-token-of-user-b-for-tests";
+    const B_AGENT_TOKEN: &str = "fake-token-of-agent-b-for-tests";
+
+    /// Call a tool and keep its result for the secret check at the end.
+    async fn call(mcp: &PrivateMcp, seen: &mut Vec<String>, tool: &str, args: Value) -> Value {
+        let result = mcp.call_tool_result(tool, args).await;
+        seen.push(result.to_string());
+        result
+    }
+
+    /// The `data` of a call that must succeed.
+    async fn done(mcp: &PrivateMcp, seen: &mut Vec<String>, tool: &str, args: Value) -> Value {
+        let envelope = tool_envelope(&call(mcp, seen, tool, args).await);
+        assert_eq!(envelope["success"], true, "{tool}: {envelope}");
+        envelope["data"].clone()
+    }
+
+    /// A call that must be refused with exactly this code and text.
+    async fn refused(
+        mcp: &PrivateMcp,
+        seen: &mut Vec<String>,
+        tool: &str,
+        args: Value,
+        code: &str,
+        text: &str,
+    ) {
+        let result = call(mcp, seen, tool, args).await;
+        assert_eq!(result["isError"], true, "{tool}: {result}");
+        let envelope = tool_envelope(&result);
+        assert_eq!(envelope["error_code"], code, "{tool}: {envelope}");
+        assert_eq!(envelope["error"], text, "{tool}: {envelope}");
+    }
+
+    with_temp_accounts("mcpws", |fx| async move {
+        let a_db = fx.client(&fx.a, &fx.a.database);
+        let b_db = fx.client(&fx.b, &fx.b.database);
+        let a_pool = ArangoPool::new(a_db.clone(), a_db.clone());
+        crud::create_collection(&a_pool, "documents", Some(2))
+            .await
+            .unwrap();
+        crud::insert_document(
+            &a_pool,
+            "documents",
+            &json!({"_key": "paper-1", "title": "paper-1"}),
+        )
+        .await
+        .unwrap();
+
+        let private = tempfile::tempdir().unwrap();
+        let token = private.path().join("token");
+        std::fs::write(&token, "private-fixture-token\n").unwrap();
+        let clients = private.path().join("wall-clients.yaml");
+        let mut entries = String::from("clients:\n");
+        // An agent's entry holds `agent_of` and nothing else of its own: its
+        // database and its login come from its user's entry (g8).
+        let user = |account: &hades_core::test_support::TestAccount| {
+            format!(
+                "default_db: {}\n    arango_user: {}",
+                account.database, account.user
+            )
+        };
+        for (name, secret, whose) in [
+            ("a", A_TOKEN, user(&fx.a)),
+            ("a-agent", A_AGENT_TOKEN, "agent_of: a".to_string()),
+            ("b", B_TOKEN, user(&fx.b)),
+            ("b-agent", B_AGENT_TOKEN, "agent_of: b".to_string()),
+        ] {
+            let hash: String = sha2::Sha256::digest(secret.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            entries.push_str(&format!(
+                "  - name: {name}\n    tier: read\n    token_sha256: {hash}\n    {whose}\n"
+            ));
+        }
+        std::fs::write(&clients, entries).unwrap();
+        let users = private.path().join("users");
+        std::fs::create_dir(&users).unwrap();
+        std::fs::set_permissions(&users, std::fs::Permissions::from_mode(0o750)).unwrap();
+        for account in [&fx.a, &fx.b] {
+            let path = users.join(format!("{}.password", account.user));
+            std::fs::write(&path, format!("{}\n", account.password)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        let socket = private.path().join("daemon.sock");
+        let log = private.path().join("daemon.log");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        // Provisioning stays off, and no step embeds or extracts anything, so
+        // both of those services are named at sockets that do not exist.
+        let child = Command::new(env!("CARGO_BIN_EXE_hades"))
+            .args(["--db", &fx.shared.database, "daemon", "--socket"])
+            .arg(&socket)
+            .args(["--mcp-bind", &address.to_string()])
+            .arg("--mcp-clients-file")
+            .arg(&clients)
+            .args([
+                "--mcp-tls-cert",
+                mcp_endpoint_file(&token, McpFile::Cert).as_str(),
+                "--mcp-tls-key",
+                mcp_endpoint_file(&token, McpFile::Key).as_str(),
+                "--mcp-require-accounts",
+            ])
+            .arg("--mcp-users-dir")
+            .arg(&users)
+            .env("ARANGO_SOCKET", &fx.socket)
+            .env("ARANGO_RO_SOCKET", &fx.socket)
+            .env("ARANGO_RW_SOCKET", &fx.socket)
+            .env("ARANGO_USERNAME", &fx.shared.user)
+            .env("ARANGO_PASSWORD", &fx.shared.password)
+            // The root login must not be what makes a call work.
+            .env_remove("ARANGO_AUTH_ROOT_PASSWORD")
+            .env(
+                "HADES_EMBEDDER_SOCKET",
+                private.path().join("absent-embedder.sock"),
+            )
+            .env(
+                "HADES_EXTRACTOR_SOCKET",
+                private.path().join("absent-extractor.sock"),
+            )
+            .env("HADES_USE_GPU", "false")
+            .env("TOKIO_WORKER_THREADS", "2")
+            // The secret check below reads this log, so its level is fixed.
+            .env("RUST_LOG", "info")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut daemon = PrivateDaemon {
+            child,
+            ingests: Vec::new(),
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while tokio::net::UnixStream::connect(&socket).await.is_err() {
+                assert!(
+                    daemon.child.try_wait().unwrap().is_none(),
+                    "{}",
+                    std::fs::read_to_string(&log).unwrap()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let a = PrivateMcp::connect_as(address, A_TOKEN).await;
+        let a_agent = PrivateMcp::connect_as(address, A_AGENT_TOKEN).await;
+        let b = PrivateMcp::connect_as(address, B_TOKEN).await;
+        let b_agent = PrivateMcp::connect_as(address, B_AGENT_TOKEN).await;
+        let mut seen = Vec::new();
+        let person = json!({"name": "a", "role": "person", "user": "a"});
+        let agent = json!({"name": "a-agent", "role": "agent", "user": "a"});
+
+        // 1. The agent makes a workspace, and with it the four collections, in
+        // its user's database and in no other.
+        for name in COLLECTIONS {
+            assert!(collection_is_absent(&a_db, name).await, "{name} came early");
+        }
+        let created = done(
+            &a_agent,
+            &mut seen,
+            "workspace_create",
+            json!({"request_id": "create", "name": "reading list"}),
+        )
+        .await;
+        let id = created["workspace"].as_str().unwrap().to_string();
+        for name in COLLECTIONS {
+            assert!(!collection_is_absent(&a_db, name).await, "A has no {name}");
+            assert!(collection_is_absent(&b_db, name).await, "B has {name}");
+        }
+
+        // 2. The user and the agent write in one workspace.
+        for (mcp, entry) in [
+            (&a, json!({"kind": "item", "target": "documents/paper-1"})),
+            (
+                &a_agent,
+                json!({"kind": "pin", "target": "documents/paper-1", "note": "see part 4"}),
+            ),
+        ] {
+            // Both send one request id, which is remembered per credential.
+            let added = done(
+                mcp,
+                &mut seen,
+                "workspace_add",
+                json!({"request_id": "add", "workspace": id, "entries": [entry]}),
+            )
+            .await;
+            assert_eq!(added["changed"], true, "{added}");
+            assert_eq!(added["entries"][0]["added"], true, "{added}");
+        }
+
+        // 3. Each event names the credential that made it, not the account
+        // that all three calls logged in as.
+        let history = done(&a, &mut seen, "workspace_history", json!({"workspace": id})).await;
+        let events: Vec<_> = history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| json!([event["sequence"], event["operation"], event["caller"]]))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                json!([1, "create", agent]),
+                json!([2, "add", person]),
+                json!([3, "add", agent]),
+            ],
+            "{history}"
+        );
+
+        // 4. A `caller` argument is dropped, as any unknown argument is, and
+        // the event still names the agent.
+        let claimed = done(
+            &a_agent,
+            &mut seen,
+            "workspace_add",
+            json!({
+                "request_id": "claim", "workspace": id, "caller": person,
+                "entries": [{"kind": "note", "text": "who wrote this"}],
+            }),
+        )
+        .await;
+        assert_eq!(claimed["sequence"], 4, "{claimed}");
+        let history = done(
+            &a,
+            &mut seen,
+            "workspace_history",
+            json!({"workspace": id, "after": 3}),
+        )
+        .await;
+        let events = history["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1, "{history}");
+        assert_eq!(events[0]["sequence"], 4, "{history}");
+        assert_eq!(events[0]["caller"], agent, "{history}");
+
+        // 5. Inside an entry the same claim is refused, and nothing is added.
+        let before = done(
+            &a_agent,
+            &mut seen,
+            "workspace_state",
+            json!({"workspace": id}),
+        )
+        .await;
+        let kinds: Vec<_> = before["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| json!([entry["kind"], entry["added_by"]]))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                json!(["item", person]),
+                json!(["pin", agent]),
+                json!(["note", agent]),
+            ],
+            "{before}"
+        );
+        let smuggled = call(
+            &a_agent,
+            &mut seen,
+            "workspace_add",
+            json!({
+                "request_id": "smuggle", "workspace": id,
+                "entries": [{"kind": "note", "text": "and this", "caller": person}],
+            }),
+        )
+        .await;
+        assert_eq!(smuggled["isError"], true, "{smuggled}");
+        // Refused before dispatch, so it is plain text and not an envelope.
+        assert!(
+            smuggled["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unknown field `caller`"),
+            "{smuggled}"
+        );
+        let after = done(
+            &a_agent,
+            &mut seen,
+            "workspace_state",
+            json!({"workspace": id}),
+        )
+        .await;
+        assert_eq!(after, before);
+
+        // 6. A change that names a stale revision is a conflict. The pin is
+        // the second entry, at its first revision.
+        let pin = &before["entries"][1];
+        assert_eq!(pin["revision"], 1, "{pin}");
+        let pin = pin["id"].as_str().unwrap();
+        refused(
+            &a_agent,
+            &mut seen,
+            "workspace_change",
+            json!({
+                "request_id": "stale", "workspace": id, "entry": pin, "revision": 0,
+                "note": "see part 5",
+            }),
+            "CONFLICT",
+            &format!("entry '{pin}' is at revision 1, not 0"),
+        )
+        .await;
+
+        // 7. One request id serves one call of a credential, whichever tool it
+        // comes through: the agent's create has used this one.
+        refused(
+            &a_agent,
+            &mut seen,
+            "workspace_rename",
+            json!({"request_id": "create", "workspace": id, "name": "another name"}),
+            "CONFLICT",
+            "request_id 'create' was used by this credential with a different payload",
+        )
+        .await;
+        let after = done(
+            &a_agent,
+            &mut seen,
+            "workspace_state",
+            json!({"workspace": id}),
+        )
+        .await;
+        assert_eq!(after, before);
+
+        // 8. A's own list shows the workspace, so B's empty one is not a list
+        // that shows nothing to anyone. The reply names the database it read.
+        let listed = done(&a, &mut seen, "workspace_list", json!({})).await;
+        assert_eq!(listed["workspaces"][0]["id"], id.as_str(), "{listed}");
+        for mcp in [&b, &b_agent] {
+            let listed = done(mcp, &mut seen, "workspace_list", json!({})).await;
+            assert_eq!(
+                listed,
+                json!({"workspaces": [], "partial": false, "database": fx.b.database})
+            );
+        }
+
+        for mcp in [&b, &b_agent] {
+            // 9. The id alone opens nothing from B's side.
+            refused(
+                mcp,
+                &mut seen,
+                "workspace_state",
+                json!({"workspace": id}),
+                "NOT_FOUND",
+                &format!("document not found: hades_ws_workspaces/{id}"),
+            )
+            .await;
+
+            // 10. Nor does A's database by name, which the pool lookup refuses
+            // in plain text before any login is used.
+            let foreign = call(
+                mcp,
+                &mut seen,
+                "workspace_list",
+                json!({"db": fx.a.database}),
+            )
+            .await;
+            assert_eq!(foreign["isError"], true, "{foreign}");
+            assert_eq!(
+                foreign["content"][0]["text"],
+                format!(
+                    "database '{}' is not held for this client (held: {})",
+                    fx.a.database, fx.b.database
+                )
+            );
+        }
+        // B's reads made nothing there either.
+        for name in COLLECTIONS {
+            assert!(collection_is_absent(&b_db, name).await, "B has {name}");
+        }
+
+        // 11. The agent discards the workspace, which is all that a delete asks
+        // for first. So only the tier check stands in the way of its delete.
+        let discarded = done(
+            &a_agent,
+            &mut seen,
+            "workspace_discard",
+            json!({"request_id": "discard", "workspace": id}),
+        )
+        .await;
+        assert_eq!(discarded["changed"], true, "{discarded}");
+        refused(
+            &a_agent,
+            &mut seen,
+            "workspace_delete",
+            json!({"request_id": "delete", "workspace": id}),
+            "ACCESS_DENIED",
+            &format!(
+                "workspace delete is held for the credential that owns database '{}'. \
+                 This credential is an agent of 'a'.",
+                fx.a.database
+            ),
+        )
+        .await;
+        let kept = done(
+            &a_agent,
+            &mut seen,
+            "workspace_state",
+            json!({"workspace": id}),
+        )
+        .await;
+        assert_eq!(kept["workspace"]["discarded"], true, "{kept}");
+        assert_eq!(kept["entries"], before["entries"], "{kept}");
+        // The five accepted writes and nothing else: no refused call left one.
+        let history = done(
+            &a_agent,
+            &mut seen,
+            "workspace_history",
+            json!({"workspace": id}),
+        )
+        .await;
+        let operations: Vec<_> = history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["operation"].clone())
+            .collect();
+        assert_eq!(
+            operations,
+            ["create", "add", "add", "add", "discard"],
+            "{history}"
+        );
+
+        // 12. The task board is agent tier, so only the agent's gate refuses
+        // this one. `task_create` never makes its collection, so it is made
+        // here: without the gate the call would then store a task.
+        crud::create_collection(&a_pool, "persephone_tasks", Some(2))
+            .await
+            .unwrap();
+        refused(
+            &a_agent,
+            &mut seen,
+            "task_create",
+            json!({"title": "outside the workspace"}),
+            "ACCESS_DENIED",
+            &format!(
+                "an agent credential writes only the workspace collections of database '{}'. \
+                 'task.create' writes outside them.",
+                fx.a.database
+            ),
+        )
+        .await;
+        let tasks = crud::count_collection(&a_pool, "persephone_tasks").await;
+        assert_eq!(tasks.unwrap(), 0, "the refused call stored a task");
+
+        // 13. The agent reads its user's home map, row for row, and writes
+        // nothing into it (g13). B's agent finds no map in its own database.
+        use hades_core::home::{CHOICES, CONTAINS, FILES, FOLDERS, ROOT_KEY, model::ApplyParams};
+        for (name, kind) in [(FOLDERS, 2), (FILES, 2), (CHOICES, 2), (CONTAINS, 3)] {
+            crud::create_collection(&a_pool, name, Some(kind))
+                .await
+                .unwrap();
+        }
+        let add = |key: &str, name: &str| {
+            json!({"op": "add", "key": key, "parent": ROOT_KEY, "name": name,
+                   "node": {"kind": "folder", "dev": "66306", "ino": "1835021", "repo": false}})
+        };
+        let folder = "3f8a1c5e9b2d4760a1c3e5f7092b4d68";
+        hades_core::home::apply(
+            &a_pool,
+            ApplyParams {
+                revision: 0,
+                ops: vec![add(folder, "projects")],
+                caller: Some("a".into()),
+                files: None,
+            },
+        )
+        .await
+        .unwrap();
+        let map = done(&a, &mut seen, "home_list", json!({})).await;
+        assert_eq!(map["revision"], 1, "{map}");
+        assert_eq!(map["rows"][0]["path"], "projects", "{map}");
+        assert_eq!(done(&a_agent, &mut seen, "home_list", json!({})).await, map);
+        let file = "5c0e7a21d9f64b8a93c1e4d6a8b02f75";
+        for (tool, arguments) in [
+            (
+                "home_apply",
+                json!({"revision": 1, "ops": [add(file, "more")]}),
+            ),
+            (
+                "home_choose",
+                json!({"set": [{"node": folder, "rule": "include"}]}),
+            ),
+            (
+                "home_put",
+                json!({"key": file, "sha256": "0".repeat(64), "size": 1,
+                       "mtime": "2026-12-24T10:11:12.123456789Z"}),
+            ),
+        ] {
+            refused(
+                &a_agent,
+                &mut seen,
+                tool,
+                arguments,
+                "ACCESS_DENIED",
+                "Agent session cannot invoke Provisioning-tier command on this endpoint",
+            )
+            .await;
+        }
+        assert_eq!(done(&a, &mut seen, "home_list", json!({})).await, map);
+        let absent = tool_envelope(&call(&b_agent, &mut seen, "home_list", json!({})).await);
+        assert_eq!(absent["error_code"], "NOT_FOUND", "{absent}");
+
+        // 14. The user deletes it, on the same login: three entries, and the
+        // five events above. One event is left, and it records the delete.
+        let deleted = done(
+            &a,
+            &mut seen,
+            "workspace_delete",
+            json!({"request_id": "delete", "workspace": id}),
+        )
+        .await;
+        assert_eq!(deleted["entries_erased"], 3, "{deleted}");
+        assert_eq!(deleted["events_erased"], 5, "{deleted}");
+        let history = done(&a, &mut seen, "workspace_history", json!({"workspace": id})).await;
+        let events = history["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1, "{history}");
+        assert_eq!(events[0]["operation"], "delete", "{history}");
+        assert_eq!(events[0]["caller"], person, "{history}");
+
+        // 15. No secret reached the log or a client. A failure names the kind
+        // of secret and never prints it.
         let log = std::fs::read_to_string(&log).unwrap();
         assert!(
             log.contains("mcp tool call"),
@@ -1162,10 +2017,12 @@ async fn account_wall_over_mcp() {
         );
         for (kind, secret) in [
             ("the shared account's password", fx.shared.password.as_str()),
-            ("alpha's password", fx.a.password.as_str()),
-            ("beta's password", fx.b.password.as_str()),
-            ("alpha's token", ALPHA_TOKEN),
-            ("beta's token", BETA_TOKEN),
+            ("a's password", fx.a.password.as_str()),
+            ("b's password", fx.b.password.as_str()),
+            ("a's token", A_TOKEN),
+            ("the token of a's agent", A_AGENT_TOKEN),
+            ("b's token", B_TOKEN),
+            ("the token of b's agent", B_AGENT_TOKEN),
         ] {
             assert!(!log.contains(secret), "the daemon log holds {kind}");
             assert!(
@@ -1173,6 +2030,654 @@ async fn account_wall_over_mcp() {
                 "a tool result holds {kind}"
             );
         }
+    })
+    .await;
+}
+
+/// Runs `hades user` as an operator does, and keeps all it printed for the
+/// secret checks (s35).
+struct UserCli {
+    socket: PathBuf,
+    root_password: String,
+    service: String,
+    clients: PathBuf,
+    users: PathBuf,
+    /// What each run printed, named by its subcommand and stream.
+    printed: Vec<(String, String)>,
+    /// Every secret the test knows by now, each as (kind, secret).
+    secrets: Vec<(String, String)>,
+}
+
+impl UserCli {
+    /// Register what a run with `args` may have written: every password file, and
+    /// the file its `--token-file` names. A run that failed may have written them
+    /// too, and one that is not there is no error (s35). A secret that is known
+    /// already is not added again.
+    fn learn_secrets(&mut self, args: &[&str]) {
+        // A failure names the file and never what it holds.
+        let read = |path: &Path| match std::fs::read(path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_string(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => panic!("{} cannot be read: {e}", path.display()),
+        };
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&self.users).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "password") {
+                let account = path.file_stem().unwrap().to_string_lossy();
+                let password = read(&path);
+                if !password.is_empty() {
+                    found.extend(password_forms(&account, &password));
+                }
+            }
+        }
+        if let Some(at) = args.iter().position(|arg| *arg == "--token-file") {
+            let token = read(Path::new(args[at + 1]));
+            if !token.is_empty() {
+                found.push(("the token of this run".to_string(), token));
+            }
+        }
+        for (kind, secret) in found {
+            if self.secrets.iter().all(|(_, known)| *known != secret) {
+                self.secrets.push((kind, secret));
+            }
+        }
+    }
+
+    /// `text` from a child process, fit to be printed.
+    fn hide(&self, text: impl std::fmt::Display) -> String {
+        hide_secrets(&text.to_string(), &self.secrets)
+    }
+
+    /// Not `assert_eq`, which would print a child's text as it is.
+    fn assert_fields(&self, data: &Value, wanted: &[(&str, Value)]) {
+        for (field, want) in wanted {
+            assert!(
+                data[field] == *want,
+                "{field} is not {want}: {}",
+                self.hide(data)
+            );
+        }
+    }
+
+    /// One run, which must exit 0 and report success. Returns its `data`.
+    async fn run(&mut self, subcommand: &str, args: &[&str]) -> Value {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hades"));
+        command
+            .args(["user", subcommand])
+            .args(args)
+            .arg("--clients-file")
+            .arg(&self.clients)
+            .arg("--users-dir")
+            .arg(&self.users)
+            .arg("--arango-socket")
+            .arg(&self.socket)
+            .args(["--service-account", &self.service])
+            // The only way the root password gets in.
+            .env("ARANGO_ROOT_PASSWORD", &self.root_password)
+            .env_remove("ARANGO_AUTH_ROOT_PASSWORD")
+            // The runner's config names the test server's socket for both
+            // routes, and a route is refused here. The install template names
+            // this path. The command only compares it and connects to
+            // `--arango-socket` (s35).
+            .env("ARANGO_RO_SOCKET", hades_core::db::DIRECT_SOCKET)
+            .env("ARANGO_RW_SOCKET", hades_core::db::DIRECT_SOCKET)
+            // Every line the command can log, so the secret checks see it all.
+            .env("RUST_LOG", "trace")
+            .env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(120), command.output())
+            .await
+            .unwrap_or_else(|_| panic!("hades user {subcommand} did not finish"))
+            .unwrap();
+        // Lossy, because the error of a strict conversion holds the bytes.
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        // CI keeps this text, so a leak must not be printed by the very run
+        // that shows it. That run may also be the one that made the secret, so
+        // its files are read before any failure text is formed.
+        self.learn_secrets(args);
+        let shown = self.hide(format!("stdout={stdout}\nstderr={stderr}"));
+        assert!(output.status.success(), "user {subcommand}: {shown}");
+        let report: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|_| panic!("user {subcommand} printed no envelope: {shown}"));
+        self.assert_fields(
+            &report,
+            &[
+                ("success", json!(true)),
+                ("command", json!(format!("user.{subcommand}"))),
+            ],
+        );
+        // Without this a silent log would pass the secret checks.
+        assert!(
+            stderr.contains("ArangoDB request"),
+            "user {subcommand} logged no request at trace level"
+        );
+        let run = self.printed.len() / 2 + 1;
+        for (stream, text) in [("stdout", stdout), ("stderr", stderr)] {
+            let place = format!("the {stream} of run {run}, user {subcommand}");
+            self.printed.push((place, text));
+        }
+        report["data"].clone()
+    }
+
+    /// `user list` finds exactly these users, each as (name, tier, database),
+    /// and nothing wrong. It has asked ArangoDB.
+    async fn assert_list_is_clean(&mut self, users: &[(&str, &str, &str)]) {
+        let data = self.run("list", &[]).await;
+        let rows: Vec<Value> = users
+            .iter()
+            .map(|(name, tier, database)| {
+                json!({"name":name, "tier":tier, "arango_user":name, "database":database,
+                    "cert_sha256":null, "cert_not_after":null, "cert_days_left":null,
+                    "agents":[], "differs":[]})
+            })
+            .collect();
+        self.assert_fields(
+            &data,
+            &[
+                ("users", json!(rows)),
+                ("arango_checked", json!(true)),
+                ("agents", json!([])),
+                ("other_clients", json!([])),
+                ("unfinished_setups", json!([])),
+                // One of these leaves `success` true.
+                ("ownerless_databases", json!([])),
+                ("problems", json!([])),
+            ],
+        );
+    }
+
+    fn password_file(&self, account: &str) -> PathBuf {
+        self.users.join(format!("{account}.password"))
+    }
+
+    /// The clients file, and every file of the users folder but the password
+    /// files of `accounts`, as (place, text).
+    fn files_without_secrets(&self, accounts: &[&str]) -> Vec<(String, String)> {
+        let mut files = vec![self.clients.clone()];
+        files.extend(
+            std::fs::read_dir(&self.users)
+                .unwrap()
+                .map(|entry| entry.unwrap().path()),
+        );
+        files.retain(|path| !accounts.iter().any(|a| *path == self.password_file(a)));
+        files
+            .iter()
+            .map(|path| {
+                let bytes = std::fs::read(path).unwrap();
+                (
+                    path.display().to_string(),
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Whether ArangoDB itself lets this login list the collections of `database`.
+/// No HADES check is in the path. Any answer but yes or a refusal is a failure:
+/// a database that is missing must not look like a closed one (s35).
+async fn arango_lets_in(
+    server: &AuthServer,
+    account: &str,
+    password: &str,
+    database: &str,
+) -> bool {
+    use hades_core::db::ArangoErrorKind::{Forbidden, Unauthorized};
+    let client = server.client(account, password, database);
+    match client.get("collection").await {
+        Ok(_) => true,
+        Err(e) if matches!(e.kind(), Unauthorized | Forbidden) => false,
+        Err(e) => panic!("the login of '{account}' to '{database}' could not be tried: {e}"),
+    }
+}
+
+/// A failure names the kind of secret and the place, and never the secret.
+fn assert_no_secret(places: &[(String, String)], secrets: &[(String, String)]) {
+    for (place, text) in places {
+        for (kind, secret) in secrets {
+            assert!(!secret.is_empty(), "{kind} is empty");
+            assert!(!text.contains(secret.as_str()), "{place} holds {kind}");
+        }
+    }
+}
+
+/// A login's password, as it is and as the Basic header sends it.
+fn password_forms(account: &str, password: &str) -> [(String, String); 2] {
+    use base64::Engine;
+    let header = base64::engine::general_purpose::STANDARD.encode(format!("{account}:{password}"));
+    [
+        (format!("the password of '{account}'"), password.to_string()),
+        (format!("the Basic credentials of '{account}'"), header),
+    ]
+}
+
+/// `text` with every secret replaced by its kind. Everything of a child process
+/// that this test prints goes through here, because CI keeps it (s35). It has
+/// no way to fail, so no failure of its own can show a secret.
+fn hide_secrets(text: &str, secrets: &[(String, String)]) -> String {
+    let mut text = text.to_string();
+    for (kind, secret) in secrets.iter().filter(|(_, secret)| !secret.is_empty()) {
+        text = text.replace(secret.as_str(), &format!("<{kind}>"));
+    }
+    text
+}
+
+/// The log at `path`, fit to be printed.
+fn hidden_log(path: &Path, secrets: &[(String, String)]) -> String {
+    match std::fs::read(path) {
+        Ok(bytes) => hide_secrets(&String::from_utf8_lossy(&bytes), secrets),
+        Err(e) => format!("the log cannot be read: {e}"),
+    }
+}
+
+/// Prints the daemon's log when a later assertion fails: the log goes with its
+/// tempdir, and CI is the only place where this test runs (s35).
+struct LogOnPanic {
+    log: PathBuf,
+    secrets: Vec<(String, String)>,
+}
+
+impl Drop for LogOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let log = hidden_log(&self.log, &self.secrets);
+            eprintln!("E2E: the daemon log at the failure:\n{log}");
+        }
+    }
+}
+
+/// The Basic forms are written out, so that a form that `password_forms` stops
+/// giving is missed here. No server, so its name is outside the `account_wall_`
+/// filter: that target must not count a pass that asked ArangoDB nothing.
+#[test]
+fn a_childs_output_is_printed_without_the_logins() {
+    let mut secrets = Vec::from(password_forms("root", "fake-pw-root"));
+    secrets.extend(password_forms("svc", "fake-pw-svc"));
+    let text = "start root=fake-pw-root, Basic cm9vdDpmYWtlLXB3LXJvb3Q= middle\n\
+                svc=fake-pw-svc, Basic c3ZjOmZha2UtcHctc3Zj, again fake-pw-root end";
+    assert_eq!(
+        hide_secrets(text, &secrets),
+        "start root=<the password of 'root'>, Basic <the Basic credentials of 'root'> middle\n\
+         svc=<the password of 'svc'>, Basic <the Basic credentials of 'svc'>, again \
+         <the password of 'root'> end"
+    );
+}
+
+/// What a run wrote is hidden in that run's own output, also when the test has
+/// not read it yet. No server and no child process, so its name is outside the
+/// `account_wall_` filter, as above (s35).
+#[test]
+fn what_a_run_wrote_is_hidden_in_its_own_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cli = UserCli {
+        socket: dir.path().join("absent.sock"),
+        root_password: "fake-pw-root".into(),
+        service: "svc".into(),
+        clients: dir.path().join("clients.yaml"),
+        users: dir.path().join("users"),
+        printed: Vec::new(),
+        secrets: Vec::from(password_forms("root", "fake-pw-root")),
+    };
+    std::fs::create_dir(&cli.users).unwrap();
+    let token = dir.path().join("laptop.token");
+    let args = ["laptop", "--token-file", token.to_str().unwrap()];
+    // A run that stopped before it wrote anything.
+    cli.learn_secrets(&args);
+    assert_eq!(cli.secrets.len(), 2);
+
+    // `add`, then `rotate --password`, which has no token file.
+    let text = "fake-pw-one, Basic bGFwdG9wOmZha2UtcHctb25l, fake-t0ken, fake-pw-root";
+    let hidden = "<the password of 'laptop'>, Basic <the Basic credentials of 'laptop'>, \
+                  <the token of this run>, <the password of 'root'>";
+    std::fs::write(cli.password_file("laptop"), "fake-pw-one\n").unwrap();
+    std::fs::write(&token, "fake-t0ken\n").unwrap();
+    cli.learn_secrets(&args);
+    assert_eq!(cli.hide(text), hidden);
+    std::fs::write(cli.password_file("laptop"), "fake-pw-two\n").unwrap();
+    cli.learn_secrets(&["laptop", "--password"]);
+    assert_eq!(cli.hide("fake-pw-two"), "<the password of 'laptop'>");
+
+    // The test registers the same secrets again, under its own names.
+    cli.secrets.extend(password_forms("laptop", "fake-pw-one"));
+    let own = ("the token of 'laptop'".to_string(), "fake-t0ken".into());
+    cli.secrets.push(own);
+    assert_eq!(cli.hide(text), hidden);
+    let known = cli.secrets.len();
+    cli.learn_secrets(&args);
+    assert_eq!(cli.secrets.len(), known, "nothing is added twice");
+}
+
+/// `hades user add` makes two users, and the real daemon serves them from the
+/// files the command wrote, with nothing done by hand between the two (g7, s35).
+/// Like `account_wall_over_mcp` it needs a server with logins on, so only
+/// `test_isolated_database.py --accounts` runs it for real.
+#[tokio::test]
+async fn account_wall_users_made_by_the_command() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const SERVICE_PASSWORD: &str = "fake-pw-shared-for-tests";
+
+    with_auth_server("usercmd", |fx| async move {
+        // Printed for whoever reads the CI log, and kept for the secret checks.
+        let mut said: Vec<(String, String)> = Vec::new();
+        let mut say = |line: String| {
+            eprintln!("E2E: {line}");
+            said.push(("a printed line".into(), line));
+        };
+
+        // A stand-in for the shared account. `rw` on `_system` opens to it every
+        // database without an explicit grant, so only the command's `none` can
+        // shut it out (g7).
+        let (service, service_db) = (fx.name("svc"), fx.name("svcdb"));
+        let root = fx.root();
+        root.post("database", &json!({"name":service_db}))
+            .await
+            .unwrap();
+        let account = json!({"user":service, "passwd":SERVICE_PASSWORD, "active":true});
+        root.post("user", &account).await.unwrap();
+        for database in ["_system", service_db.as_str()] {
+            root.put(
+                &format!("user/{service}/database/{database}"),
+                &json!({"grant":"rw"}),
+            )
+            .await
+            .unwrap();
+        }
+
+        // The command refuses folders that others can write, and a new folder's
+        // mode follows the umask, so every mode is set here.
+        let private = tempfile::tempdir().unwrap();
+        let folder = |name: &str, mode: u32| {
+            let path = private.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let tokens = folder("tokens", 0o700);
+        let tls = folder("tls", 0o700);
+        let mut cli = UserCli {
+            socket: fx.socket.clone(),
+            root_password: fx.root_password.clone(),
+            service: service.clone(),
+            // Its own folder: `mcp_endpoint_file` writes a clients file too.
+            clients: folder("etc", 0o750).join("clients.yaml"),
+            users: folder("users", 0o750),
+            printed: Vec::new(),
+            secrets: Vec::from(password_forms("root", &fx.root_password)),
+        };
+        cli.secrets
+            .extend(password_forms(&service, SERVICE_PASSWORD));
+
+        // 1. The command makes both users.
+        let (alpha, alpha_db) = (fx.name("alpha"), fx.name("alphadb"));
+        let (beta, beta_db) = (fx.name("beta"), fx.name("betadb"));
+        let users = [
+            (alpha.as_str(), "provision", alpha_db.as_str()),
+            (beta.as_str(), "read", beta_db.as_str()),
+        ];
+        let (mut passwords, mut bearers) = (Vec::new(), Vec::new());
+        for (name, tier, database) in users {
+            let token_file = tokens.join(name);
+            let token_path = token_file.to_str().unwrap();
+            let args = [
+                name,
+                "--db",
+                database,
+                "--tier",
+                tier,
+                "--token-file",
+                token_path,
+            ];
+            let made = cli.run("add", &args).await;
+            // Before the report is looked at, so that a failure cannot print them.
+            let read = |path: &Path| std::fs::read_to_string(path).unwrap().trim().to_string();
+            let (password, token) = (read(&cli.password_file(name)), read(&token_file));
+            cli.secrets.extend(password_forms(name, &password));
+            cli.secrets
+                .push((format!("the token of '{name}'"), token.clone()));
+            passwords.push(password);
+            bearers.push(token);
+            cli.assert_fields(
+                &made,
+                &[
+                    ("name", json!(name)),
+                    ("arango_user", json!(name)),
+                    ("database", json!(database)),
+                    ("tier", json!(tier)),
+                    ("service_account", json!(service)),
+                    ("resumed", json!(false)),
+                    ("restart_required", json!(true)),
+                ],
+            );
+        }
+
+        // 2. ArangoDB is asked directly. Each login has a database that it gets
+        // into, so a refusal is about the database and not about the password.
+        for (account, password, open, closed) in [
+            (
+                &alpha,
+                passwords[0].as_str(),
+                &alpha_db,
+                [&beta_db, "_system"],
+            ),
+            (
+                &beta,
+                passwords[1].as_str(),
+                &beta_db,
+                [&alpha_db, "_system"],
+            ),
+            (
+                &service,
+                SERVICE_PASSWORD,
+                &service_db,
+                [&alpha_db, &beta_db],
+            ),
+        ] {
+            assert!(
+                arango_lets_in(&fx, account, password, open).await,
+                "'{account}' does not reach '{open}'"
+            );
+            for database in closed {
+                assert!(
+                    !arango_lets_in(&fx, account, password, database).await,
+                    "'{account}' reaches '{database}'"
+                );
+            }
+            say(format!(
+                "ArangoDB lets '{account}' into '{open}' and refuses it {closed:?}"
+            ));
+        }
+
+        // 3. The daemon starts as the stand-in on the files as they are.
+        let embedder = Embedder::new().await;
+        let tree = tempfile::tempdir().unwrap();
+        let tls_token = tls.join("token");
+        std::fs::write(&tls_token, "private-fixture-token\n").unwrap();
+        let socket = private.path().join("daemon.sock");
+        let log = private.path().join("daemon.log");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let child = Command::new(env!("CARGO_BIN_EXE_hades"))
+            .args(["--db", &service_db, "daemon", "--socket"])
+            .arg(&socket)
+            .args(["--mcp-bind", &address.to_string()])
+            .arg("--mcp-clients-file")
+            .arg(&cli.clients)
+            .arg("--mcp-users-dir")
+            .arg(&cli.users)
+            .args([
+                "--mcp-tls-cert",
+                mcp_endpoint_file(&tls_token, McpFile::Cert).as_str(),
+                "--mcp-tls-key",
+                mcp_endpoint_file(&tls_token, McpFile::Key).as_str(),
+                "--mcp-require-accounts",
+                // Matches no database here.
+                "--mcp-db-prefix",
+                "zz_unused_",
+            ])
+            .arg("--mcp-ingest-root")
+            .arg(tree.path())
+            .env("ARANGO_SOCKET", &fx.socket)
+            .env("ARANGO_RO_SOCKET", &fx.socket)
+            .env("ARANGO_RW_SOCKET", &fx.socket)
+            .env("ARANGO_USERNAME", &service)
+            .env("ARANGO_PASSWORD", SERVICE_PASSWORD)
+            // The root login must not be what makes a call work.
+            .env_remove("ARANGO_AUTH_ROOT_PASSWORD")
+            .env_remove("ARANGO_ROOT_PASSWORD")
+            .env("HADES_EMBEDDER_SOCKET", &embedder.socket)
+            .env(
+                "HADES_EXTRACTOR_SOCKET",
+                embedder._directory.path().join("absent-extractor.sock"),
+            )
+            .env_remove("HADES_DISABLE_LATE_CHUNKING")
+            .env_remove("HADES_DEFAULT_COLLECTION")
+            .env("HADES_USE_GPU", "false")
+            .env("TOKIO_WORKER_THREADS", "2")
+            // The checks below read this log, so its level and form are fixed.
+            .env("RUST_LOG", "info")
+            .env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut daemon = PrivateDaemon {
+            child,
+            ingests: Vec::new(),
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while tokio::net::UnixStream::connect(&socket).await.is_err() {
+                assert!(
+                    daemon.child.try_wait().unwrap().is_none(),
+                    "the daemon exited: {}",
+                    hidden_log(&log, &cli.secrets)
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let log = hidden_log(&log, &cli.secrets);
+            panic!("the daemon did not start in time: {log}")
+        });
+        // From here on. It holds every secret the daemon read when it started.
+        let _log_on_panic = LogOnPanic {
+            log: log.clone(),
+            secrets: cli.secrets.clone(),
+        };
+
+        // 4. Each token opens its own user's database, and no other. No call
+        // names a database but the refused one.
+        //
+        // The daemon's log names the client of a call and not the ArangoDB
+        // account, so the proof of the account is ArangoDB's. `db_collections`
+        // sends the request that step 2 saw refused to both other logins the
+        // daemon has, the stand-in and the other user. An answer from alpha's
+        // database can therefore only have come to alpha's account.
+        //
+        // Each result is checked for secrets first: `tool_envelope` prints one
+        // that it cannot read.
+        for ((name, _, database), bearer) in users.iter().zip(&bearers) {
+            let mcp = PrivateMcp::connect_as(address, bearer).await;
+            for tool in ["orient", "db_collections"] {
+                let result = mcp.call_tool_result(tool, json!({})).await;
+                assert_no_secret(
+                    &[(format!("a {tool} result"), result.to_string())],
+                    &cli.secrets,
+                );
+                let answer = tool_envelope(&result);
+                cli.assert_fields(&answer, &[("success", json!(true))]);
+                cli.assert_fields(&answer["data"], &[("database", json!(database))]);
+                if tool == "db_collections" {
+                    let held = answer["data"]["collections"].as_array().unwrap();
+                    // The mark that `user add` puts into the database it made.
+                    assert!(
+                        held.iter().any(|c| c["name"] == "hades_user_mark"),
+                        "{name}: {}",
+                        cli.hide(&answer)
+                    );
+                }
+                say(format!(
+                    "{tool} with the token of '{name}' answered from '{database}', which \
+                     ArangoDB opens to no other login the daemon has: it ran as '{name}'"
+                ));
+            }
+        }
+        let mcp = PrivateMcp::connect_as(address, &bearers[0]).await;
+        let refused = mcp
+            .call_tool_result("db_collections", json!({"db":beta_db}))
+            .await;
+        assert_no_secret(&[("a refusal".into(), refused.to_string())], &cli.secrets);
+        cli.assert_fields(&refused, &[("isError", json!(true))]);
+        let why = format!("database '{beta_db}' is not held for this client (held: {alpha_db})");
+        cli.assert_fields(&refused["content"][0], &[("text", json!(why))]);
+        say(format!("'{alpha}' is refused '{beta_db}' by the daemon"));
+
+        // 5. The files and ArangoDB agree about both users.
+        cli.assert_list_is_clean(&users).await;
+        say("user list finds nothing that differs".into());
+
+        // 6. No secret got out, in all that was written so far.
+        let written = |cli: &UserCli| {
+            let log = std::fs::read_to_string(&log).unwrap();
+            assert!(
+                log.contains("mcp tool call"),
+                "the daemon log was not captured"
+            );
+            let mut places = cli.files_without_secrets(&[&alpha, &beta]);
+            places.push(("the daemon log".into(), log));
+            places.extend(cli.printed.iter().cloned());
+            places
+        };
+        assert_no_secret(&written(&cli), &cli.secrets);
+
+        // 7. Last, because the running daemon still holds the old password:
+        // nothing is asked of it after this. The only run of the command's own
+        // `rotate --password` against a server.
+        let rotated = cli.run("rotate", &[&alpha, "--password"]).await;
+        let old = &passwords[0];
+        let new = std::fs::read_to_string(cli.password_file(&alpha)).unwrap();
+        let new = new.trim();
+        cli.secrets.extend(password_forms(&alpha, new));
+        cli.assert_fields(
+            &rotated,
+            &[
+                ("name", json!(alpha)),
+                ("password_rotated", json!(true)),
+                ("token_rotated", json!(false)),
+                ("restart_required", json!(true)),
+            ],
+        );
+        // Not `assert_ne`, which would print both.
+        assert!(new != old, "the password file still holds the old password");
+        assert!(
+            arango_lets_in(&fx, &alpha, new, &alpha_db).await,
+            "the new password is refused"
+        );
+        let started = std::time::Instant::now();
+        while arango_lets_in(&fx, &alpha, old, &alpha_db).await {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the old password still works"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        cli.assert_list_is_clean(&users).await;
+        say(format!(
+            "after user rotate, ArangoDB takes the new password of '{alpha}' and refuses the old"
+        ));
+
+        // 6 again, now with the new password and the two last runs.
+        let places = written(&cli);
+        assert_no_secret(&places, &cli.secrets);
+        assert_no_secret(&said, &cli.secrets);
+        eprintln!("E2E: no secret in {} outputs and files", places.len());
     })
     .await;
 }
@@ -1496,6 +3001,151 @@ async fn ingest_query_modify_move_delete_and_partial_failure_recover() {
             assert_eq!(hades_core::db::crud::count_collection(&pool, collection).await.unwrap(), 0);
         }
     }).await;
+}
+
+/// The tree ingest ends by building the vector index, and a search says it used
+/// it (s32). The embedder serves only the task `code`, so a search through the
+/// index that embedded its query with another adapter fails here.
+#[tokio::test]
+async fn tree_ingest_builds_the_index_over_the_bar_and_search_names_it() {
+    with_temp_db("ingest_index_tail", Fixtures::Codebase, |pool| async move {
+        let embedder = Embedder::for_task("code").await;
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path();
+        for (name, marker) in [
+            ("one", "quartz"),
+            ("two", "quartz"),
+            ("three", "sapphire"),
+            ("four", "sapphire"),
+            ("five", "granite"),
+            ("six", "granite"),
+        ] {
+            std::fs::write(
+                root.join(format!("{name}.py")),
+                format!("def {name}():\n    return '{marker}_{name}'\n"),
+            )
+            .unwrap();
+        }
+        let report = |data: &Value| {
+            data["vector_index"]
+                .as_array()
+                .unwrap_or_else(|| panic!("no vector_index array: {data}"))
+                .iter()
+                .find(|r| r["collection"] == "codebase_embeddings")
+                .cloned()
+                .unwrap()
+        };
+
+        // The default bar is 2,000, so nothing is built and the envelope says
+        // so, with one report per vector collection.
+        let first = ingest(&pool, &embedder, root).await;
+        assert_eq!(report(&first)["outcome"], "none", "{first}");
+        assert_eq!(report(&first)["reason"], "below_threshold", "{first}");
+        let reported: Vec<_> = first["vector_index"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["collection"].as_str().unwrap().to_string())
+            .collect();
+        let expected: Vec<_> = hades_core::db::vector_index::vector_sources()
+            .iter()
+            .map(|source| source.collection.to_string())
+            .collect();
+        assert_eq!(reported, expected);
+        let scanned = search(&pool, &embedder, "quartz").await;
+        assert_eq!(scanned["ranking"], "exact", "{scanned}");
+        assert_eq!(scanned["ranking_reason"], "no_index", "{scanned}");
+
+        // The same ingest under a bar of 2 builds, though every file is
+        // unchanged and skipped. The config file is outside the tree.
+        let config = tempfile::tempdir().unwrap();
+        let bar = config.path().join("bar.yaml");
+        std::fs::write(&bar, "vector_index:\n  min_vectors: 2\n").unwrap();
+        let output = cli_command(&pool, &embedder, &["ingest", root.to_str().unwrap()])
+            .env("HADES_CONFIG", &bar)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let second: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let second = &second["data"];
+        assert_eq!(second["code"]["skipped"], 6, "{second}");
+        assert_eq!(report(second)["outcome"], "built", "{second}");
+
+        let found = search(&pool, &embedder, "quartz").await;
+        assert_eq!(found["ranking"], "index", "{found}");
+        assert_eq!(found["ranking_reason"], "index_ready", "{found}");
+        let exact = cli(
+            &pool,
+            &embedder,
+            &[
+                "db",
+                "query",
+                "quartz",
+                "--collection",
+                "codebase",
+                "--limit",
+                "10",
+                "--exact",
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(exact["ranking"], "exact", "{exact}");
+        assert_eq!(exact["ranking_reason"], "requested", "{exact}");
+        // Equal scores are ordered by key on both paths, so the best hit is the
+        // same row and not only the same score.
+        let best = exact["results"][0]["file_key"].as_str().unwrap();
+        assert_hit(&exact, best, "quartz");
+        assert_hit(&found, best, "quartz");
+
+        // A changed file goes through the ingest's own write path into the
+        // indexed collection: a stream transaction that removes the old rows
+        // and posts the new ones. The index has to follow both (s32).
+        std::fs::write(
+            root.join("one.py"),
+            "def one():\n    return 'sapphire_changed'\n",
+        )
+        .unwrap();
+        let changed = ingest(&pool, &embedder, root).await;
+        // `completed` counts the skipped files too.
+        assert_eq!(changed["code"]["completed"], 6, "{changed}");
+        assert_eq!(changed["code"]["skipped"], 5, "{changed}");
+        assert_eq!(report(&changed)["outcome"], "kept", "{changed}");
+        let key = keys::scoped_file_key(root.to_str().unwrap(), "one.py");
+        let new_text = search(&pool, &embedder, "sapphire").await;
+        assert_eq!(new_text["ranking"], "index", "{new_text}");
+        let hit = new_text["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["file_key"] == key.as_str())
+            .unwrap_or_else(|| panic!("the changed file is not found: {new_text}"));
+        assert!(
+            hit["text"].as_str().unwrap().contains("sapphire_changed"),
+            "{hit}"
+        );
+        assert_eq!(hit["score"], 1.0, "{hit}");
+        let old_text = search(&pool, &embedder, "quartz").await;
+        assert_eq!(old_text["ranking"], "index", "{old_text}");
+        for answer in [&new_text, &old_text] {
+            assert!(!answer.to_string().contains("quartz_one"), "{answer}");
+        }
+
+        // A document phase that cannot start (there is no extractor) still
+        // fails the ingest as it did before, and the tail still reports.
+        std::fs::write(root.join("notes.md"), "A document needing extraction.\n").unwrap();
+        let failed = cli(&pool, &embedder, &["ingest", root.to_str().unwrap()], false).await;
+        assert!(failed["document_phase_error"].is_string(), "{failed}");
+        assert_eq!(failed["outcome"], "failed", "{failed}");
+        assert_eq!(report(&failed)["outcome"], "kept", "{failed}");
+    })
+    .await;
 }
 
 #[tokio::test]

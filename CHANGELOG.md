@@ -19,17 +19,228 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Choosing what is read from the home folder, and taking the chosen files (g13 step
+  2). The daemon command `home.choose` sets, removes and lists choices on folders and
+  files, with file name patterns. `home.put` takes a chosen file in parts of at most
+  8 MiB, checks its SHA-256 and keeps one copy of it. A file that is not chosen is
+  refused before anything is written, with the new code `UPLOAD_REFUSED` and a
+  reason. Both are Provisioning tier, and are held only for a client with its own
+  database account, in its own database and folder. `home.list` with `chosen` pages
+  the chosen files and says of each whether its copy is held. A `gone` op of
+  `home.apply` also removes the file's copy, unless the row is kept and a choice
+  still covers it. The MCP tools `home_choose` and `home_put` send the two commands,
+  and `home_list` takes `chosen`. A malformed upload is answered without repeating
+  what was sent, and so is a call whose `arguments` are no object. A daemon request
+  that is a JSON list is refused. See `docs/daemon-protocol.md`.
+- `hades-viewer map choose` (g13 step 2): choose folders and files of the home folder
+  by their paths, with `--pattern`, `--exclude` and `--remove`, or list the choices.
+  A path is turned into the key of its row on the user's machine and is never sent, and
+  what the settings make private cannot be chosen. The options of `hades-viewer map`
+  stand before or after `choose`. See `docs/frontend-workspace.md`.
+- `hades-viewer map upload` (g13 step 2): bring the map in step and send the chosen
+  files that the backend does not hold, in parts, with a dry run. The settings file is
+  read again before each file and each part, so what became private since is not sent,
+  and settings in doubt stop the run. A file is opened only when the run's own walk
+  found it, without following a link, and is not sent when it changed since. Taking a
+  file off the map also removes what is there of an unfinished upload of it. The upload
+  waits for a busy backend, goes on after a file that the backend cannot take and names
+  it at the end, and stops only for what concerns every file. A file over the limit in
+  `limits.max_file` of `home_list` is not read.
+- The daemon compares each user's kept copies with the home map after each start, in
+  the background (g13 step 2). A copy that no choice covers is removed, and a row whose
+  copy is not there is no longer marked as kept, so the file is sent again. The same
+  runs after a removal that failed. The reply of `home.apply` then has `copies_left`,
+  and `hades-viewer map` says so. When two uploads of one user wait already, the next
+  one is refused as `busy` at once. `docs/mcp-deployment.md` has the steps for a
+  restored database and for a changed folder.
+- A folder for the files that users upload (g13 step 2). `--mcp-user-files-dir`
+  (`HADES_MCP_USER_FILES_DIR`) names it, and each client with its own database
+  account has its own part of it, in which `db_figure` shows it the pictures.
+  `--mcp-user-file-max-mib` (256, at most 512), `--mcp-user-files-max-mib` (20480)
+  and `--mcp-user-files-reserve-mib` (10240) limit one file, one user and what stays
+  free on the disk. The daemon refuses to start when the folder does not belong to
+  its Unix user, has another mode than 0700, or overlaps an `--mcp-ingest-root` or
+  an `--mcp-attach-root`. No ingest by path on the endpoint reads it, and no client
+  sees another user's pictures, also when a shared folder is turned into a link that
+  leads there. The system unit makes `/var/lib/hades/user-files` for it. See
+  `docs/mcp-deployment.md`.
+- Workspaces and agent entries (g8): a workspace is scratch space in a user's own
+  database, with items, pins and notes, a request id on every write and a
+  hash-chained history. Nothing in one is in the graph. The daemon gains
+  `workspace.read`, `workspace.write` and `workspace.decide`, the MCP endpoint gains
+  eleven `workspace_*` tools, and there are two new access tiers, `Workspace` and
+  `Commit`. A clients file entry may name with `agent_of` the user's entry it is an
+  agent of. An agent reads its user's database and writes workspaces there, and
+  every other write is refused to it, `task_create`, `task_update` and
+  `workspace_delete` included. A client with neither an `arango_user` nor an
+  `agent_of` only reads workspaces. `--mcp-require-accounts` accepts an agent entry.
+  In this build an agent's calls log in to ArangoDB as its user, so HADES's own
+  checks are the only wall between an agent and its user's graph. A pointer whose
+  collection or key cannot be part of a request path is refused when it is written.
+  A `hades` from before this change does not start with an `agent_of` in the
+  clients file: remove the whole agent entry before a rollback. The `move-desk` step
+  of the ThinkPad installer carries the four workspace collections too. See
+  `docs/daemon-protocol.md` and `docs/mcp-deployment.md`.
+- `hades user agent add <name> --of <user>` and `hades user agent remove <name>` (g8)
+  make and remove the entry of a user's agent, with a token file or an identity folder
+  of its own. They need no root password. `hades user rotate` gives an agent new
+  credentials. New credentials for a user leave those of its agents valid, and stderr
+  and the report (`agents_unchanged`) name these agents.
+  `hades user remove` takes a user's agents out with it (`agents_removed`).
+  `hades user transfer` leaves each agent with its user, and reports which agents hold
+  no database now and which reach the moved one (`agents_without_database`,
+  `agents_with_access`). A transfer that stops after the clients file is saved names
+  the old owner's agents in its error. `hades user list` has the names in each user's
+  `agents` and one row for each agent in its own `agents`, and exits non-zero for an
+  agent's certificate past its stated end date. The runbook is in `deploy/systemd/README.md`.
 - The home folder map (g13 step 1): one row for each folder and file of a user's
   home folder, in that user's own database, with names, sizes and times and no
   file content. `config/schemas/home.yaml` is the schema file that makes its
   collections and the graph `home_map`. The daemon command `home.list` (Agent
   tier) pages the map with filters and makes each row's path on read.
   `home.apply` (Provisioning tier) applies one batch of changes, whole or not at
-  all, against the map revision it names. The MCP tools are `home_list` and
-  `home_apply`. Both are held only for a client with its own database account,
-  and only in its own database. The map relations are not in the file's
+  all, against the map revision it names, and puts nothing below a folder that
+  does not reach the home folder within 4,096 folders. At most two batches are
+  applied at once in one daemon. The MCP tools are
+  `home_list` and `home_apply`. Both are held only for a client with its own database account,
+  and only in its own database. An agent of that client reads the map and does not
+  write it. The map relations are not in the file's
   `relation_order`, so a graph load and training do not see the map. See
   `docs/daemon-protocol.md` and `docs/mcp-deployment.md`.
+- `hades-viewer map` (g13 step 1) walks the home folder, compares it with the stored
+  map and sends the difference over MCP: names, sizes and times, and no file content.
+  A second run sends only what changed, and a renamed folder is one change, also when a
+  link stays at its old place. A run that would take more than half of the map off it,
+  and at least five entries, stops before it sends anything, unless
+  `--allow-large-removal` is given. One that finds an empty folder stops for any number.
+  What the settings now make private or closed does not count for that. A folder that
+  cannot be read this time keeps what the map holds of it. The
+  settings file, `~/.config/hades/map.yaml` by default, lists folders as `private`
+  (not even the name is sent), `closed` or `open`. It is the one place that promises
+  privacy, and an unclear line in it, an empty file, or one that
+  others can write, itself, its folder or
+  the folder of a link to it, stops the run. `.hadesignore`, `.ignore` and
+  git's ignore files hide things as well, as a help to keep noise out. A folder made
+  private later is taken off the map by the next run. `--dry-run` lists what would be
+  sent. The command reads its token, its client certificate and
+  the endpoint's certificate from the identity folder. See "Map the home folder" in `docs/frontend-workspace.md`.
+
+- `hades user` hands out client certificates (g9). `hades user add --identity-dir`
+  makes a folder with a new token, a new certificate, its private key and a copy of the
+  endpoint's certificate (`--endpoint-cert` or `HADES_MCP_TLS_CERT`), and lists the
+  certificate in the clients file. `hades user rotate --identity-dir` replaces the
+  certificate and the token together, or gives a user its first certificate. The old
+  pair works until the daemon restarts, and the same command finishes a run that
+  stopped. `rotate --token-file` is now refused for an entry that lists a certificate.
+  `hades user list` shows `cert_sha256`, `cert_not_after` and `cert_days_left`, and
+  exits non-zero for a certificate past its stated end date. An entry without a
+  certificate stays valid. A stopped `add` whose entry was given a certificate by hand
+  can be finished again, and it leaves that entry as it is. `rcgen` is now part of the
+  `hades` binary. The runbook is in `deploy/systemd/README.md`.
+
+- `hades-backup-metrics` writes the state of the backups as a text file for a
+  Prometheus node exporter, so that a failed or missing backup shows on a dashboard
+  (s33). It is optional: "The dashboard file" in
+  `docs/operations/backend-backup-restore.md`. The guide also gives the `/etc/fstab`
+  form for a network share, and drill step 8 now asks for the note's text.
+
+- The record of the s36 deploy: the MCP endpoint of the backend host now asks for an
+  account per client, and two check users proved the wall between databases
+  (`docs/evidence/mcp-accounts-s36-2026-12.json`).
+- The record of the s33 install and restore drill on the backend host
+  (`docs/evidence/backup-restore-drill-s33-2026-12.json`).
+- Tools and a runbook section for moving an MCP endpoint from the shared login to
+  accounts (s36). `scripts/arango_login.py` asks ArangoDB with a password from a
+  file, tries each login against the others' databases, and drops a check database
+  that is on its list. `scripts/check_mcp_account_wall.py` proves over MCP that each
+  client reads its own database only. `scripts/trace_user_list.py` shows which
+  databases `hades user list` opens, and `scripts/check_runbook_block.py` compares a
+  block file with its runbook. The host scripts `deploy/s36/switch.sh`,
+  `rollback.sh` and `run.sh` switch a daemon and put it back.
+  `deploy/client/hades-mcp-headers` lets Claude Code read its token from a file, and
+  the deployment docs now register it that way. The section is "Moving an endpoint
+  from the shared login to accounts" in `deploy/systemd/README.md`.
+- Nightly backups and a plain export of every database on the backend host (s33):
+  `deploy/systemd/hades-backup`, with the subcommands `run`, `list`, `verify`,
+  `check`, `export`, `restore`, `init-account` and `alert`. It drives ArangoDB's
+  own dump tools on ArangoDB's own socket, as an account that can read every
+  database and write to none (`init-account` makes it). The plain export is one
+  JSON Lines file per collection. It leaves out vectors, which are lists of 64 or
+  more numbers with at least one that is not whole, and names each field left
+  out. `hades-backup.timer` runs the backup each night,
+  `hades-backup-check.timer` looks each morning for a fresh good one, and
+  `hades-backup-alert@.service` reports a failure of either, through the command
+  in `HADES_BACKUP_NOTIFY` when one is set. `restore` loads a backup only under a
+  new name and compares it. The copy is closed to every account but root and the
+  backup account until the operator grants access. `restore` reads those grants
+  back from the server, and loads nothing when one is not confirmed. An account or
+  database name that cannot be a segment of a request path, such as `..` or one
+  with a `/`, is refused before a request with it is sent. When a database is
+  deleted, its newest good backup and its export stay until a person removes them,
+  and `run` and `check` name it under `gone`. A new database under the same name
+  counts as the old one, and its backups replace the old ones in time.
+  `scripts/test_isolated_database.py --backup` proves the script in CI on a real
+  ArangoDB with logins on. Install, restore and the restore drill are in
+  `docs/operations/backend-backup-restore.md`.
+- `hades user add`, `list`, `transfer`, `rotate` and `remove` (s35): one ArangoDB
+  account and one private database for each MCP client. It is a CLI command only,
+  run as root on the backend host against ArangoDB's own socket, and it refuses
+  files and folders that anyone else could have written. `add` shuts the shared
+  account out before it makes the database, and the same command usually finishes a
+  run that stopped. It takes over no account or database that it did not make, and it
+  drops no database. In the users folder it writes the password files, a record of
+  an unfinished setup and a record of a database whose user was removed. It also
+  writes the token file and rewrites the clients file, without its comments.
+  `list` exits non-zero when something differs from what ArangoDB holds. A `.lock`
+  in the users folder that is not a regular file is refused. So is an
+  `--arango-socket` that the config names as a route, with `fallback` on or off,
+  unless it is `/run/arangodb3/arangodb.sock`: the root password goes to no proxy
+  that the config names. `transfer`, and `remove` when it can use the mark of the
+  database, close it to every other user of the clients file, also to one that gets
+  in through a grant, `ro` or `rw`, on `*` or on `_system`. The record of an unfinished
+  setup holds ArangoDB's id of the database, so a second `add` refuses one that was
+  dropped and made again under the name. The runbook is in `deploy/systemd/README.md`.
+- Search through an ArangoDB vector index (s32). Once a vector collection holds
+  `vector_index.min_vectors` vectors (2,000 by default), the last step of a tree
+  ingest builds an index on it, rebuilds it when the collection has doubled or
+  halved, and drops it when the collection has halved to under the bar. Such a
+  collection can be searched above 100,000 vectors. The index picks the candidates
+  and HADES scores them as the scan does. The exact scan stays the fallback, and
+  managed databases always use it. During a rebuild a search scans until the new
+  index is ready, and then uses the index also while the old one is still there. A
+  search whose index list cannot be read scans too (`index_failed`). Of several
+  ready indexes that HADES named, every call keeps the newest one, by its id, so calls
+  that run at once do not drop each other's index. The rule and its known gaps are in
+  `deploy/systemd/README.md`, the choice of path in `docs/bounded-retrieval.md`.
+- `ranking` on `db.query` and MCP `db_query`: `auto` (the default) or `exact`, and
+  `hades db query --exact` (s32). The response gains `ranking`, `ranking_reason`
+  and, when figures were ranked, `figures_ranking` and `figures_ranking_reason`.
+- `hades db index-verify` (s32) ranks stored vectors through the index and by the
+  scan, reports how far the answers agree, and exits non-zero under
+  `--min-overlap` (0.95 by default). It changes nothing.
+- `vector_index` in the envelope of `hades ingest <directory>`, and so in the job
+  result at `result.data.vector_index` (s32): one report per vector collection. A
+  failed build does not fail the ingest. A tree ingest can take longer, in the worst
+  case by about 330 seconds for each vector collection. The read of every row's model
+  and dimension before a build has a limit of 110 seconds, and not the usual 30.
+- Two config keys, `vector_index.min_vectors` and `vector_index.probe_percent` (s32).
+- Client certificates on the MCP endpoint (g9): a clients file entry may list
+  the SHA-256 fingerprint of one client certificate with `cert_sha256`, and the
+  last day of its stated lifetime with `cert_not_after`. That client then needs
+  its certificate and its token on every request. While no entry lists one, the
+  handshake asks for none. Once one does, a certificate on no entry, or one whose
+  key the client does not hold, fails the handshake. A certificate and a token
+  that do not belong to the same entry get the 401 that a wrong token gets, and
+  so does the token without its certificate while the flag below is off.
+  `--mcp-require-client-certs` (`HADES_MCP_REQUIRE_CLIENT_CERTS`) refuses a client
+  with no certificate, and refuses to start while an entry lists none. Startup
+  warns from 30 days before `cert_not_after`, and nothing enforces that date. See
+  `docs/mcp-deployment.md`.
+- The front end's MCP client presents the client certificate in its identity
+  folder (g9 step 1, s43): `client.crt` and `client.key`, which come together or
+  not at all. A key that others can read, a certificate that others can write, a
+  link, and a key that is not the certificate's own each stop the load with an
+  error that names the file and shows none of its content.
 - Client accounts on the MCP endpoint (s34): a clients file entry may name its
   own ArangoDB account with `arango_user`, and that client's calls then log in
   as it. `--mcp-users-dir` (`HADES_MCP_USERS_DIR`) is the folder of password
@@ -225,6 +436,31 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Security
 
+- `scripts/verify_workspace_backup.py` gives the HADES CLI a random password on each
+  run in place of a fixed one. The private server it starts checks no password, so
+  the old value opened nothing.
+
+- The messages for a bad MCP clients file no longer repeat what the file holds,
+  such as an unknown key, a wrong value or a `default_db` (s35). They name the file,
+  the client or the entry's position, and the rule. The daemon writes them to its
+  log at startup, and a token may have been pasted into the wrong field. The same
+  files load as before.
+- Collection names, document keys, document and index ids, and database names
+  are checked and percent-encoded before they enter an ArangoDB request path, so
+  a caller's `..`, `/`, `?` or `#` cannot change which resource is addressed
+  (s37). Names refuse an empty value, `.`, `..`, `/` and ASCII control
+  characters; keys also refuse a backslash, `?`, `#` and a space, none of which
+  ArangoDB allows in a key. The keys `.` and `..` are refused although ArangoDB
+  admits them, because encoding cannot make them safe, HADES never generates
+  them, and the allowlist proxies already refuse them. The daemon and the MCP
+  endpoint answer `INVALID_PARAMS`, before any request is sent. A bad configured
+  database name is instead a configuration error when the client is built, so a
+  daemon with one stops at startup. A document whose key is refused fails before
+  it is extracted or embedded, and the rest of its batch goes on. A legal key
+  holding `%` now addresses its own document.
+- A request path that is not a valid URI, such as one built from a task key or
+  collection name holding a space or a newline, is an error on a Unix socket.
+  It used to panic the request task; TCP already returned the error (s37).
 - `services/systemd/hades-extractor.service` is hardened for a service that
   parses untrusted documents: no capabilities, devices, kernel or cgroup knobs,
   namespaces, or syscalls outside `@system-service`, plus
@@ -505,13 +741,80 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- **Breaking:** `hades-viewer serve` is a client of the MCP endpoint (g9 step 2). It
+  runs on the user's own machine, with no `hades` binary, no ArangoDB access and no
+  ssh tunnel, and reads that user's one database. It takes `--mcp-endpoint` and
+  `--identity-dir`, or `HADES_MCP_ENDPOINT` and `HADES_IDENTITY_DIR`, the same two
+  settings as `hades-viewer map`. It connects before it opens its port, so a wrong
+  address or folder is an error in the terminal. Each run prints one link on stdout,
+  which opens the page once. After it, every file needs a cookie and every `/api/`
+  route a page key as well, and both end with the process. The page sees neither the
+  token nor the key of the certificate. A new viewer does not start from the
+  `hades-viewer.service` unit of the backend host: see `deploy/systemd/README.md`.
+
+- The viewer's page starts empty (g9 step 2). A person opens a document, a code file
+  or a search hit, and the map grows from there by the chosen graph. The page can show
+  the whole text of a document or a file, with what its passages share shown once. It
+  says when a list or a text is cut, and what to do on a refusal. The briefing that it copies holds facts and no command. A
+  link for another database is not followed.
+
+- **Breaking:** `hades-viewer serve` with no `--bind` takes a new loopback port at
+  each start, where it took `127.0.0.1:8088`, and `--bind` takes loopback addresses
+  only (g9 step 2). Another user's program can no longer know the
+  port ahead and leave a page there that acts as the viewer's own. After a restart,
+  old view links stop working and what the page keeps in the browser starts empty.
+  `--bind 127.0.0.1:<port>` sets a fixed port, for a machine only you use. See
+  `docs/frontend-workspace.md`.
+
+- **Breaking:** `reading_context` and `reading_propose` no longer fall back to
+  the endpoint's own database (g9 step 2). A client on the shared login with no
+  `default_db` names a database in `db`, or the call is refused with the list of
+  served names. Naming the endpoint's database still works, and every other tool
+  keeps its default.
+- `vector_index.probe_percent` is 40 by default, not 25 (s32). On the backend host
+  two of five questions missed one row in the top five at 25 percent, and all five
+  matched the exact scan at 40. Over ten verification probes on 5,752 vectors, the
+  median index time was 13 ms at 25 percent and 15 ms at 40.
+- **Breaking:** `db.query` ranks through a ready vector index by default (s32),
+  where it always ran the exact scan before. An index answer is approximate and can
+  miss a row the scan returns. A caller that needs every row considered sends
+  `ranking: "exact"`, or `--exact` on the CLI, which is refused above 100,000
+  vectors. On the index path only the rows the index returned are checked for their
+  model, dimension and vector, so a bad row that is no candidate no longer fails the
+  search.
+- **Breaking:** `hades db create-index` and the daemon's `db.create_index` apply the
+  size rule (s32). They take `collection` and `force`, work on every vector
+  collection when none is named, and refuse a collection that is not one. The
+  response is `{indexes: [...]}` with a report per collection, and on a managed
+  database it says `skipped` where the command failed before. A caller that sent a
+  dimension or metric drops them, and one that wants an index below the bar passes
+  `--force`. The CLI exits non-zero when a report is `failed`.
+- **Breaking:** `hades db index-status` prints another shape (s32): `collection`,
+  `present`, `vectors`, `index`, `trained`, `n_lists`, `dimension`,
+  `training_state`, `other_vector_indexes` and `action`. A script that read
+  `has_vector_index`, `vector_index` or `total_indexes` reads `index` and
+  `other_vector_indexes` instead. It covers the figure vectors too, and refuses a
+  name that is not a vector collection.
+- **Breaking:** in the library, `hades_core::db::index::create_vector_index` takes one
+  `VectorIndexSpec` in place of `field`, `dimension`, `n_lists`, `n_probe` and
+  `metric` (s32). A caller now gives the list count itself: it is no longer worked out
+  when left out. `IndexInfo` has three more public fields, `training_state`,
+  `error_message` and `is_newly_created`, which code that builds one by hand must set.
+  `list_indexes_with_building` is new, and the index lists no longer fail on an
+  `inverted` index.
+- A collection that has a vector index refuses vectors of another length, on
+  ArangoDB 3.12.11. Since a tree ingest now builds the index, moving a database over
+  the bar to an embedder of another dimension takes the steps in
+  `deploy/systemd/README.md` (s32).
+- The MCP endpoint resumes no TLS session (g9). Every new connection makes a full
+  handshake, with or without client certificates.
+- With `--mcp-require-client-certs` on, `/healthz` on the MCP endpoint needs a
+  client certificate too (g9). It still needs no token.
 - **Breaking:** `--mcp-token-file` (`HADES_MCP_TOKEN_FILE`) is retired for
   `--mcp-clients-file` (s11). Giving it stops startup with a message naming the
   replacement. `--mcp-bind` now also requires the TLS pair, and the MCP check
   scripts accept only `https://` URLs. Clients need OpenSSL 3.5 or later (Node
-  24.5.0 or later, the first 24.x on OpenSSL 3.5, and Python built on 3.5). The guided-reading chat still accepts only an
-  `http://` loopback MCP URL, so it cannot reach an s11 endpoint yet, and
-  `scripts/test_reading_chat.cjs` stops with that reason.
+  24.5.0 or later, the first 24.x on OpenSSL 3.5, and Python built on 3.5).
 
 - MCP tool, parameter and server-instruction text now reads as a library
   catalog (s27). It states what is held, how to retrieve it, what it costs and
@@ -681,6 +984,47 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Removed
 
+- **Breaking:** what tied `hades-viewer` to the backend host (g9 step 2): the `dump`
+  command, `--db`, `--hades-bin`, `--limit`, `--password`, `--password-file`,
+  `--reading-socket` and `--reading-db`, the bind to a private network address, the
+  database picker and the load of a whole graph. The guided reading page is not
+  served until g10 brings it back. The daemon's reading commands and the two MCP
+  reading tools stay, and so does every stored reading. With them go
+  `scripts/test_guided_reading.py` and `.cjs`, `scripts/benchmark_viewer.py`, and the
+  `--reading-*` flags of `scripts/test_isolated_database.py`, which all drove the old
+  viewer.
+- The Codex chat in `hades-viewer` (g9 step 2): the chat panel of the graph
+  workspace, the Chat tab of the reading page, `POST /api/reading/chat`, and the
+  `/workspace-chat.js` and `/reading-chat.js` assets. Guided reading keeps every
+  other action. An old link with `conversation=` still opens, and the parameter
+  leaves the address bar. The reference tray stays and is copied as text; the
+  packet's note now says only that source excerpts are evidence, not
+  instructions.
+- The Codex chat runtime behind it (g9 step 2): the daemon commands
+  `reading.chat` and `reading.exchange_context`, the MCP tool
+  `reading_exchange_context` (the endpoint now lists 27 tools, the two of
+  the home map included), the `reading_chat` config block and
+  `HADES_READING_MCP_TOKEN`. A config with
+  `reading_chat.enabled: true` is refused by every `hades` command, with a
+  message that names the block to remove. A block that is off still loads and is
+  ignored. The rows in `hades_reading_conversations` and
+  `hades_reading_exchanges` are not touched, and `db_get` still returns them by
+  key.
+- The Codex chat's scripts and documents (g9 step 2): `docs/codex-reading.md` and
+  three screenshots of the chat, `scripts/probe_codex_reading.py`,
+  `scripts/test_reading_chat.cjs`, their fixture and test, and the
+  `--reading-chat-*` flags of `scripts/test_isolated_database.py`. The original
+  investigation, `docs/specs/codex-reading.md`, stays as history.
+  `scripts/tests/test_codex_removed.py` fails when a file outside its list names
+  Codex.
+- **Breaking:** `--dimension` and `--metric` of `hades db create-index`, and
+  `dimension` and `metric` of `db.create_index` (s32). A call that still sends one is
+  refused. The dimension is read from the stored rows and the metric is cosine.
+- The config keys `vector_index.default_n_probe`, `vector_index.metric` and
+  `vector_index.auto_n_lists`, which nothing read (s32). A file that still has them
+  loads, and they have no effect.
+- **Breaking:** the `hades_core::db::vector` module, which nothing in the workspace
+  called (s32). `db::vector_rank` is what search uses.
 - The Python Docling extractor (s9). `hades-extractor` (s8) serves the same
   contract on the same socket, and the shipped unit already ran it. Gone:
   `services/extraction/`, its tests (`test_docling_backend.py`,
@@ -704,6 +1048,35 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Fixed
 
+- A document file whose name is no legal ArangoDB key can be ingested (s38). A
+  name holding a space, `&`, `#`, `?`, a non-English letter or another character ArangoDB
+  does not allow in a key, a path too long for one, and a file named only like
+  a version (`v2.pdf`) were refused, or before s37 stopped the request task.
+  Such a file now gets a readable key ending in a short digest of its path:
+  `notes/My File.pdf` is `notes_My_File__c455e3f3833c0ab6`. A key that a
+  document could be stored under is unchanged, so ingesting an existing tree
+  again finds each document where it was, with one exception below.
+  - Legal keys of 245 to 254 bytes take the digest form too. Not even a picture
+    could be stored under one, because `<key>_fig_0_emb` passed 254 bytes. A
+    kept key of 240 to 244 bytes can still be too long for a document with
+    text or many passages, and fails as before.
+  - A name, or an `--id`, that ends in two touching version suffixes
+    (`ipv6v2.pdf`, `rev1v2.docx`) is stored under the key it is looked up by,
+    `ipv6`. The pipeline stripped the second suffix as well, stored it as `ip`,
+    and then failed to record its source; before 2026-09-20 that was only a
+    warning.
+    **A database that ingested such a file keeps the old copy:** search finds
+    it beside the new one, and it goes stale. To remove it, ingest the tree
+    again, then list the documents with no recorded source:
+    `FOR d IN documents FILTER d.source_path == null AND d.source_rel == null
+    RETURN { id: d._id, text: LEFT(d.full_text, 80) }`. Rows another tool
+    wrote can match too, so check each one, then run
+    `hades db purge documents/<key> --force`, which removes its chunks,
+    embeddings and figures as well.
+  - A file named on its own whose name is not UTF-8 no longer shares the key
+    `unknown` with every other one. Extraction still takes only UTF-8 paths.
+  - Without `--root` a document is still keyed by its name alone, so one name in
+    two directories is still refused as held by a different file.
 - `db_figure` opens pictures stored from documents other than PDFs:
   DOCX, PPTX, HTML and archives (s28). Before, it refused them as
   `unavailable`: they record no page, or, for a PPTX, a slide and box that

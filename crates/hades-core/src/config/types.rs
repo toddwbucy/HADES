@@ -26,7 +26,6 @@ pub struct HadesConfig {
     /// Not a worker marker; ordinary configuration cannot populate this guard.
     #[serde(skip)]
     pub ingest_binding: Option<crate::ingest_jobs::Binding>,
-    pub reading_chat: crate::reading::chat::ChatConfig,
     pub chunking: crate::chunking::prechunk::ChunkingPolicy,
     pub database: DatabaseConfig,
     pub embedding: EmbeddingConfig,
@@ -459,17 +458,17 @@ impl Default for GpuConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct VectorIndexConfig {
-    pub default_n_probe: u32,
-    pub metric: String,
-    pub auto_n_lists: bool,
+    /// Vectors one collection must hold before it gets an index (s32).
+    pub min_vectors: u64,
+    /// Share of an index's lists a query probes, in percent (s32).
+    pub probe_percent: u32,
 }
 
 impl Default for VectorIndexConfig {
     fn default() -> Self {
         Self {
-            default_n_probe: 10,
-            metric: "cosine".into(),
-            auto_n_lists: true,
+            min_vectors: 2_000,
+            probe_percent: 40,
         }
     }
 }

@@ -7,9 +7,12 @@
 //! An optional value of a [`Node`] is left out when there is none, never
 //! written as `null`, so that what is read is what is written.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use super::choice::{Choice, Rule};
+use super::files::UserFiles;
 
 /// What the mapper saw of one folder or file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,6 +75,57 @@ pub struct ApplyParams {
     /// Set by the service from the transport, never read from a request (g13).
     #[serde(skip)]
     pub caller: Option<String>,
+    /// The caller's folder of kept copies, set like `caller` (g13 step 2). With
+    /// it, the copies of the files that the batch takes off the map go too.
+    #[serde(skip)]
+    pub files: Option<UserFiles>,
+}
+
+/// Why a `home_put` call that is no [`PutParams`] is refused (g13 step 2).
+///
+/// Whoever parses such a call answers with this text and not with serde's, which
+/// repeats what was sent, and that can be the content of a file.
+pub const PUT_SHAPE: &str = "a put holds key, sha256 and mtime as text and size as a whole \
+                             number, and it may hold offset as a whole number and data as \
+                             text. This one lacks a field, holds a value of another type or \
+                             holds a field that is not listed";
+
+/// The arguments of one `home_put` call (g13 step 2).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutParams {
+    /// The key of the file's row. The only name a client can give a file.
+    pub key: String,
+    /// The hash of the whole file, 64 lowercase hex characters.
+    pub sha256: String,
+    /// The size of the whole file, as the map holds it.
+    pub size: u64,
+    /// The time the map holds.
+    pub mtime: String,
+    /// Where `data` starts in the file, 0 when it is left out.
+    pub offset: Option<u64>,
+    /// One part of the file in base64 with padding. Without it the call asks
+    /// whether the copy is held.
+    pub data: Option<String>,
+    /// The caller's folder of kept copies, set by the service from the
+    /// transport, never read from a request.
+    #[serde(skip)]
+    pub files: Option<UserFiles>,
+}
+
+/// By hand: a derived one would print the content of the file.
+impl fmt::Debug for PutParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let data = self.data.as_ref().map(|data| data.len());
+        f.debug_struct("PutParams")
+            .field("key", &self.key)
+            .field("sha256", &self.sha256)
+            .field("size", &self.size)
+            .field("mtime", &self.mtime)
+            .field("offset", &self.offset)
+            .field("data_characters", &data)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The arguments of one `home_list` call.
@@ -98,8 +152,15 @@ pub struct ListParams {
     pub to: Option<String>,
     /// `false` leaves `path` out of every row.
     pub paths: Option<bool>,
+    /// `true`: only the present files that a choice covers, each with what an
+    /// upload of it would do (g13 step 2).
+    pub chosen: Option<bool>,
     pub limit: Option<u32>,
     pub cursor: Option<String>,
+    /// The largest file that the endpoint keeps for this client, for the reply. Set
+    /// by the service from the transport, never read from a request.
+    #[serde(skip)]
+    pub max_file: Option<u64>,
 }
 
 /// The arguments of one `home_choose` call (g13 step 2). With neither list it

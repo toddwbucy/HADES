@@ -25,9 +25,11 @@ use tokio::time::timeout;
 use hades_core::config::HadesConfig;
 use hades_core::db::ArangoPool;
 use hades_core::dispatch::DaemonResponse;
+use hades_core::home::files::UserFiles;
 use hades_core::service::{self, ConnectionPolicy};
 
 use super::mcp_server;
+use super::mcp_user_files::{UserFilesOptions, UserFilesRoot};
 
 /// Options for the optional LAN MCP endpoint (#155).
 #[derive(Debug, Clone)]
@@ -47,9 +49,13 @@ pub struct McpOptions {
     /// Folder of `<account>.password` files (s34). Needed once any client in
     /// the clients file has an `arango_user`.
     pub users_dir: Option<std::path::PathBuf>,
-    /// Refuse to start while any client has no account (s34), so that none is
-    /// left running on the shared login by omission.
+    /// Refuse to start while any client has neither an account (s34) nor a user
+    /// it is an agent of (g8), so that none is left running on the shared login
+    /// by omission.
     pub require_accounts: bool,
+    /// Refuse a client with no certificate in the handshake, and refuse to
+    /// start while any client lists none (g9).
+    pub require_client_certs: bool,
     /// Databases served in addition to the configured default. The
     /// endpoint refuses any database not on this list or under a provisioning
     /// prefix, and never provisions one that matches no prefix (#193).
@@ -63,8 +69,12 @@ pub struct McpOptions {
     pub provision_ingest_roots: Vec<std::path::PathBuf>,
     /// Directories `db_figure` may read a picture's source file from
     /// (`--mcp-attach-root`). Empty means the ingest roots; with those empty
-    /// too, the endpoint serves no picture.
+    /// too, a client sees only the pictures in its own part of `user_files`,
+    /// and one without a part sees none.
     pub attach_roots: Vec<std::path::PathBuf>,
+    /// Where the files that users upload are kept (g13 step 2). `None` keeps
+    /// none.
+    pub user_files: Option<UserFilesOptions>,
     /// Origin allowlist from `--mcp-allowed-origin`; empty defers to the
     /// environment, then the config file.
     pub allowed_origins: Vec<String>,
@@ -156,7 +166,8 @@ fn mcp_policy(opts: &McpOptions) -> Result<ConnectionPolicy> {
     // (design section 8): a picture an agent could have ingested is one it may
     // see. This holds for every policy above, the agent-only one included.
     // With neither flag the list is empty, which on this transport permits no
-    // picture at all.
+    // picture. `policy_for` then adds a client's own folder of uploaded files to
+    // that client's list (g13 step 2).
     //
     // Blank entries are dropped first: a bare `--mcp-attach-root=` or an empty
     // `HADES_MCP_ATTACH_ROOTS=` is one empty value after clap's delimiter, and
@@ -289,13 +300,38 @@ struct PreparedMcp {
     app: axum::Router,
     tls: Arc<rustls::ServerConfig>,
     shutdown: mcp_server::EndpointShutdown,
+    /// Each client's folder for uploaded files, to be cleared of unfinished ones
+    /// when the address is bound (g13 step 2).
+    user_files: Vec<(String, UserFiles)>,
+    /// The same folders, each with a pool on its user's database.
+    user_pools: Vec<(ArangoPool, UserFiles)>,
+}
+
+/// The folder for the files that users upload, checked against every shared
+/// folder of the endpoint, or `None` when none is set (g13 step 2).
+///
+/// Both lists are compared whole, also a root that the other settings leave
+/// unused: the next change of a flag could put it to use.
+fn user_files_root(opts: &McpOptions) -> Result<Option<UserFilesRoot>> {
+    let Some(files) = &opts.user_files else {
+        return Ok(None);
+    };
+    let shared: Vec<_> = opts
+        .provision_ingest_roots
+        .iter()
+        .chain(&opts.attach_roots)
+        // An empty setting gives one blank entry, as in `mcp_policy`.
+        .filter(|root| !root.as_os_str().is_empty())
+        .cloned()
+        .collect();
+    UserFilesRoot::load(&files.dir, files.limits, &shared).map(Some)
 }
 
 /// Check and build the MCP endpoint without opening a socket: the bind
 /// policy, clients file, client accounts and their password files, Origin
-/// allowlist, endpoint policy, each client's tier and login, and the TLS pair,
-/// then the app. Any failure stops daemon startup here, so a
-/// misconfigured endpoint never listens.
+/// allowlist, endpoint policy, the folder for uploaded files, each client's
+/// tier and login, and the TLS pair, then the app. Any failure stops daemon
+/// startup here, so a misconfigured endpoint never listens. It writes nothing.
 fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
     let addr: std::net::SocketAddr = opts
         .bind
@@ -310,6 +346,23 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
         opts.users_dir.as_deref(),
         opts.require_accounts,
     )?;
+    // g9: a stated end date never refuses a client, so startup goes on and the
+    // log is where the operator learns that a certificate is due for rotation.
+    let today = chrono::Utc::now().date_naive();
+    for warning in super::mcp_client_certs::lifetime_warnings(&clients, today) {
+        let message = if warning.days_left >= 0 {
+            "MCP client certificate nears its stated end date"
+        } else {
+            "MCP client certificate is past its stated end date and works until it is rotated"
+        };
+        tracing::warn!(
+            client = %warning.client,
+            fingerprint = %warning.fingerprint,
+            cert_not_after = %warning.not_after,
+            days_left = warning.days_left,
+            "{message}"
+        );
+    }
     let allowed_origins = resolve_allowed_origins(
         &opts.allowed_origins,
         std::env::var(ALLOWED_ORIGINS_ENV).ok().as_deref(),
@@ -324,13 +377,28 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
         tracing::info!(origins = ?allowed_origins, "MCP allowed origins");
     }
     let policy = mcp_policy(&opts)?;
-    let clients = mcp_server::ClientPolicies::new(clients, &accounts, &policy)?;
+    // g9: read off the entries before the next line takes them.
+    let client_certs = super::mcp_client_certs::ClientCertPolicy::for_clients(
+        &clients,
+        opts.require_client_certs,
+    )?;
+    let files = user_files_root(&opts)?;
+    let clients = mcp_server::ClientPolicies::new(clients, &accounts, &policy, files.as_ref())?;
+    let user_files = clients.user_files();
+    let user_pools = clients.user_pools(config);
+    if files.is_some() {
+        tracing::info!(
+            users = user_files.len(),
+            "MCP endpoint keeps the files that users upload"
+        );
+    }
     tracing::info!(
         clients = ?clients.names(),
         accounts = accounts.len(),
+        client_certificates = %client_certs,
         "MCP clients loaded"
     );
-    let tls = super::mcp_tls::load_tls(&opts.tls_cert, &opts.tls_key)?;
+    let tls = super::mcp_tls::load_tls(&opts.tls_cert, &opts.tls_key, &client_certs)?;
     // One gate for the process: every request's server shares its permits,
     // and shutdown drains the dispatches it tracks.
     let gate = mcp_server::DispatchGate::new(mcp_server::DISPATCH_PERMITS);
@@ -349,7 +417,29 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
         app,
         tls,
         shutdown,
+        user_files,
+        user_pools,
     })
+}
+
+/// Remove what uploads left unfinished when the daemon last stopped (g13 step
+/// 2). One user's unusable folder is that user's trouble and stops neither the
+/// others nor the daemon.
+///
+/// It blocks, for up to 10 seconds at each folder that another process has
+/// locked.
+fn clear_unfinished_uploads(user_files: Vec<(String, UserFiles)>) {
+    for (client, files) in user_files {
+        match files.clear_unfinished() {
+            Ok(0) => {}
+            Ok(removed) => {
+                tracing::info!(%client, removed, "unfinished uploads removed");
+            }
+            Err(error) => {
+                tracing::warn!(%client, %error, "unfinished uploads could not be removed");
+            }
+        }
+    }
 }
 
 async fn run_inner(
@@ -373,19 +463,34 @@ async fn run_inner(
                 app,
                 tls,
                 shutdown,
+                user_files,
+                user_pools,
             } = prepare_mcp(&config, opts)?;
             let listener = tokio::net::TcpListener::bind(addr)
                 .await
                 .with_context(|| format!("failed to bind MCP endpoint {addr}"))?;
+            // g13 step 2: only now. A second daemon that is started by mistake
+            // fails at the bind, and before it the uploads of the running one
+            // would be taken for left over. Nothing is served until this is done,
+            // so no upload of this daemon can be under way.
+            tokio::task::spawn_blocking(move || clear_unfinished_uploads(user_files))
+                .await
+                .context("removing unfinished uploads failed")?;
             let task = tokio::spawn(mcp_server::serve_app(
                 listener,
                 tls,
                 app,
                 shutdown.listener_token(),
             ));
+            // g13 step 2: what a stop, a changed folder or a restored database
+            // left apart. In the background, so an unreachable database holds up
+            // neither the start nor a call.
+            for (pool, files) in user_pools {
+                hades_core::home::reconcile_in_background(pool, files);
+            }
             // Refuse new calls from the moment shutdown is requested, not from
-            // when `serve_unix` returns: that waits on reading chats without a
-            // bound, and a call admitted meanwhile would lengthen the drain.
+            // when `serve_unix` returns: a call admitted between the two would
+            // lengthen the drain.
             let admission = mcp_server::stop_admitting_when(
                 shutdown.gate().clone(),
                 hades_core::ingest_jobs::shutdown_requested(),
@@ -477,8 +582,6 @@ async fn serve_unix(socket: &str, pool: &Arc<ArangoPool>, config: &Arc<HadesConf
             }
         }
     }
-
-    hades_core::reading::chat::shutdown().await;
 
     // Cleanup socket file.
     let _ = std::fs::remove_file(socket);
@@ -657,10 +760,12 @@ mod tests {
             tls_key,
             users_dir: None,
             require_accounts: false,
+            require_client_certs: false,
             extra_dbs: vec![],
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
             attach_roots: vec![],
+            user_files: None,
             allowed_origins: vec![],
         };
         let err = run_inner(&config, Some(not_a_socket.to_str().unwrap()), Some(opts))
@@ -763,11 +868,13 @@ mod tests {
             tls_key: key.clone(),
             users_dir: None,
             require_accounts: false,
+            require_client_certs: false,
             guided_reading: false,
             extra_dbs: vec![],
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
             attach_roots: vec![],
+            user_files: None,
             allowed_origins: vec![],
         };
 
@@ -814,11 +921,13 @@ mod tests {
             tls_key: key.clone(),
             users_dir: Some(users.clone()),
             require_accounts: false,
+            require_client_certs: false,
             guided_reading: false,
             extra_dbs: vec![],
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
             attach_roots: vec![],
+            user_files: None,
             allowed_origins: vec![],
         };
 
@@ -832,6 +941,124 @@ mod tests {
         std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o640)).unwrap();
         let prepared = prepare_mcp(&config, with(free_port()));
         assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
+    }
+
+    /// g13 step 2: a daemon that stopped during an upload leaves an unfinished
+    /// file, which nobody would go on with. A finished copy stays, no folder is
+    /// made, and one unusable folder does not stop the others or the start.
+    #[tokio::test]
+    async fn unfinished_uploads_are_removed_once_the_address_is_bound() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (clients, cert, key) = endpoint_files(dir.path());
+        let users = dir.path().join("users");
+        std::fs::create_dir(&users).unwrap();
+        let mut entries = String::from("clients:\n");
+        for (user, digit) in [("alpha", "a"), ("beta", "b"), ("gamma", "c")] {
+            entries.push_str(&format!(
+                "  - name: {user}\n    tier: read\n    arango_user: {user}\n    \
+                 default_db: {user}_kb\n    token_sha256: {}\n",
+                digit.repeat(64)
+            ));
+            let password = users.join(format!("{user}.password"));
+            std::fs::write(&password, "fake-password\n").unwrap();
+            mode(&password, 0o640);
+        }
+        std::fs::write(&clients, entries).unwrap();
+
+        let files = dir.path().join("files");
+        let (copy, part) = ("a".repeat(32), format!("{}.part", "b".repeat(32)));
+        std::fs::create_dir(&files).unwrap();
+        mode(&files, 0o700);
+        // `alpha` comes first and its folder is open to others, so it is not
+        // used. `gamma` has none.
+        for user in ["alpha", "beta"] {
+            let home = files.join(format!("{user}_kb/home"));
+            std::fs::create_dir_all(&home).unwrap();
+            mode(home.parent().unwrap(), 0o700);
+            mode(&home, if user == "alpha" { 0o755 } else { 0o700 });
+            std::fs::write(home.join(&copy), "kept").unwrap();
+            std::fs::write(home.join(&part), "unfinished").unwrap();
+        }
+
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+        // A database server that answers nothing and keeps the first line of each
+        // request. No other route is tried.
+        let (heard, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        config.database.sockets.fallback = false;
+        let sockets = &mut config.database.sockets;
+        for (name, socket) in [
+            ("ro", &mut sockets.readonly),
+            ("rw", &mut sockets.readwrite),
+        ] {
+            let path = dir.path().join(name);
+            *socket = Some(path.to_str().unwrap().to_owned());
+            let listener = UnixListener::bind(&path).unwrap();
+            let heard = heard.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let mut line = String::new();
+                    let mut reader = tokio::io::BufReader::new(stream);
+                    let _ = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await;
+                    let _ = heard.send(line);
+                }
+            });
+        }
+        let mut opts = cert_opts(free_port(), &clients, &cert, &key, false);
+        opts.users_dir = Some(users);
+        opts.user_files = Some(UserFilesOptions {
+            dir: files.clone(),
+            limits: crate::commands::mcp_user_files::limits(1, 1, 0).unwrap(),
+        });
+        let prepared = prepare_mcp(&config, opts.clone());
+        assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
+        let beta = files.join("beta_kb/home");
+        assert!(beta.join(&part).exists(), "removed before the bind");
+        clear_unfinished_uploads(prepared.unwrap().user_files);
+        assert!(beta.join(&copy).exists());
+        assert!(!beta.join(&part).exists());
+        assert!(files.join("alpha_kb/home").join(&part).exists());
+        assert!(!files.join("gamma_kb").exists());
+
+        // Another daemon holds the address, and the upload may be its own.
+        std::fs::write(beta.join(&part), "unfinished").unwrap();
+        // Both starts end at this socket path at the latest.
+        let not_a_socket = dir.path().join("hades.sock");
+        std::fs::write(&not_a_socket, "x").unwrap();
+        let start = |opts| run_inner(&config, not_a_socket.to_str(), Some(opts));
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut taken = opts.clone();
+        taken.bind = other.local_addr().unwrap().to_string();
+        let error = format!("{:#}", start(taken).await.unwrap_err());
+        assert!(error.contains("failed to bind MCP endpoint"), "{error}");
+        assert!(beta.join(&part).exists());
+        // With an address of its own it clears them.
+        let error = format!("{:#}", start(opts.clone()).await.unwrap_err());
+        assert!(error.contains("not a Unix socket"), "{error}");
+        assert!(!beta.join(&part).exists());
+        assert!(beta.join(&copy).exists());
+        // It also began to compare each user's copies with that user's rows, and
+        // the database that does not answer held up nothing. The copy stays.
+        let compares = async {
+            loop {
+                let line = asked.recv().await.unwrap();
+                if line.starts_with("POST /_db/alpha_kb/") {
+                    break;
+                }
+            }
+        };
+        let compares = tokio::time::timeout(std::time::Duration::from_secs(5), compares);
+        assert!(compares.await.is_ok(), "nothing was compared");
+        assert!(beta.join(&copy).exists());
+
+        // A folder that breaks a rule stops the start.
+        mode(&files, 0o755);
+        let error = prepare_mcp(&config, opts).err().expect("mode 0755");
+        assert!(format!("{error:#}").contains("the mode it needs is 0700"));
     }
 
     /// s34: `--mcp-require-accounts` reaches the check it turns on.
@@ -849,11 +1076,13 @@ mod tests {
             tls_key: key.clone(),
             users_dir: None,
             require_accounts,
+            require_client_certs: false,
             guided_reading: false,
             extra_dbs: vec![],
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
             attach_roots: vec![],
+            user_files: None,
             allowed_origins: vec![],
         };
 
@@ -871,6 +1100,223 @@ mod tests {
         // The same files start without the flag, so it alone refused them.
         let prepared = prepare_mcp(&config, with(free_port(), false));
         assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
+    }
+
+    /// Endpoint options that differ from the plainest only in the g9 flag.
+    fn cert_opts(
+        port: u16,
+        clients: &Path,
+        cert: &Path,
+        key: &Path,
+        require_client_certs: bool,
+    ) -> McpOptions {
+        McpOptions {
+            bind: format!("127.0.0.1:{port}"),
+            clients_file: clients.to_path_buf(),
+            tls_cert: cert.to_path_buf(),
+            tls_key: key.to_path_buf(),
+            users_dir: None,
+            require_accounts: false,
+            require_client_certs,
+            guided_reading: false,
+            extra_dbs: vec![],
+            provision_db_prefixes: vec![],
+            provision_ingest_roots: vec![],
+            attach_roots: vec![],
+            user_files: None,
+            allowed_origins: vec![],
+        }
+    }
+
+    /// g9: `--mcp-require-client-certs` reaches the check it turns on.
+    #[test]
+    fn a_required_client_certificate_stops_prepare_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        // The one entry, `test`, lists no certificate.
+        let (clients, cert, key) = endpoint_files(dir.path());
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+        let prepare =
+            |port, require| prepare_mcp(&config, cert_opts(port, &clients, &cert, &key, require));
+
+        let port = free_port();
+        let error = prepare(port, true)
+            .err()
+            .expect("an entry without a certificate must stop startup");
+        let m = format!("{error:#}");
+        assert!(
+            m.contains("'test'") && m.contains("--mcp-require-client-certs"),
+            "{m}"
+        );
+        std::net::TcpListener::bind(("127.0.0.1", port)).expect("nothing listened on the port");
+
+        // The same files start without the flag, so it alone refused them.
+        let prepared = prepare(free_port(), false);
+        assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
+
+        // Once the entry lists a certificate, the flag lets it start.
+        let mut listed = std::fs::read_to_string(&clients).unwrap();
+        listed.push_str(&format!("    cert_sha256: {}\n", "b".repeat(64)));
+        std::fs::write(&clients, listed).unwrap();
+        let prepared = prepare(free_port(), true);
+        assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
+    }
+
+    /// g9: each of the two "require" flags, given alone on the command line,
+    /// turns on its own check and not the other one.
+    #[test]
+    fn each_require_flag_turns_on_only_its_own_check() {
+        use clap::Parser as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        // The one entry, `test`, has no account and lists no certificate, so
+        // either check refuses it, and the error names the flag that asked.
+        let (clients, cert, key) = endpoint_files(dir.path());
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+        for (flag, accounts, client_certs) in [
+            ("--mcp-require-accounts", true, false),
+            ("--mcp-require-client-certs", false, true),
+        ] {
+            let cli = crate::Cli::try_parse_from([
+                "hades",
+                "daemon",
+                "--mcp-bind",
+                "127.0.0.1:10443",
+                "--mcp-clients-file",
+                clients.to_str().unwrap(),
+                "--mcp-tls-cert",
+                cert.to_str().unwrap(),
+                "--mcp-tls-key",
+                key.to_str().unwrap(),
+                flag,
+            ])
+            .unwrap();
+            let (_, opts) = crate::daemon_options(cli.command).unwrap();
+            let opts = opts.expect("the endpoint is on");
+            let set = (opts.require_accounts, opts.require_client_certs);
+            // Opens no socket: `prepare_mcp` only checks and builds.
+            let error = prepare_mcp(&config, opts)
+                .err()
+                .expect("the entry must stop startup");
+            let m = format!("{error:#}");
+            assert!(m.contains(&format!("and {flag} requires")), "{flag}: {m}");
+            assert_eq!(set, (accounts, client_certs), "{flag}");
+        }
+    }
+
+    /// g9: what the clients file and the flag say is what the handshake does.
+    /// The app and the TLS config are the ones `prepare_mcp` returns, so a
+    /// policy that is loaded and logged but never handed on fails here.
+    #[tokio::test]
+    async fn the_handshake_follows_the_clients_file_and_the_flag() {
+        use crate::commands::mcp_tls::testing::{
+            Holds, Seen, client_cert, client_config, pair, roots, tls_send,
+        };
+        use crate::commands::mcp_tls::{HANDSHAKE_TIMEOUT, TlsListener};
+        use sha2::{Digest, Sha256};
+
+        const FAKE_TOKEN: &str = "fake-token";
+        const HEALTHZ: &[u8] =
+            b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        // Answered by the endpoint itself, so it needs no database.
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let tools_list = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+             Authorization: Bearer {FAKE_TOKEN}\r\n\
+             Content-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\n\
+             MCP-Protocol-Version: 2025-11-25\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+
+        let server = pair();
+        let (a, b) = (client_cert("laptop"), client_cert("reader"));
+        let dir = tempfile::tempdir().unwrap();
+        let clients = dir.path().join("mcp-clients.yaml");
+        let token_sha256: String = Sha256::digest(FAKE_TOKEN)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let entry = format!(
+            "clients:\n  - name: laptop\n    tier: read\n    token_sha256: {token_sha256}\n"
+        );
+        let listed = format!("{entry}    cert_sha256: {}\n", a.fingerprint);
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+
+        // Served as `run_inner` serves it, minus the process-wide connection
+        // cap, which another test fills on purpose.
+        let serve = async |clients_yaml: &str, require: bool| {
+            std::fs::write(&clients, clients_yaml).unwrap();
+            let opts = cert_opts(0, &clients, &server.cert, &server.key, require);
+            let PreparedMcp {
+                app, tls, shutdown, ..
+            } = prepare_mcp(&config, opts).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let listener = TlsListener::new(listener, tls, HANDSHAKE_TIMEOUT);
+            tokio::spawn(mcp_server::serve_on(
+                listener,
+                app,
+                shutdown.listener_token(),
+            ));
+            addr
+        };
+        let send = async |addr, holds: Holds<'_>, request: &[u8]| {
+            let tls13 = &[&rustls::version::TLS13];
+            let client = client_config(roots(&server), holds, None, tls13);
+            tls_send(addr, client, request).await
+        };
+        let served = |seen: Seen, want: u16, needle: &str, case: &str| match seen {
+            Seen::Served { status, body, .. } => {
+                assert_eq!(status, want, "{case}: {body}");
+                assert!(body.contains(needle), "{case}: {body}");
+            }
+            other => panic!("{case}: {other:?}"),
+        };
+        let refused = |seen: Seen, alert: &str, case: &str| match seen {
+            Seen::Refused(error) => assert!(error.contains(alert), "{case}: {error}"),
+            other => panic!("{case}: {other:?}"),
+        };
+        let mcp = tools_list.as_bytes();
+        let (health, tools) = (r#""status":"ok""#, r#""tools":["#);
+        let wrong_token = "missing or invalid bearer token\n";
+
+        // Listed, flag off: a certificate is asked for and may be left out.
+        // The token of an entry that lists one is then refused.
+        let addr = serve(&listed, false).await;
+        let seen = send(addr, Holds::Nothing, HEALTHZ).await;
+        served(seen, 200, health, "flag off, none, /healthz");
+        let seen = send(addr, Holds::Cert(&a), HEALTHZ).await;
+        served(seen, 200, health, "flag off, listed, /healthz");
+        let seen = send(addr, Holds::Cert(&b), HEALTHZ).await;
+        refused(seen, "AccessDenied", "flag off, unlisted, /healthz");
+        let seen = send(addr, Holds::Cert(&a), mcp).await;
+        served(seen, 200, tools, "flag off, listed, /mcp");
+        let seen = send(addr, Holds::Nothing, mcp).await;
+        served(seen, 401, wrong_token, "flag off, none, /mcp");
+
+        // Listed, flag on: no certificate, no request, on any route.
+        let addr = serve(&listed, true).await;
+        let seen = send(addr, Holds::Nothing, HEALTHZ).await;
+        refused(seen, "CertificateRequired", "flag on, none, /healthz");
+        let seen = send(addr, Holds::Nothing, mcp).await;
+        refused(seen, "CertificateRequired", "flag on, none, /mcp");
+        let seen = send(addr, Holds::Cert(&a), HEALTHZ).await;
+        served(seen, 200, health, "flag on, listed, /healthz");
+        let seen = send(addr, Holds::Cert(&a), mcp).await;
+        served(seen, 200, tools, "flag on, listed, /mcp");
+        let seen = send(addr, Holds::Cert(&b), HEALTHZ).await;
+        refused(seen, "AccessDenied", "flag on, unlisted, /healthz");
+
+        // No entry lists one, flag off: token alone, as before g9.
+        let addr = serve(&entry, false).await;
+        let seen = send(addr, Holds::Nothing, HEALTHZ).await;
+        served(seen, 200, health, "none listed, none, /healthz");
+        let seen = send(addr, Holds::Nothing, mcp).await;
+        served(seen, 200, tools, "none listed, none, /mcp");
     }
 
     #[tokio::test]
@@ -939,6 +1385,74 @@ mod tests {
             mock.events.try_recv().is_err(),
             "rejected command reached database mock"
         );
+    }
+
+    /// g13 step 2: a part of a file is in the request, and no line of the log at
+    /// `info` or above holds it, for an upload that the map refuses and for three
+    /// that are malformed. It stands here
+    /// because `hades-core` has no subscriber to read the log with.
+    #[tokio::test]
+    async fn no_log_line_holds_what_an_upload_sent() {
+        use hades_core::home::files::FileLimits;
+        use mcp_server::protocol_tests::LogLines;
+        use std::os::unix::fs::PermissionsExt;
+
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || LogLines(sink.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // As in `mcp_protocol_tests`: with one subscriber alone, another test's
+        // thread could decide that a line is off.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::info!("the log is read");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
+        let limits = FileLimits {
+            max_file: 1_000,
+            max_user: 1_000,
+            reserve: 0,
+        };
+        let mut policy = ConnectionPolicy::agent_with_provisioning(Default::default());
+        policy.caller = Some("laptop".into());
+        policy.database_scope = service::DatabaseScope::Own(Some("fixture".into()));
+        policy.user_files = UserFiles::for_database(dir.path(), "fixture", limits);
+
+        let good: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../hades-core/testdata/home/put_call.json"
+        ))
+        .unwrap();
+        let with = |field: &str, value: &str| {
+            let mut params = good.clone();
+            params[field] = value.into();
+            params
+        };
+        for (params, code) in [
+            // The database holds no such row.
+            (good.clone(), "UPLOAD_REFUSED"),
+            (with("offset", "aGVsbG8="), "UNKNOWN_COMMAND"),
+            (with("aGVsbG8=", "x"), "UNKNOWN_COMMAND"),
+            (with("data", "aGVsbG8"), "INVALID_PARAMS"),
+        ] {
+            let nothing = serde_json::json!({"result":[null],"hasMore":false});
+            let mock = cursor_mock::Mock::new(vec![cursor_mock::Reply::page(nothing)]).await;
+            let request = serde_json::json!({"command": "home.put", "params": params});
+            let resp = service::handle_request(
+                &mock.pool,
+                &HadesConfig::with_database("fixture"),
+                policy.clone(),
+                &serde_json::to_vec(&request).unwrap(),
+                Duration::from_secs(5),
+            )
+            .await;
+            assert_eq!(resp.error_code.as_deref(), Some(code), "{resp:?}");
+        }
+        let logged = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("the log is read"));
+        assert!(!logged.contains("aGVsbG8"), "{logged}");
     }
 
     #[tokio::test]
@@ -1021,16 +1535,59 @@ mod mcp_policy_tests {
             tls_key: PathBuf::from("/dev/null"),
             users_dir: None,
             require_accounts: false,
+            require_client_certs: false,
             extra_dbs: vec![],
             provision_db_prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
             provision_ingest_roots: ingest.iter().map(PathBuf::from).collect(),
             attach_roots: attach.iter().map(PathBuf::from).collect(),
+            user_files: None,
             allowed_origins: vec![],
         }
     }
 
     fn paths(list: &[&str]) -> Vec<PathBuf> {
         list.iter().map(PathBuf::from).collect()
+    }
+
+    /// g13 step 2: both kinds of shared folder are compared with the user files,
+    /// also one that the other settings leave unused.
+    #[test]
+    fn every_shared_folder_is_compared_with_the_user_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let around = tmp.path().join("a");
+        let files = around.join("files");
+        std::fs::create_dir_all(files.join("inside")).unwrap();
+        std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut folders = vec![around.clone(), files.clone(), files.join("inside")];
+        for (n, target) in folders.clone().iter().enumerate() {
+            let link = tmp.path().join(format!("link{n}"));
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            folders.push(link);
+        }
+        let load = |ingest: &[&str], attach: &[&str]| {
+            let mut opts = opts(&[], ingest, attach);
+            opts.user_files = Some(UserFilesOptions {
+                dir: files.clone(),
+                limits: crate::commands::mcp_user_files::limits(1, 1, 0).unwrap(),
+            });
+            user_files_root(&opts)
+        };
+        for folder in &folders {
+            let folder = folder.to_str().unwrap();
+            // No prefix is given, so the ingest root permits no ingest, and the
+            // attach root takes its place for the pictures.
+            for (ingest, attach) in [(folder, "/srv/photos"), ("/srv/hades-ingest", folder)] {
+                let error = load(&[ingest], &[attach]).unwrap_err();
+                let said = format!("{error:#}");
+                assert!(said.contains(&format!("overlaps {folder},")), "{said}");
+            }
+        }
+        let beside = around.join("files2");
+        let beside = beside.to_str().unwrap();
+        // A blank entry is an empty setting, and names no folder.
+        assert!(load(&[beside, ""], &[beside, ""]).unwrap().is_some());
+        assert_eq!(user_files_root(&opts(&[], &[], &[])).unwrap(), None);
     }
 
     #[test]
