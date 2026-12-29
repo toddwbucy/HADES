@@ -180,7 +180,7 @@ async fn tries(
 
 /// One comparison: remove the copies that no choice covers, take the stamps off the
 /// rows whose copy is not there, and remove the readings that the user's settings took
-/// back (g13 step 3).
+/// back and those that a cut off read left of a gone file (g13 step 3).
 ///
 /// A database without a map, or with one that was never written, is in doubt: it can
 /// be one that is only being restored. Then nothing is done. The same holds for all
@@ -227,10 +227,30 @@ pub async fn reconcile(pool: &ArangoPool, files: &UserFiles) -> Result<(), Handl
             "removed readings of files that were made private or closed"
         );
     }
+    // And what a first read had stored when it was cut off, of a file that was deleted
+    // then. The map has no name for it any more, so nobody could be asked about it.
+    let mut lost = TakenOut::default();
+    let unrecorded = take_out(
+        pool,
+        Some(files),
+        None,
+        Leaving::Unrecorded,
+        None,
+        &mut lost,
+    )
+    .await;
+    if lost.readings > 0 {
+        tracing::info!(
+            lost.readings,
+            lost.links_cut,
+            "removed what cut off reads had stored of files that are gone"
+        );
+    }
     swept?;
     stamps?;
     taken?;
-    if out.finished {
+    unrecorded?;
+    if out.finished && lost.finished {
         Ok(())
     } else {
         Err(HandlerError::Conflict(
@@ -372,11 +392,12 @@ mod tests {
             page(vec![stamped(1, 5), stamped(3, 5), stamped(4, 5)]),
             page(vec![json!(2)]),
             page(vec![]),
+            page(vec![]),
         ])
         .await;
         reconcile(&mock.pool, &files).await.unwrap();
         assert!(holds(&files, 1) && !holds(&files, 2) && holds(&files, 3));
-        let sent = queries(&mut mock, 9).await;
+        let sent = queries(&mut mock, 10).await;
         assert_eq!(sent[5]["bindVars"]["keys"], json!([key(2)]));
         assert_eq!(sent[6]["bindVars"], json!({"after": ""}));
         // Only the rows whose copy is not there, and only as they were read.
@@ -400,10 +421,11 @@ mod tests {
             page(vec![stamped(1, 5)]),
             page(vec![json!(1)]),
             page(vec![]),
+            page(vec![]),
         ])
         .await;
         reconcile(&mock.pool, &files).await.unwrap();
-        let sent = queries(&mut mock, 4).await;
+        let sent = queries(&mut mock, 5).await;
         assert_eq!(sent[2]["bindVars"]["keys"], json!([key(1)]));
         assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
     }

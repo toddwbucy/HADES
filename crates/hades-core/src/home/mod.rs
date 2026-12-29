@@ -23,6 +23,7 @@ mod ingest;
 pub mod links;
 mod list;
 pub mod model;
+mod names;
 pub mod place;
 mod put;
 pub mod reading;

@@ -16,6 +16,7 @@ use super::covered::{Upload, above, upload_of};
 use super::links::{Purged, READINGS_AT_ONCE, links_to, purge_reading};
 use super::list::{SERVER_BYTES, folders_of, parent_of, read_error};
 use super::model::ForgetParams;
+use super::names::forget_names;
 use super::put::paired;
 use super::rules::valid_key;
 use super::{CONTAINS, FILES, FOLDERS, MAX_NAME_BYTES, READING, ROOT_KEY, in_transaction};
@@ -97,6 +98,7 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
             *hang.entry(collection.clone()).or_default() += count;
         }
         let mut kept = !hang.is_empty() && !params.with_links;
+        let mut out_of_graph = Vec::new();
         if !params.dry_run && !kept {
             for id in &one.readings {
                 match purge_reading(pool, &one.key, id, params.with_links).await? {
@@ -105,13 +107,19 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
                         kept = true;
                         hang.extend(new);
                     }
-                    Purged::Removed(_) | Purged::Absent | Purged::NotOurs => {}
+                    Purged::Removed(_) | Purged::Absent => out_of_graph.push(id.clone()),
+                    Purged::NotOurs => {}
                 }
             }
         }
         kept_for_links += u64::from(kept);
         let done = !params.dry_run && !kept;
         if done {
+            // A file that is there keeps its name in the map, and a link to its old
+            // reading ends at the new one when it is chosen again.
+            if one.why == "gone" {
+                forget_names(pool, &out_of_graph).await?;
+            }
             let_go(pool, &one.key).await?;
             removed += 1;
             forgotten.push(one.key.clone());

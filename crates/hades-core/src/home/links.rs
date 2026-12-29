@@ -6,8 +6,8 @@
 //! cannot prove to be of this map stays, and it is an ingest's or a person's.
 //!
 //! A person or an agent can have linked something to a reading. Such a link is
-//! theirs, so it is never removed: when its reading goes it points at nothing. So
-//! the links are counted first. What a reading loses to the user's own privacy
+//! theirs, so it is never removed: when its reading goes it points at nothing, and
+//! `names` takes the name of the file out of it. So the links are counted first. What a reading loses to the user's own privacy
 //! settings goes with links or without, and the count is reported.
 
 use std::collections::{BTreeMap, HashMap};
@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use super::choose::statement;
 use super::files::UserFiles;
 use super::list::{SERVER_BYTES, read_error};
+use super::names::forget_names;
 use super::reading::{DOCUMENTS, document_id};
 use super::rules::valid_key;
 use super::view::ReadLock;
@@ -31,14 +32,14 @@ use crate::dispatch::{HandlerError, purge_document};
 /// them.
 pub const READINGS_AT_ONCE: usize = 50;
 /// The type number of an edge collection.
-const EDGES: u32 = 3;
+pub(super) const EDGES: u32 = 3;
 /// Links that are counted for one reading in one collection. More are this many.
 const MAX_LINKS: u64 = 10_000;
 /// "collection or view not found".
-const GONE: u32 = super::COLLECTION_NOT_FOUND;
+pub(super) const GONE: u32 = super::COLLECTION_NOT_FOUND;
 
 /// The edges that the pipelines and the map write. They go with their reading.
-fn is_authored(collection: &str) -> bool {
+pub(super) fn is_authored(collection: &str) -> bool {
     ![
         CODEBASE.defines_edges,
         CODEBASE.calls_edges,
@@ -274,7 +275,8 @@ pub enum Leaving<'a> {
     /// Every marked one.
     AllMarked,
     /// Those of a first read that was cut off, whose file left the map since. The
-    /// edge says that nothing was recorded, so the reading was never whole.
+    /// edge says that nothing was recorded, so the reading was never whole. A read that
+    /// runs has such edges too, so they are left alone without the read lock.
     Unrecorded,
 }
 
@@ -347,22 +349,31 @@ pub async fn take_out(
         };
         let quiet = held.is_some() || files.is_none() || lock.is_some();
         quiet_all &= quiet;
-        let mut done = Vec::new();
+        if !quiet && matches!(which, Leaving::Unrecorded) {
+            return Ok(());
+        }
+        let (mut done, mut out_of_graph) = (Vec::new(), Vec::new());
         for row in &rows {
             let file = row[0].as_str().unwrap_or_default();
             after = file.into();
             let mut removed = false;
             for id in row[1].as_array().into_iter().flatten() {
-                if let Some(id) = id.as_str()
-                    && let Purged::Removed(links) = purge_reading(pool, file, id, true).await?
-                {
-                    out.links_cut += links;
-                    removed = true;
+                let Some(id) = id.as_str() else { continue };
+                match purge_reading(pool, file, id, true).await? {
+                    Purged::Removed(links) => {
+                        out.links_cut += links;
+                        removed = true;
+                    }
+                    // Perhaps a try before this one removed it, and stopped then.
+                    Purged::Absent => {}
+                    Purged::NotOurs | Purged::Linked(_) => continue,
                 }
+                out_of_graph.push(id.to_owned());
             }
             out.readings += u64::from(removed);
             done.push(file);
         }
+        forget_names(pool, &out_of_graph).await?;
         if quiet {
             let aql =
                 format!("FOR k IN @keys REMOVE k IN {READING} OPTIONS {{ignoreErrors: true}}");
@@ -375,11 +386,13 @@ pub async fn take_out(
 }
 
 /// Remove the edges that lead to nothing: a read said on them what it was about to
-/// store, and stored nothing. For whoever holds the read lock, at the end.
+/// store, and stored nothing. One that says why a file failed stays. For whoever holds
+/// the read lock, at the end.
 pub async fn drop_empty(pool: &ArangoPool) -> Result<(), HandlerError> {
     let aql = format!(
         "FOR e IN {READING} FILTER e.hash == null AND e.leaving != true \
-           AND e.next == null AND LENGTH(e.old) == 0 AND DOCUMENT(e._to) == null \
+           AND e.failed == null AND e.lost == null AND e.next == null AND LENGTH(e.old) == 0 \
+           AND DOCUMENT(e._to) == null \
            REMOVE e IN {READING}"
     );
     statement(pool, &aql, json!({})).await.map_err(read_error)?;
