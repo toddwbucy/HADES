@@ -96,7 +96,8 @@ struct IngestArgs {
 
 #[derive(clap::Args)]
 struct ForgetArgs {
-    /// Remove what is listed without it. That is final.
+    /// Remove what is listed without it. That is permanent: only a backup made before can
+    /// bring it back.
     #[arg(long)]
     yes: bool,
     /// Also remove what a person or an agent has made a link to.

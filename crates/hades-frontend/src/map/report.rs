@@ -294,7 +294,8 @@ pub fn compared(summary: &Summary) -> Vec<String> {
     if let Some(files) = summary.would_take_back.filter(|files| *files > 0) {
         lines.push(format!(
             "A run would remove what the backend has read of {}, because your settings make them \
-             private or closed now.",
+             private or closed now. That is permanent: there is no undo, and only a backup made \
+             before can bring it back.",
             count(files, "file")
         ));
     }
@@ -400,8 +401,9 @@ pub fn forgotten(told: &Forgotten) -> Vec<String> {
     }
     if told.dry_run {
         lines.push(
-            "Nothing was removed. Add --yes to remove it. That is final: the text comes back \
-             only when the file is there, chosen, and read again."
+            "Nothing was removed. Add --yes to remove it. That is permanent: there is no undo, \
+             and only a backup made before can bring it back. A file that is still on this \
+             computer can be chosen and read again."
                 .into(),
         );
     }
@@ -685,6 +687,7 @@ mod tests {
         assert_eq!(lines[1], "  a/x.md (gone)");
         assert_eq!(lines[2], "  b/x.md (gone, with 2 links to it): stays");
         assert!(lines[3].contains("--with-links") && lines[4].contains("--yes"));
+        assert!(lines[4].contains("permanent") && lines[4].contains("only a backup"));
         (told.dry_run, told.removed, told.readings[0].done) = (false, 1, true);
         let lines = forgotten(&told);
         assert!(lines[0].starts_with("Removed from the graph: what was read of 1 file"));
@@ -822,6 +825,7 @@ mod tests {
             "{}",
             lines[6]
         );
+        assert!(lines[6].contains("permanent") && lines[6].contains("only a backup"));
         // A real run has its summary and no such list.
         assert!(compared(&Summary::default()).is_empty());
     }

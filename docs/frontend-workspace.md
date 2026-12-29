@@ -420,7 +420,7 @@ backend had read, as below.
 
 ### When you make a folder private or closed later
 
-The next `hades-viewer map` takes back what the backend has of it, without another
+**This deletes from the system, and [it is permanent](#deleting-is-permanent).** The next `hades-viewer map` takes back what the backend has of it, without another
 command: the names of all rows below it, the kept copies, and the text, chunks,
 vectors, symbols and pictures that were read from its files. For a private folder its
 own name goes too. That also holds for a file in it that you had deleted before, and
@@ -687,9 +687,8 @@ hades-viewer map forget --yes          # remove what was listed
 where the map does not look, or hidden from it by a rule. These are the files that
 `hades-viewer map` counts at its end. The list names each with its last place. With `--yes`
 their text, chunks, vectors, symbols and pictures go, and their names leave the map. It
-never asks, and it cannot be undone. A backup of the database that was made before still
-holds them. Run `hades-viewer map` first, because `map forget` knows only what the last
-run saw.
+never asks, and [it is permanent](#deleting-is-permanent). Run `hades-viewer map` first,
+because `map forget` knows only what the last run saw.
 
 | Option | What it does |
 |---|---|
@@ -699,6 +698,34 @@ run saw.
 
 A chosen file that is there is never touched. Only your own login can read and forget. An
 agent of yours is refused.
+
+### Deleting is permanent
+
+**What HADES deletes from the system is gone for good. There is no undo and no trash. The
+only way to get it back is a backup of the system that was made before the deletion.
+Without a backup it cannot be recovered.**
+
+Two things delete:
+
+- `hades-viewer map forget --yes`. It does not ask again.
+- A file or folder that you make `private` or `closed` in the settings file. The next
+  `hades-viewer map` takes it out by itself, and does not ask.
+
+Look first. `hades-viewer map forget` without `--yes` lists what would go, and
+`hades-viewer map --dry-run` says how many files that were read would lose their text.
+
+- **Your own files are never touched.** HADES deletes what it holds: the text, the
+  vectors, the kept copy and the names. A file that is still on your computer can be read
+  again when it is on the map and chosen. If you deleted the file too, HADES held the last
+  copy, and only a backup has it.
+- **Links do not come back.** A link that you or an agent made to the file stays, with its
+  end leading to nothing. Reading the file again does not connect it.
+- **A backup that was made before still holds what you deleted,** also a file that you
+  made private. It is there until that backup is removed. Ask the person who runs the
+  backend how long backups are kept, and whether there is one.
+- **A backup brings back a whole database, not one file.** It is restored beside the
+  current one, under a new name. The [backup guide](operations/backend-backup-restore.md#4-restore-one-database)
+  says how.
 
 ## Focused validation
 
