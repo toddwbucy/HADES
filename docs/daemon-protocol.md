@@ -214,7 +214,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `INVALID_PARAMS`       | Missing, malformed, or out-of-range params, including a collection name or document key that cannot be part of a request path (s37) |
 | `INVALID_SESSION`      | `session` field is not `"admin"` or `"agent"`                                                                          |
 | `ACCESS_DENIED`        | Agent session attempted Admin/Internal command, or a request claimed a session above its transport's policy ceiling    |
-| `MALFORMED_JSON`       | Payload is not valid JSON                                                                                              |
+| `MALFORMED_JSON`       | Payload is not valid JSON, or not a JSON object                                                                        |
 | `PAYLOAD_TOO_LARGE`    | Payload exceeds 16 MiB limit                                                                                           |
 | `NOT_FOUND`            | Requested document/collection/node does not exist                                                                      |
 | `QUERY_FAILED`         | ArangoDB query execution error or missing embedding                                                                    |
@@ -1112,7 +1112,9 @@ passes 1 MiB. A choice whose row has left the map covers nothing. It is not list
 and the next call that changes something drops it.
 
 This command removes no kept copy. The copy of a file that is no longer chosen is
-removed later, by a sweep of `home.put` or by a `gone` op of `home.apply`.
+removed later, by a sweep of `home.put` or by a `gone` op of `home.apply`. So is the
+copy of a chosen file that is no longer taken, for example because it was renamed to
+another extension. An unfinished upload of the same file goes with it.
 
 A refusal has the code `INVALID_PARAMS` and the message `invalid parameter '{list}':
 {reason}. Nothing was changed`, where `{list}` is `set` or `remove`:

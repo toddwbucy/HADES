@@ -37,6 +37,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   A path is turned into the key of its row on the user's machine and is never sent, and
   what the settings make private cannot be chosen. The options of `hades-viewer map`
   stand before or after `choose`. See `docs/frontend-workspace.md`.
+- `hades-viewer map upload` (g13 step 2): bring the map in step and send the chosen
+  files that the backend does not hold, in parts, with a dry run. The settings file is
+  read again before each file and each part, so what became private since is not sent,
+  and settings in doubt stop the run. A file is opened only when the run's own walk
+  found it, without following a link, and is not sent when it changed since. Taking a
+  file off the map also removes what is there of an unfinished upload of it.
 - A folder for the files that users upload (g13 step 2). `--mcp-user-files-dir`
   (`HADES_MCP_USER_FILES_DIR`) names it, and each client with its own database
   account has its own part of it, in which `db_figure` shows it the pictures.

@@ -34,6 +34,9 @@ rustls-pki-types.workspace = true
 ignore.workspace = true
 chrono.workspace = true
 serde_yaml.workspace = true
+# The upload (g13 step 2): opening a file name by name without a link, and its hash.
+rustix.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tower.workspace = true

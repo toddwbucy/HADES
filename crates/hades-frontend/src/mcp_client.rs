@@ -50,7 +50,7 @@ const PROTOCOL_VERSION: &str = "2025-03-26";
 
 /// The code of a failure below the tool contract: TLS, HTTP or a reply that is
 /// not one.
-const TRANSPORT: &str = "TRANSPORT";
+pub const TRANSPORT: &str = "TRANSPORT";
 
 /// The code of a refusal that names none itself.
 const TOOL_ERROR: &str = "TOOL_ERROR";

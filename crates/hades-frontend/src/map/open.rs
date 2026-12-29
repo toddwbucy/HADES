@@ -1,0 +1,370 @@
+//! Opening the files that are uploaded, and no other file (g13 step 2).
+//!
+//! What leaves the machine is decided here, at the moment that a file is read and
+//! again before each part of it is sent: by the settings as they are then, and by
+//! what the walk recorded.
+
+use std::fs::File;
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use rustix::fs::{CWD, Mode, OFlags, openat};
+use rustix::io::Errno;
+
+use super::settings::{Marked, Settings, identity};
+use super::walk::{Kind, Verdict, Walk, goes_only_on, join, stamp, verdict};
+
+/// Why a file was not opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotOpened {
+    /// It is not what the walk recorded any more, or it is not there.
+    Changed,
+    /// The system does not let this user read it, or cannot.
+    Unreadable,
+    /// The settings keep it on this machine now.
+    Withheld,
+}
+
+/// The indexes of the folders above an entry and of the entry, without the root.
+fn way_to(walk: &Walk, entry: usize) -> Vec<usize> {
+    let above = |at: &usize| walk.entries[*at].parent;
+    let mut way: Vec<usize> = std::iter::successors(Some(entry), above).collect();
+    way.pop();
+    way.reverse();
+    way
+}
+
+/// The path of an entry below the root, with `/`.
+pub(crate) fn path_of(walk: &Walk, entry: usize) -> String {
+    let way = way_to(walk, entry);
+    way.iter()
+        .fold(String::new(), |rel, at| join(&rel, &walk.entries[*at].name))
+}
+
+fn open_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+/// Open the file that the walk recorded, and no other.
+///
+/// It goes down from the open root one name at a time and takes no link, so
+/// nothing that was put on the way since can lead it elsewhere. NONBLOCK: a pipe
+/// in the place of the file opens at once, and is then refused.
+pub(crate) fn open_entry(root: &OwnedFd, walk: &Walk, entry: usize) -> Result<File, NotOpened> {
+    let Kind::File {
+        size,
+        mtime,
+        link: false,
+    } = &walk.entries[entry].kind
+    else {
+        return Err(NotOpened::Changed);
+    };
+    let not_opened = |error: Errno| match error {
+        Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::NXIO | Errno::NODEV => {
+            NotOpened::Changed
+        }
+        _ => NotOpened::Unreadable,
+    };
+    let mut at: Option<File> = None;
+    for index in way_to(walk, entry) {
+        let seen = &walk.entries[index];
+        let kind = match seen.kind {
+            Kind::Folder { .. } => OFlags::DIRECTORY,
+            Kind::File { .. } => OFlags::NONBLOCK | OFlags::NOCTTY,
+        };
+        let above = at.as_ref().map_or(root.as_fd(), AsFd::as_fd);
+        let next = openat(
+            above,
+            seen.name.as_str(),
+            open_flags() | kind,
+            Mode::empty(),
+        )
+        .map_err(not_opened)?;
+        let next = File::from(next);
+        let meta = next.metadata().map_err(|_| NotOpened::Unreadable)?;
+        if identity(&meta) != (seen.dev, seen.ino) {
+            return Err(NotOpened::Changed);
+        }
+        at = Some(next);
+    }
+    let file = at.ok_or(NotOpened::Changed)?;
+    let meta = file.metadata().map_err(|_| NotOpened::Unreadable)?;
+    let time = meta.modified().map_err(|_| NotOpened::Unreadable)?;
+    let same = meta.is_file() && meta.len() == *size && stamp(time) == *mtime;
+    same.then_some(file).ok_or(NotOpened::Changed)
+}
+
+/// Whether these settings let the walk's entry leave the machine: the rules by
+/// which a walk would record it, but for the ignore files, which promise nothing.
+fn may_leave(walk: &Walk, entry: usize, settings: &Settings, marked: &Marked) -> bool {
+    let root_dev = walk.entries[0].dev;
+    let mut rel = String::new();
+    let mut only_the_way = false;
+    for index in way_to(walk, entry) {
+        let seen = &walk.entries[index];
+        rel = join(&rel, &seen.name);
+        if !matches!(seen.kind, Kind::Folder { .. }) {
+            break;
+        }
+        let known = (seen.dev, seen.ino);
+        if marked.private.contains(&known)
+            || marked.closed.contains(&known)
+            || verdict(&seen.name, &rel, seen.dev, root_dev, settings) != Verdict::Open
+        {
+            return false;
+        }
+        only_the_way = goes_only_on(only_the_way, &seen.name, &rel, settings);
+    }
+    !only_the_way
+}
+
+/// The one door through which a file leaves the machine.
+pub(crate) struct Gate<'a> {
+    root: PathBuf,
+    folder: OwnedFd,
+    walk: &'a Walk,
+    /// Reads the settings file again.
+    settings: &'a dyn Fn() -> anyhow::Result<Settings>,
+}
+
+impl<'a> Gate<'a> {
+    pub(crate) fn new(
+        root: &Path,
+        walk: &'a Walk,
+        settings: &'a dyn Fn() -> anyhow::Result<Settings>,
+    ) -> anyhow::Result<Self> {
+        let unread = "the mapped folder cannot be read";
+        // As in the walk: a link at the root itself is followed.
+        let root = root.canonicalize().context(unread)?;
+        let flags = open_flags() | OFlags::DIRECTORY;
+        let folder = openat(CWD, &root, flags, Mode::empty()).context(unread)?;
+        Ok(Self {
+            root,
+            folder,
+            walk,
+            settings,
+        })
+    }
+
+    /// The file of an entry, when the settings as they are now let it go and it is
+    /// still the one that the walk recorded, with the same size and time.
+    ///
+    /// Settings in doubt are an error, and the run stops.
+    pub(crate) fn open(&self, entry: usize) -> anyhow::Result<Result<File, NotOpened>> {
+        let changed = "the settings, which are read again before a file is sent";
+        let settings = (self.settings)().context(changed)?;
+        let marked = settings.check_folders(&self.root).context(changed)?;
+        if !may_leave(self.walk, entry, &settings, &marked) {
+            return Ok(Err(NotOpened::Withheld));
+        }
+        Ok(open_entry(&self.folder, self.walk, entry))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Read;
+    use std::os::unix::fs::symlink;
+
+    use super::super::testing::{Locked, in_time, is_superuser, make_pipe, put};
+    use super::super::walk::walk_for_tests;
+    use super::*;
+
+    fn walked(root: &Path) -> Walk {
+        walk_for_tests(root, &Settings::default()).unwrap()
+    }
+
+    fn entry(walk: &Walk, path: &str) -> usize {
+        (1..walk.entries.len())
+            .find(|at| path_of(walk, *at) == path)
+            .unwrap()
+    }
+
+    fn open(root: &Path, walk: &Walk, path: &str) -> Result<File, NotOpened> {
+        let folder = File::open(root).unwrap().into();
+        open_entry(&folder, walk, entry(walk, path))
+    }
+
+    #[test]
+    fn the_recorded_file_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a b/c/x.md", "the text");
+        put(dir.path(), "top.md", "top");
+        let walk = walked(dir.path());
+        for (path, text) in [("a b/c/x.md", "the text"), ("top.md", "top")] {
+            let mut held = String::new();
+            open(dir.path(), &walk, path)
+                .unwrap()
+                .read_to_string(&mut held)
+                .unwrap();
+            assert_eq!(held, text);
+        }
+    }
+
+    #[test]
+    fn a_file_swapped_for_a_link_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().join(path);
+        put(dir.path(), "a/x.md", "same");
+        symlink("x.md", at("a/link.md")).unwrap();
+        let walk = walked(dir.path());
+        // The link leads to the very file that was recorded.
+        fs::rename(at("a/x.md"), at("a/y.md")).unwrap();
+        symlink("y.md", at("a/x.md")).unwrap();
+        for path in ["a/x.md", "a/link.md"] {
+            let refused = open(dir.path(), &walk, path).unwrap_err();
+            assert_eq!(refused, NotOpened::Changed, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_folder_on_the_way_swapped_for_a_link_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().join(path);
+        put(dir.path(), "a/b/x.md", "same");
+        let walk = walked(dir.path());
+        fs::rename(at("a"), at("moved")).unwrap();
+        assert_eq!(
+            open(dir.path(), &walk, "a/b/x.md").unwrap_err(),
+            NotOpened::Changed
+        );
+        symlink("moved", at("a")).unwrap();
+        assert_eq!(
+            open(dir.path(), &walk, "a/b/x.md").unwrap_err(),
+            NotOpened::Changed
+        );
+        // Another real folder that holds the same file is another place.
+        fs::remove_file(at("a")).unwrap();
+        fs::create_dir_all(at("a/b")).unwrap();
+        fs::hard_link(at("moved/b/x.md"), at("a/b/x.md")).unwrap();
+        assert_eq!(
+            open(dir.path(), &walk, "a/b/x.md").unwrap_err(),
+            NotOpened::Changed
+        );
+    }
+
+    #[test]
+    fn a_pipe_in_place_of_the_file_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "x.md", "");
+        let walk = walked(dir.path());
+        fs::remove_file(dir.path().join("x.md")).unwrap();
+        make_pipe(&dir.path().join("x.md"));
+        let root = dir.path().to_owned();
+        let refused = in_time(move || open(&root, &walk, "x.md").err());
+        assert_eq!(refused, Some(NotOpened::Changed));
+    }
+
+    #[test]
+    fn a_file_that_changed_since_the_walk_is_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().join(path);
+        for name in ["size", "time", "inode"] {
+            put(dir.path(), name, "text");
+        }
+        let walk = walked(dir.path());
+        let time = fs::metadata(at("size")).unwrap().modified().unwrap();
+        let set_time = |name: &str, time| {
+            let file = File::options().write(true).open(at(name)).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        fs::write(at("size"), "longer text").unwrap();
+        set_time("size", time);
+        set_time("time", time + std::time::Duration::from_secs(1));
+        let time = fs::metadata(at("inode")).unwrap().modified().unwrap();
+        fs::write(at("new"), "text").unwrap();
+        set_time("new", time);
+        fs::rename(at("new"), at("inode")).unwrap();
+        for name in ["size", "time", "inode"] {
+            let refused = open(dir.path(), &walk, name).unwrap_err();
+            assert_eq!(refused, NotOpened::Changed, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_may_not_be_read_is_told_apart() {
+        if is_superuser() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a/x.md", "text");
+        let walk = walked(dir.path());
+        let _locked = Locked::new(dir.path().join("a/x.md"));
+        assert_eq!(
+            open(dir.path(), &walk, "a/x.md").unwrap_err(),
+            NotOpened::Unreadable
+        );
+    }
+
+    /// The settings are those of the moment, whatever they were at the walk.
+    #[test]
+    fn the_settings_of_the_moment_decide() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["a/b/x.md", "ab/x.md", ".config/app/x.md"] {
+            put(dir.path(), path, "text");
+        }
+        let list = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect();
+        let with = |private: &[&str], closed: &[&str], open: &[&str]| Settings {
+            private: list(private),
+            closed: list(closed),
+            open: list(open),
+        };
+        let walk = walk_for_tests(dir.path(), &with(&[], &[], &[".config/app"])).unwrap();
+        let ask = |path: &str, now: Settings| {
+            let now = std::cell::Cell::new(Some(now));
+            let read = || Ok(now.take().unwrap());
+            let gate = Gate::new(dir.path(), &walk, &read).unwrap();
+            gate.open(entry(&walk, path)).map(|file| file.err())
+        };
+        const OUT: Option<NotOpened> = Some(NotOpened::Withheld);
+        for (path, now, refused) in [
+            ("a/b/x.md", with(&[], &[], &[]), None),
+            ("a/b/x.md", with(&["a"], &[], &[]), OUT),
+            ("a/b/x.md", with(&["a/b"], &[], &[]), OUT),
+            ("a/b/x.md", with(&[], &["a"], &[]), OUT),
+            ("a/b/x.md", with(&[], &["a/b"], &[]), OUT),
+            ("a/b/x.md", with(&["ab"], &[], &[]), None),
+            (".config/app/x.md", with(&[], &[], &[".config/app"]), None),
+            (".config/app/x.md", with(&[], &[], &[]), OUT),
+            // Now only the way down to another opened folder.
+            (
+                ".config/app/x.md",
+                with(&[], &[], &[".config/app/deep"]),
+                OUT,
+            ),
+        ] {
+            assert_eq!(ask(path, now).unwrap(), refused, "{path}");
+        }
+        // An entry that names no folder is in doubt, and the run stops.
+        let error = format!("{:#}", ask("a/b/x.md", with(&["A"], &[], &[])).unwrap_err());
+        assert!(error.contains("entry 1 of private"), "{error}");
+    }
+
+    /// A bind mount or another letter case gives a folder a second name, and the
+    /// settings then know it by its identity.
+    #[test]
+    fn a_folder_that_the_settings_know_by_identity_stays_here() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a/b/x.md", "text");
+        let walk = walked(dir.path());
+        let folder = &walk.entries[entry(&walk, "a")];
+        let known = vec![(folder.dev, folder.ino)];
+        let settings = Settings::default();
+        let file = entry(&walk, "a/b/x.md");
+        assert!(may_leave(&walk, file, &settings, &Marked::default()));
+        for marked in [
+            Marked {
+                private: known.clone(),
+                ..Marked::default()
+            },
+            Marked {
+                closed: known,
+                ..Marked::default()
+            },
+        ] {
+            assert!(!may_leave(&walk, file, &settings, &marked));
+        }
+    }
+}

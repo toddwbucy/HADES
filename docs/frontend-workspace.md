@@ -81,8 +81,9 @@ Late search and expansion responses are discarded after database or graph change
 
 `hades-viewer map` brings a map of your home folder in step with the disk. The map
 is in your own database on the backend: one row for each folder and file, with its
-name, size and times. No file content is sent. One run makes one pass and ends. The
-next run sends only what changed.
+name, size and times. It sends no file content: only
+[`hades-viewer map upload`](#send-the-chosen-files) does, for the files that you chose.
+One run makes one pass and ends. The next run sends only what changed.
 
 ```bash
 hades-viewer map --mcp-endpoint https://<endpoint>/mcp \
@@ -196,10 +197,13 @@ What the promise does not cover:
 | | What |
 |---|---|
 | On every run that finds a change | For a new or changed file: its name, size and times, its device and inode numbers, and whether it is a link. For a folder: its name, birth time and numbers, and whether it is a repository. For a closed folder: the reason too. For a file or folder that is gone: the key of its row |
-| Never | File content. A link's target. Anything inside a closed folder. Any trace of a private folder. The path of the mapped folder and its name, which can be your login name. Owners and permissions. The settings file, and the notices below |
+| Only with `map choose` | The keys of the rows that you name, and your patterns. No path |
+| Only with `map upload` | What is in each chosen file, its SHA-256, and the key of its row |
+| Never | What is in any other file. A link's target. Anything inside a closed folder. Any trace of a private folder. The path of the mapped folder and its name, which can be your login name. Owners and permissions. The settings file, and the notices below |
 
 Every client that holds your credential can read every name in the map, an agent's
-entry included. So can an operator with root on the backend host.
+entry included. So can an operator with root on the backend host, who can also read the
+copies of the files that you uploaded.
 
 ### What is skipped without a setting
 
@@ -291,7 +295,8 @@ on the map until the new folder can be read.
 ### Files that the command opens
 
 The map needs names and metadata only. The command opens these files for their
-content, and no other file of the tree:
+content, and no other file of the tree. `map upload` also opens the chosen files that
+the backend does not hold:
 
 - the settings file, `client.token` and `endpoint.crt`,
 - `.hadesignore`, `.ignore` and, in a repository, `.gitignore`, in each open folder,
@@ -306,7 +311,7 @@ read or that there was none, how many entries are in force, what was walked, and
 notice for each rule file that may not do what it is meant to do. A notice gives a
 place and a line number and never the text of the line. It stays on the machine. At
 most 100 are shown. The summary goes to stdout as one JSON object that holds numbers
-and no names. `content_bytes_sent` is always 0.
+and no names. Its `content_bytes_sent` is always 0. An upload has a count of its own.
 
 A dry run adds the folders directly in the mapped folder:
 
@@ -323,7 +328,7 @@ What the map holds of each top folder once a run is through:
   private  Diary              nothing, not even its name
   private  Documents/letters  nothing, not even its name
   And the names of 1 file beside these folders.
-With each name the map holds size, times and the two numbers by which the disk knows the file. What is in a file is never sent.
+With each name the map holds size, times and the two numbers by which the disk knows the file. `hades-viewer map` never sends what is in a file. `hades-viewer map upload` sends the files that you chose.
 Database: laptop.
 The stored map holds 18 entries now. A run would make these changes to it:
         0 new       not on the map yet
@@ -425,6 +430,55 @@ The nearest place at or above a file that says something about its name decides:
 | else only an `--exclude` whose patterns do not match | decided by the next place above |
 
 A file for which no place decides is not chosen.
+
+### Send the chosen files
+
+```bash
+hades-viewer map upload --dry-run     # how many files and bytes a run would send
+hades-viewer map upload
+```
+
+A run first brings the map in step, as `hades-viewer map` does. Then it sends each
+chosen file that the backend does not hold yet, one after the other, in parts of at most
+8 MiB. The backend checks the SHA-256 of the whole file before it keeps the copy. A
+second run sends only what is new or changed. It takes the options of `map`.
+
+**The settings file counts at the moment that a file is read.** It is read again before
+each file is opened and before each part is sent. When a folder has become private,
+closed or hidden since the file was chosen, nothing more of its files is sent, and the
+run says how many it kept back. When the settings are in doubt then, or the file is
+gone, the run stops. What the run had sent already of such a folder is on the backend
+until the next `hades-viewer map`, which takes its rows off the map and the copies with
+them. The ignore files count only for the map pass at the start.
+
+Only a file that this run found is opened, whatever the backend asks for, and only by
+going down from the mapped folder without taking a link. When the file or a folder above
+it was replaced or edited since, it is not sent, and the next run sends it.
+
+What is not taken: links, sound and video files, files of a type that HADES cannot read,
+and files over the endpoint's limit. The backend's copy of a file that is no longer
+chosen is removed later, when room is needed, and not at once.
+
+The summary goes to stdout as one JSON object that holds numbers and no names:
+
+| Field | What it counts |
+|---|---|
+| `map` | the summary of the map pass |
+| `chosen`, `kept_before` | the chosen files, and those that the backend held before the run |
+| `sent` | `files` and their `bytes`, and the `calls` that were made |
+| `taken_without_bytes` | files whose bytes the backend held already, and empty files |
+| `not_taken` | files that the backend does not take |
+| `changed`, `not_here`, `unreadable` | wanted files that changed during the run, that this run did not find, and that cannot be read |
+| `withheld` | wanted files that your settings came to keep here during the run |
+| `content_bytes_sent` | every byte of a file that left the machine |
+| `would_send` | in a dry run only: `files` and `bytes` at the most. New files that are not on the map yet are not in it |
+
+The exit code is 0 only when the run finished and the four counts from `changed` to
+`withheld` are 0. In a dry run they do not matter. Up to 20 files that were not sent are
+named on stderr. A run stops when the backend has no room for the user, keeps no copies,
+or cannot be reached in four tries. The next run goes on from there.
+
+Reading the copies into the graph is a later step. Today they are kept and not read.
 
 ## Focused validation
 

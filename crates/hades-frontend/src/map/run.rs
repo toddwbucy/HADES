@@ -56,6 +56,10 @@ pub(crate) trait MapBackend {
     async fn apply(&self, arguments: Value) -> Result<Value, ToolError>;
     /// The arguments of one `home_choose`.
     async fn choose(&self, arguments: Value) -> Result<Value, ToolError>;
+    /// One page of the chosen files.
+    async fn chosen(&self, cursor: Option<String>) -> Result<Value, ToolError>;
+    /// The arguments of one `home_put`.
+    async fn put(&self, arguments: Value) -> Result<Value, ToolError>;
 }
 
 impl MapBackend for McpClient {
@@ -69,6 +73,18 @@ impl MapBackend for McpClient {
 
     async fn choose(&self, arguments: Value) -> Result<Value, ToolError> {
         self.call("home_choose", arguments).await
+    }
+
+    async fn chosen(&self, cursor: Option<String>) -> Result<Value, ToolError> {
+        let mut arguments = json!({"chosen": true, "limit": PAGE_ROWS, "paths": false});
+        if let Some(cursor) = cursor {
+            arguments["cursor"] = json!(cursor);
+        }
+        self.call("home_list", arguments).await
+    }
+
+    async fn put(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.call("home_put", arguments).await
     }
 }
 
@@ -98,8 +114,8 @@ pub struct Summary {
     /// screen and not to stdout.
     #[serde(skip)]
     pub kept_in: Vec<Kept>,
-    /// Bytes of file content. The mapper opens no file for its content, so
-    /// nothing adds to it.
+    /// Bytes of file content. The map pass opens no file for its content, so
+    /// nothing adds to it. An upload has a count of its own.
     pub content_bytes_sent: u64,
     pub revision: u64,
     pub dry_run: bool,
@@ -374,6 +390,7 @@ pub fn new_key() -> String {
 #[cfg(test)]
 pub(super) mod tests {
     use std::cell::RefCell;
+    use std::collections::{HashMap, VecDeque};
     use std::path::Path;
 
     use super::super::model::{BATCH_OPS, Model};
@@ -388,23 +405,117 @@ pub(super) mod tests {
         pub(in crate::map) lists: RefCell<Vec<Value>>,
         pub(in crate::map) applies: RefCell<Vec<Value>>,
         pub(in crate::map) chooses: RefCell<Vec<Value>>,
+        pub(in crate::map) puts: RefCell<Vec<Value>>,
+        /// The error of each of the next `home_put` calls, or `None` for a call
+        /// that is answered by the rules.
+        pub(in crate::map) answers: RefCell<VecDeque<Option<ToolError>>>,
+        pub(in crate::map) part_bytes: usize,
+        /// Called after each `home_put` that is taken.
+        on_put: RefCell<Option<OnPut>>,
+        /// By the key of its row: `upload`, and the `content_hash`.
+        uploads: RefCell<HashMap<String, (String, Option<String>)>>,
+        copies: RefCell<HashMap<String, Vec<u8>>>,
+        unfinished: RefCell<HashMap<String, Vec<u8>>>,
         /// How many of the next batches find that another run was faster.
         conflicts: RefCell<u32>,
         /// Whether the map changes between any two pages.
         restless: bool,
-        page_rows: usize,
+        pub(in crate::map) page_rows: usize,
     }
+
+    type OnPut = Box<dyn FnMut(&Value)>;
 
     impl InMemory {
         pub(in crate::map) fn new() -> Self {
             Self {
                 page_rows: 2_000,
+                part_bytes: 8 << 20,
                 ..Self::default()
             }
         }
 
+        /// Puts a file in the list of the chosen ones, or changes its state there.
+        pub(in crate::map) fn set_upload(&self, path: &str, state: &str) {
+            let key = self.model.borrow().key(path);
+            self.uploads.borrow_mut().entry(key).or_default().0 = state.into();
+        }
+
+        pub(in crate::map) fn on_put(&self, then: impl FnMut(&Value) + 'static) {
+            *self.on_put.borrow_mut() = Some(Box::new(then));
+        }
+
+        pub(in crate::map) fn copy(&self, path: &str) -> Vec<u8> {
+            self.copies.borrow()[&self.model.borrow().key(path)].clone()
+        }
+
+        /// The rules of `home.put` as `docs/daemon-protocol.md` states them.
+        fn take(&self, call: &Value) -> Result<Value, ToolError> {
+            use base64::Engine as _;
+            use sha2::Digest;
+            let sha = |bytes: &[u8]| -> String {
+                let digest = sha2::Sha256::digest(bytes);
+                digest.iter().map(|byte| format!("{byte:02x}")).collect()
+            };
+            let refused = |text: &str| {
+                Err(ToolError {
+                    code: "UPLOAD_REFUSED".into(),
+                    message: text.into(),
+                })
+            };
+            let key = call["key"].as_str().unwrap().to_owned();
+            let (hash, size) = (call["sha256"].as_str().unwrap(), call["size"].as_u64());
+            let stored = self.model.borrow().stored();
+            let Some(row) = stored.rows.iter().find(|row| row.key == key) else {
+                return refused("not_mapped: no such file");
+            };
+            let mut uploads = self.uploads.borrow_mut();
+            let Some(upload) = uploads.get_mut(&key) else {
+                return refused("not_chosen: no choice");
+            };
+            if row.size != size || row.mtime.as_deref() != call["mtime"].as_str() {
+                return refused("changed: another size or time");
+            }
+            let mut copies = self.copies.borrow_mut();
+            let mut unfinished = self.unfinished.borrow_mut();
+            let whole = if let Some(data) = call["data"].as_str() {
+                let data = base64::engine::general_purpose::STANDARD.decode(data);
+                let data = data.unwrap();
+                assert!(!data.is_empty() && data.len() <= self.part_bytes);
+                let held = unfinished.entry(key.clone()).or_default();
+                let offset = call["offset"].as_u64().unwrap() as usize;
+                if offset == 0 {
+                    held.clear();
+                }
+                if held.len() != offset {
+                    return refused("out_of_order: another number of bytes is there");
+                }
+                held.extend(data);
+                assert!(held.len() as u64 <= size.unwrap());
+                (held.len() as u64 == size.unwrap()).then(|| held.clone())
+            } else {
+                assert!(call.get("offset").is_none());
+                let same = copies.values().find(|copy| sha(copy) == hash).cloned();
+                same.or_else(|| (size == Some(0)).then(Vec::new))
+            };
+            let received = match &whole {
+                Some(whole) => whole.len(),
+                None if call.get("data").is_none() => 0,
+                None => unfinished[&key].len(),
+            };
+            let held = whole.is_some();
+            if let Some(whole) = whole {
+                if sha(&whole) != hash {
+                    return refused("hash_mismatch: other bytes");
+                }
+                copies.insert(key.clone(), whole);
+                *upload = ("kept".into(), Some(hash.to_owned()));
+            }
+            Ok(json!({"key": key, "held": held, "received": received,
+                      "part_bytes": self.part_bytes}))
+        }
+
         pub(in crate::map) fn bodies(&self) -> Vec<Value> {
-            let all = [&self.lists, &self.applies, &self.chooses];
+            let all = [&self.lists, &self.applies, &self.chooses, &self.puts];
             all.iter().flat_map(|sent| sent.borrow().clone()).collect()
         }
     }
@@ -475,6 +586,37 @@ pub(super) mod tests {
             self.chooses.borrow_mut().push(arguments);
             Ok(json!({"choices": [], "more": false}))
         }
+
+        /// Pages over all rows, as the backend does, so one can hold no chosen file.
+        async fn chosen(&self, cursor: Option<String>) -> Result<Value, ToolError> {
+            let from: usize = cursor.map_or(0, |cursor| cursor.parse().unwrap());
+            let stored = self.model.borrow().stored();
+            let uploads = self.uploads.borrow();
+            let page = stored.rows.iter().skip(from).take(self.page_rows);
+            let rows = page.filter_map(|row| {
+                let (upload, hash) = uploads.get(&row.key).filter(|_| row.present)?;
+                Some(json!({"_key": row.key, "kind": "file", "name": row.name,
+                            "upload": upload, "content_hash": hash}))
+            });
+            let after = from + self.page_rows;
+            let next = (after < stored.rows.len()).then(|| after.to_string());
+            Ok(
+                json!({"revision": stored.revision, "rows": rows.collect::<Vec<_>>(),
+                      "next": next, "limits": {"batch_ops": BATCH_OPS, "list_limit": 2000}}),
+            )
+        }
+
+        async fn put(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.puts.borrow_mut().push(arguments.clone());
+            if let Some(Some(error)) = self.answers.borrow_mut().pop_front() {
+                return Err(error);
+            }
+            let answer = self.take(&arguments)?;
+            if let Some(then) = self.on_put.borrow_mut().as_mut() {
+                then(&arguments);
+            }
+            Ok(answer)
+        }
     }
 
     /// Walks a tree that a test made, with no git configuration of the machine.
@@ -491,7 +633,11 @@ pub(super) mod tests {
         allow_large_removal: false,
     };
 
-    async fn map_with(backend: &InMemory, root: &Path, settings: &Settings) -> Summary {
+    pub(in crate::map) async fn map_with(
+        backend: &InMemory,
+        root: &Path,
+        settings: &Settings,
+    ) -> Summary {
         let walk = walk(root, settings);
         run(backend, &walk, settings, REAL).await.unwrap()
     }
@@ -590,6 +736,12 @@ pub(super) mod tests {
             }
             async fn choose(&self, _: Value) -> Result<Value, ToolError> {
                 unreachable!("a map run chooses nothing")
+            }
+            async fn chosen(&self, _: Option<String>) -> Result<Value, ToolError> {
+                unreachable!("a map run asks for no chosen file")
+            }
+            async fn put(&self, _: Value) -> Result<Value, ToolError> {
+                unreachable!("a map run sends no file")
             }
             async fn apply(&self, _: Value) -> Result<Value, ToolError> {
                 unreachable!("nothing is sent after a refused read")

@@ -9,8 +9,10 @@
 use std::path::{Path, PathBuf};
 
 use super::diff::Kept;
+use super::open::NotOpened;
 use super::run::{Summary, Walked};
 use super::settings::Settings;
+use super::upload::UploadSummary;
 use super::walk::{Kind, Notice, NoticeKind, Walk, Why};
 
 /// Where the settings came from.
@@ -204,7 +206,8 @@ pub fn folders(settings: &Settings, walk: &Walk, terminal: bool) -> Vec<String> 
     ));
     lines.push(
         "With each name the map holds size, times and the two numbers by which the disk knows \
-         the file. What is in a file is never sent."
+         the file. `hades-viewer map` never sends what is in a file. `hades-viewer map upload` \
+         sends the files that you chose."
             .into(),
     );
     lines
@@ -254,6 +257,47 @@ pub fn compared(summary: &Summary) -> Vec<String> {
     lines.push(
         "This was a dry run. Nothing was sent, and no run changes a file on this computer.".into(),
     );
+    lines
+}
+
+/// What the person has to know of an upload beside its numbers. A file that the
+/// settings withheld is counted and not named, because its name can be private now.
+pub fn uploaded(summary: &UploadSummary) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(would) = &summary.would_send {
+        lines.push(format!(
+            "A run would send at most {} ({} bytes). Files that are not on the map yet are \
+             not counted.",
+            count(would.files, "chosen file"),
+            would.bytes
+        ));
+        return lines;
+    }
+    for (why, path) in &summary.notes {
+        let why = match why {
+            NotOpened::Changed => "it changed while the run went on, and the next run sends it",
+            NotOpened::Unreadable => "it cannot be read",
+            NotOpened::Withheld => continue,
+        };
+        lines.push(format!("Not sent: {}: {why}.", plain(path)));
+    }
+    let more = (summary.changed + summary.unreadable).saturating_sub(summary.notes.len() as u64);
+    if more > 0 {
+        lines.push(format!("Not sent for the same reasons: {more} more."));
+    }
+    if summary.not_here > 0 {
+        lines.push(format!(
+            "Not sent: {} that this run did not find on the disk.",
+            count(summary.not_here, "chosen file")
+        ));
+    }
+    if summary.withheld > 0 {
+        lines.push(format!(
+            "Not sent: {} that your settings came to keep on this computer while the run went \
+             on. Run `hades-viewer map` to take their names off the map.",
+            count(summary.withheld, "chosen file")
+        ));
+    }
     lines
 }
 
@@ -309,6 +353,26 @@ pub fn without_private(message: &str, roots: &[&Path], settings: &Settings) -> S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_upload_names_what_it_left_and_no_file_that_was_withheld() {
+        let mut summary = UploadSummary {
+            changed: 2,
+            not_here: 1,
+            withheld: 1,
+            notes: vec![(NotOpened::Changed, "a/x\u{1b}[2J.md".into())],
+            ..UploadSummary::default()
+        };
+        let lines = uploaded(&summary);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[0].starts_with("Not sent: a/x\\u{1b}[2J.md: it changed"));
+        assert!(lines[1].contains("1 more"));
+        assert!(lines[2].contains("1 chosen file that this run did not find"));
+        assert!(lines[3].contains("your settings"));
+        assert!(uploaded(&UploadSummary::default()).is_empty());
+        summary.would_send = Some(super::super::upload::WouldSend { files: 2, bytes: 9 });
+        assert!(uploaded(&summary)[0].contains("at most 2 chosen files (9 bytes)"));
+    }
+
     use super::super::run::Ops;
     use super::super::testing::put;
     use super::super::walk::walk_for_tests;
@@ -354,7 +418,8 @@ mod tests {
                 "  private  Documents/letters  nothing, not even its name",
                 "  And the names of 1 file beside these folders.",
                 "With each name the map holds size, times and the two numbers by which the disk \
-                 knows the file. What is in a file is never sent.",
+                 knows the file. `hades-viewer map` never sends what is in a file. \
+                 `hades-viewer map upload` sends the files that you chose.",
             ]
         );
         // A file or a log gets no private name.

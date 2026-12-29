@@ -1,18 +1,22 @@
 //! The home folder mapper (g13 step 1): a mode of the front end that turns the
-//! user's home folder into map entries.
+//! user's home folder into map entries, and sends the files that the person chose
+//! (g13 step 2).
 //!
-//! Only names, sizes, times, device and inode numbers leave this module. No
-//! file is opened for its content but the ignore files, the settings file and
-//! git's configuration files, because those decide what leaves the machine.
+//! A map pass sends names, sizes, times, device and inode numbers. It opens no
+//! file for its content but the ignore files, the settings file and git's
+//! configuration files, because those decide what leaves the machine. Only
+//! `upload.rs` sends what is in a file, and only through the gate of `open.rs`.
 
 mod choose;
 mod diff;
 #[cfg(test)]
 mod model;
+mod open;
 mod report;
 mod rules;
 mod run;
 mod settings;
+mod upload;
 mod walk;
 mod wire;
 
@@ -30,7 +34,7 @@ use settings::{Settings, load_settings};
 
 /// The options of `hades-viewer map`. None of them takes a token or a key.
 ///
-/// They are global, so that each stands before or after `choose` (g13 step 2).
+/// They are global, so that each stands before or after a task (g13 step 2).
 /// Clap takes no option that is global and required, so [`command`] asks for the
 /// two that are needed.
 #[derive(clap::Args)]
@@ -64,7 +68,7 @@ pub struct MapArgs {
     /// Show what a run would send, and change nothing. It still reads the
     /// stored map.
     #[arg(long, global = true)]
-    dry_run: bool,
+    pub dry_run: bool,
     /// Go on when the run takes more than half of the stored map off it.
     #[arg(long, global = true)]
     allow_large_removal: bool,
@@ -73,6 +77,12 @@ pub struct MapArgs {
 /// What `map` does in place of one pass over the home folder.
 #[derive(clap::Subcommand)]
 enum Task {
+    /// Bring the map in step, and send the chosen files that the backend does not
+    /// hold yet.
+    ///
+    /// The settings file is read again before each file, so a folder that became
+    /// private is not sent. With --dry-run no file is opened.
+    Upload,
     /// Choose folders and files of the map to be read, or list the choices.
     ///
     /// It sends no file. A path goes to the endpoint as the key of its row, and
@@ -107,7 +117,7 @@ pub async fn command(args: MapArgs, home: Option<&OsStr>) -> anyhow::Result<()> 
     // private folder, or a folder with a name that is made for a terminal.
     let safe = |text: &str| report::without_private(text, &[&root, &real], &settings);
     let told = match &args.task {
-        None => mapped(&args, &source, &settings, &root, &safe).await,
+        None | Some(Task::Upload) => mapped(&args, &source, &settings, home, &root, &safe).await,
         Some(Task::Choose(asked)) => chosen(&args, asked, &settings, &root).await,
     };
     told.map_err(|error| anyhow::anyhow!(report::plain(&safe(&format!("{error:#}")))))
@@ -183,6 +193,7 @@ async fn mapped(
     args: &MapArgs,
     source: &Source,
     settings: &Settings,
+    home: Option<&OsStr>,
     root: &Path,
     safe: &dyn Fn(&str) -> String,
 ) -> anyhow::Result<()> {
@@ -210,8 +221,40 @@ async fn mapped(
     for line in report::compared(&summary) {
         eprintln!("{line}");
     }
+    if args.task.is_none() {
+        println!("{}", serde_json::to_string(&summary)?);
+        return Ok(());
+    }
+    let now = || settings_now(args.settings.as_deref(), home, source);
+    let summary = upload::upload(&client, root, &walk, &now, summary).await?;
+    for line in report::uploaded(&summary) {
+        eprintln!("{}", safe(&line));
+    }
     println!("{}", serde_json::to_string(&summary)?);
+    anyhow::ensure!(
+        summary.left() == 0,
+        "the run finished, and {} of the chosen files were not sent",
+        summary.left()
+    );
     Ok(())
+}
+
+/// The settings as they are now, for a run that began with those from `began`.
+///
+/// A file that is gone now can be one that is being replaced, and "no file" would
+/// send with nothing private. So that stops the run, where at its start it is a
+/// first run.
+fn settings_now(
+    flag: Option<&Path>,
+    home: Option<&OsStr>,
+    began: &Source,
+) -> anyhow::Result<Settings> {
+    let (source, settings) = find_settings(flag, home)?;
+    anyhow::ensure!(
+        !matches!((began, &source), (Source::Read(_), Source::Absent(_))),
+        "the settings file went away while the run went on"
+    );
+    Ok(settings)
 }
 
 /// The path from `/` that a person's path stands for, with its links followed as
@@ -485,6 +528,30 @@ mod tests {
         assert!(find_settings(None, home).is_err());
         assert!(find_settings(None, None).is_err());
         assert!(find_settings(None, Some(OsStr::new(""))).is_err());
+    }
+
+    #[test]
+    fn a_settings_file_that_goes_away_during_a_run_stops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Some(dir.path().as_os_str());
+        let (absent, _) = find_settings(None, home).unwrap();
+        assert!(settings_now(None, home, &absent).is_ok());
+
+        testing::put(dir.path(), ".config/hades/map.yaml", "private: [diary]\n");
+        // One that is written while the run goes on counts from then on.
+        let now = settings_now(None, home, &absent).unwrap();
+        assert_eq!(now.private, ["diary"]);
+        let (read, _) = find_settings(None, home).unwrap();
+        testing::put(dir.path(), ".config/hades/map.yaml", "private: [letters]\n");
+        assert_eq!(
+            settings_now(None, home, &read).unwrap().private,
+            ["letters"]
+        );
+        // Half written, and then gone.
+        testing::put(dir.path(), ".config/hades/map.yaml", "");
+        assert!(settings_now(None, home, &read).is_err());
+        std::fs::remove_file(dir.path().join(".config/hades/map.yaml")).unwrap();
+        assert!(settings_now(None, home, &read).is_err());
     }
 
     /// Whoever can write the folder can take the settings file away, and "no file"

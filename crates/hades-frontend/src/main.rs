@@ -43,7 +43,7 @@ enum Command {
     Serve(ServeArgs),
     /// Map the home folder into the user's own database over MCP. It sends
     /// names, sizes and times, and no file content. `map choose` names what is
-    /// to be read.
+    /// to be read, and `map upload` sends the files of it.
     Map(map::MapArgs),
 }
 
@@ -229,12 +229,16 @@ mod map_tests {
             format!("hades-viewer map choose {FLAGS} a --exclude"),
             format!("hades-viewer map choose a {FLAGS}"),
             format!("hades-viewer map choose {FLAGS}"),
+            format!("hades-viewer map {FLAGS} --dry-run upload"),
+            format!("hades-viewer map upload --dry-run {FLAGS} --allow-large-removal"),
         ] {
             let cli = parse(&line).unwrap_or_else(|error| panic!("{line}: {error}"));
             let super::Command::Map(args) = cli.command else {
                 panic!("not a map command")
             };
             assert_eq!(args.named(), ["https://e/mcp", "id", "r", "s"], "{line}");
+            // Lost on the way, a dry run would be a real one.
+            assert_eq!(args.dry_run, line.contains("--dry-run"), "{line}");
         }
     }
 

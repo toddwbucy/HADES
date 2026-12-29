@@ -668,15 +668,24 @@ impl OpenHome {
     /// Remove the copy under `key`, and say whether there was one. A link there
     /// is removed itself, and never what it points to.
     ///
+    /// An unfinished upload of the same file goes too. Its folder can have become
+    /// private after a part was sent, and that part must not stay.
+    ///
     /// The folder is not flushed: a copy that a power loss brings back is one
     /// that the next sweep removes again.
     pub fn remove(&self, key: &MapKey) -> Result<bool, Refusal> {
         let held = self.held()?;
-        let old = self.counted_at(key.as_str())?;
+        let unfinished = key.unfinished();
+        let (old, part) = (
+            self.counted_at(key.as_str())?,
+            self.counted_at(&unfinished)?,
+        );
         let removed = self
             .unlink(key.as_str())
             .map_err(|error| self.failed("removing a copy", error))?;
-        self.remember(held.without(old));
+        self.unlink(&unfinished)
+            .map_err(|error| self.failed("removing an unfinished upload", error))?;
+        self.remember(held.without(old).without(part));
         Ok(removed)
     }
 
@@ -1440,6 +1449,30 @@ mod tests {
             home.write_part(&key(KEY), 8_000, &whole[8_000..], 16_000, &hash),
             Ok(Progress::Kept)
         );
+    }
+
+    /// The file's folder became private while its parts were sent. The next map run
+    /// takes the row off, and what arrived goes with it.
+    #[test]
+    fn removing_a_copy_takes_its_unfinished_upload_too() {
+        let (_dir, files, home) = opened(FileLimits {
+            max_user: 16_000,
+            ..LIMITS
+        });
+        let hash = sha(&[7; 16_000]);
+        home.write_part(&key(KEY), 0, &[7; 8_000], 16_000, &hash)
+            .unwrap();
+        assert_eq!(home.remove(&key(KEY)), Ok(false), "there was no copy");
+        assert!(names(&files.home()).is_empty());
+        // Its room is free again.
+        assert_eq!(send(&home, OTHER, &[1; 16_000]), Ok(Progress::Kept));
+
+        home.remove(&key(OTHER)).unwrap();
+        send(&home, KEY, b"old").unwrap();
+        home.write_part(&key(KEY), 0, &[7; 8_000], 16_000, &hash)
+            .unwrap();
+        assert_eq!(home.remove(&key(KEY)), Ok(true));
+        assert!(names(&files.home()).is_empty());
     }
 
     #[test]
