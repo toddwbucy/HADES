@@ -428,8 +428,16 @@ whose reading was still there. The command sends the keys of the rows and the wo
 
 `taken_back.readings` is the number of files whose content the backend had read, and
 `taken_back.links_cut` the number of links that a person or an agent had made to them.
-Those links stay and end at nothing. `readings_left` is true when the backend could not
+Those links stay, with their notes. Their end at the file gets a key without a name and
+leads to nothing. Workspaces and guided readings lose the name in the same way. **What you
+or an agent wrote yourselves can still name the file or quote it**, for example the text of
+a link, a note or a node. HADES cannot know that, so look there yourself. `readings_left` is true when the backend could not
 remove everything yet, for example because it was reading. It goes on by itself.
+
+A slip in the settings can take back a lot. A dry run says how many files that were read
+would lose their text (`would_take_back`). A real run says it before it sends, when it is
+100 files or more, or most of what was read. It does not stop for that: private always
+wins.
 
 What was read of a file stays when the file was only deleted, or is not chosen any
 more. An ignore rule, and a hidden folder that you take off `open`, take names off the
@@ -659,6 +667,11 @@ In a dry run `would_read` stands in place of `read`, with the backend's counts. 
 code is 0 only when every chosen file was sent and read. Files that failed are named on
 stderr too, up to 20.
 
+A file that could not be read is named again by each `map ingest`, and the exit code stays
+1. It is tried again when it changes, or with `--again`. A file that failed because a
+service was away is tried again by the next run. The reason `stopped` means that the
+reading process ended at this file, for example for lack of memory.
+
 ```bash
 hades-viewer map forget                # list, and remove nothing
 hades-viewer map forget --yes          # remove what was listed
@@ -675,7 +688,7 @@ run saw.
 | Option | What it does |
 |---|---|
 | `--yes` | remove, in place of listing |
-| `--with-links` | also remove what a person or an agent has made a link to. Without it such a file is listed and stays. The links are kept, and end at nothing |
+| `--with-links` | also remove what a person or an agent has made a link to. Without it such a file is listed and stays. The links are kept and lead to nothing, and the name of a gone file goes out of them |
 | `--not-chosen` | also take the files that are still there and that no choice covers any more |
 
 A chosen file that is there is never touched. Only your own login can read and forget. An

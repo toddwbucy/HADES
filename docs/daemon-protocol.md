@@ -1247,7 +1247,14 @@ What follows from an op:
   keeps what was read. The daemon cannot tell a deleted file from one that was made
   private, so the caller says it.
 - A link that a person or an agent made to such a reading does not hold it back. The
-  link stays, ends at nothing, and is counted.
+  link stays with its other end, its note and its time, and is counted. A key of a code
+  row or a symbol holds readable parts of the file's path, so that end gets a new key,
+  `removed_` with 32 random hex characters, which leads to nothing. Several links to one
+  row keep one common end. The same is done in workspaces, their proposals and their
+  history, and in saved guided readings. An event that was changed for it has
+  `names_removed: true`, and the hashes of its log are made again from there, so a hash
+  noted before then no longer matches. What somebody wrote in free text, for example in
+  a note, can still name the file: the daemon cannot know that.
 
 A batch with a reason has `withheld` in its reply:
 
@@ -1261,6 +1268,8 @@ that were on the map until now. `readings` counts the files whose reading is out
 or a read of the user's files runs, the batch stands and the reply also has
 `"readings_left": true`. The rest has its mark in the database. It is removed at the
 end of that read, at the start of the next one, and by the tries for `copies_left`.
+Those tries also remove what a cut off first read had stored of a file that is gone
+since, once no read runs.
 
 ```json
 {"revision": 4, "applied": {"add": 1, "move": 1, "change": 1, "gone": 1, "back": 1}, "unchanged": 0}
@@ -1538,6 +1547,21 @@ reasons:
 | `needs_bytes` | the backend holds no copy of the file as the map has it. An upload brings it |
 | `current`     | it is read already |
 
+A file that could not be read is tried again when its bytes change, when `files` names
+it, or when `older_than` is later than the failure. Until then it counts under
+`cannot_read` and not under what waits, so it holds up neither its project nor another
+file, and each read names it under `failed`. When the cause was a service or a database
+that was away, or the time ran out, nothing is noted and the next read tries again. When
+the cause is in doubt, it is tried again after a day.
+
+The `reason` `stopped` means that the reading process itself ended while it was at this
+file, for example for lack of memory. When it was at several files at once, the next
+read takes each of them alone, and only the one that ends it again is named.
+
+The job row of a read holds no text of its process, because such a text can name a file.
+`detail` has the exit status and fixed sentences. The daemon's log has the job, the exit
+code and the signal, and no more.
+
 A read without `files` first removes the copies of files that are no longer chosen.
 What was read from them stays.
 
@@ -1554,8 +1578,9 @@ When a read is cut off, or a file changes meanwhile:
 
 | What happens | What is left | What the next read does |
 | --- | --- | --- |
-| The job dies during a document | The old reading, or the new one without its hash. The store is one transaction | Reads it, or records it by its hash with nothing embedded |
-| The job dies during a code project | Whole files. No file of it is marked as read | Runs the project again. Unchanged files are skipped by hash |
+| The job dies by itself at one file, for example for lack of memory | The old reading, and a mark at the file | Names the file with the reason `stopped`, and reads the others |
+| The job is stopped during a document | The old reading, or the new one without its hash. The store is one transaction | Reads it, or records it by its hash with nothing embedded |
+| The job is stopped during a code project | Whole files. No file of it is marked as read | Runs the project again. Unchanged files are skipped by hash |
 | The daemon dies | The job runs on under its lock, or dies with it. Its row says `running` | Closes the row and removes the job's names for the copies |
 | A new upload during the read | The job goes on with the old bytes, and the state is `drifted` | Reads the new bytes |
 | The file is edited at home and not mapped yet | `current`, for the bytes that the map knows | The next map run makes it `drifted` |
@@ -1597,8 +1622,8 @@ touched, and no param names a file.
 
 `why` is `gone` or `not_chosen`. `links` counts the links that somebody made to the
 reading or to a part of it, by collection. Without `with_links` such a reading stays.
-The links themselves are never removed, and point at nothing once their reading is
-gone. One call handles at most 50 readings and starts none after 30 seconds. `next` is
+The links themselves are never removed. Once their reading is gone they lead to
+nothing, and for a gone file that end loses its name, as for a `gone` op with a reason. One call handles at most 50 readings and starts none after 30 seconds. `next` is
 set while more may follow, also after fewer than 50.
 
 With its reading, a gone file leaves the map, and so does each gone folder that then
@@ -1613,7 +1638,7 @@ holds nothing. That raises the map's `revision`. A present file stays with the s
 | `home_folders`        | each folder, and the home folder itself under the key `root` |
 | `home_files`          | each file, links included |
 | `home_contains_edges` | each folder or file, under the same key: the edge from its folder to it |
-| `home_reading_edges`  | each file that was read, under the key of its row: the edge from it to its row in `documents` or `codebase_files`, with `hash`, `read_at` and `job` |
+| `home_reading_edges`  | each file that was read, under the key of its row: the edge from it to its row in `documents` or `codebase_files`, with `hash`, `read_at` and `job`, and `failed`, `trying` or `lost` after a read that did not go well |
 | `home_choices`        | each choice, under the key `<node>-<rule>`, with `node`, `rule`, `patterns`, `set_at` and `set_by` |
 
 The fields of a folder or file row:

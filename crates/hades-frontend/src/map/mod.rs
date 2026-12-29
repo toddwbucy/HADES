@@ -272,6 +272,7 @@ async fn mapped(
     let asked = run::Asked {
         dry_run: args.dry_run,
         allow_large_removal: args.allow_large_removal,
+        tell: Some(|line| eprintln!("{line}")),
     };
     let summary = run::run(&client, &walk, settings, asked).await?;
     for line in report::kept(&summary) {

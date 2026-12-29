@@ -26,7 +26,12 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   still what is on the disk. At most 20,000 files are read in one job and one job
   runs for each user. A read of named files reads those alone. Code is read as text: no
   build, no language server and no program of the project is started. A read that was
-  cut off is finished by the next one. New error code: `READ_REFUSED`.
+  cut off is finished by the next one. A file that cannot be read, or at which the
+  process ended, is named by each read and holds up no other. New error code:
+  `READ_REFUSED`.
+- A code file with more than 1,000 levels of nesting is stored as text and not parsed, in
+  every code ingest (g13 step 3). Until now a few kilobytes of parentheses could end the
+  whole process with a stack overflow. Files are parsed on a thread with a larger stack.
 - `home_ingest` and `home_forget`, two MCP tools and daemon commands (g13 step 3). The
   first starts a read of the chosen files, all of them or 1 to 20 by key, and counts
   them with `dry_run`. The second removes what was read from files that are gone or not
@@ -56,8 +61,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - `hades-viewer map` takes back what was read of a folder that the settings make private
   or closed now (g13 step 3). It sends the keys of the rows with that reason, and the
   backend removes their names, copies, text, chunks, vectors, symbols, edges and
-  pictures. A link that somebody made to such a reading stays and ends at nothing, and
-  the run says how many. A file that was only deleted keeps its reading. `gone` in
+  pictures. A link that somebody made to such a reading stays, its end gets a key without
+  the file's name, and the run says how many. Workspaces and guided readings lose the
+  name too. A dry run says how many files would lose their text, and a real run says it
+  first when they are many. A file that was only deleted keeps its reading. `gone` in
   `home.apply` has the optional field `reason`, and the reply `withheld` and
   `readings_left`. See `docs/daemon-protocol.md`.
 - Choosing what is read from the home folder, and taking the chosen files (g13 step

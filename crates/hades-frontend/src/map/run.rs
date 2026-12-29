@@ -35,6 +35,15 @@ fn is_large_removal(gone: u64, present: u64, empty: bool) -> bool {
     (gone > SMALL_REMOVAL && gone > present / 2) || (empty && gone > 0)
 }
 
+/// Whether the settings take back so much that it can be a slip in them: more than half
+/// of the files that were read, or this many.
+///
+/// The person is told, and the run goes on: privacy wins over a question.
+fn is_large_taking_back(files: u64, read: u64) -> bool {
+    const MANY: u64 = 100;
+    files >= MANY || is_large_removal(files, read, false)
+}
+
 /// What the person is told then, after "it would".
 fn large_removal(gone: u64, present: u64, by_settings: u64) -> String {
     let others = match by_settings {
@@ -127,6 +136,10 @@ pub struct Summary {
     /// too much off the map.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub would_stop: Option<bool>,
+    /// Only in a dry run: how many files that the backend has read would lose what was
+    /// read of them, because the settings make them private or closed now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub would_take_back: Option<u64>,
     /// Why it would, for the person's screen.
     #[serde(skip)]
     pub stop_text: String,
@@ -271,6 +284,8 @@ pub struct Asked {
     pub dry_run: bool,
     /// Go on when it takes much of the map away.
     pub allow_large_removal: bool,
+    /// Gets a line for the person before something is sent.
+    pub tell: Option<fn(&str)>,
 }
 
 /// Brings the stored map in step with `walk`.
@@ -358,6 +373,7 @@ async fn passes<B: MapBackend>(
         summary.gone_and_read = plan.gone_and_read;
         if asked.dry_run {
             summary.would_stop = Some(stops);
+            summary.would_take_back = Some(plan.taken_back);
             summary.stop_text = stop_text;
             summary.would_send = Some(ops);
             summary.stored = present;
@@ -369,6 +385,16 @@ async fn passes<B: MapBackend>(
             "this run stopped before it sent these changes, because it would {stop_text}. Add \
              --dry-run to look first"
         );
+        let read = stored.rows.iter().filter(|row| row.is_read()).count() as u64;
+        if let Some(tell) = asked.tell
+            && is_large_taking_back(plan.taken_back, read)
+        {
+            tell(&format!(
+                "Your settings make {} of the {read} files that the backend has read private or \
+                 closed now. It removes what it had read of them.",
+                plan.taken_back
+            ));
+        }
         match send(backend, &stored, &plan.ops, present, summary).await? {
             Outcome::Applied { revision, present } => {
                 summary.revision = revision;
@@ -834,10 +860,12 @@ pub(super) mod tests {
     const REAL: Asked = Asked {
         dry_run: false,
         allow_large_removal: false,
+        tell: None,
     };
     const DRY: Asked = Asked {
         dry_run: true,
         allow_large_removal: false,
+        tell: None,
     };
 
     pub(in crate::map) async fn map_with(
@@ -1346,6 +1374,55 @@ pub(super) mod tests {
         assert_eq!(dry.unwrap().gone_and_read, 2);
         assert_eq!(map_with(&backend, root, &settings).await.gone_and_read, 2);
         assert_eq!(map_with(&backend, root, &settings).await.gone_and_read, 2);
+    }
+
+    /// A slip in the settings takes text out of the graph. A dry run says how much, and a
+    /// real one says it before it sends, and goes on.
+    #[tokio::test]
+    async fn what_the_settings_would_take_back_is_told_first() {
+        thread_local! {
+            static TOLD: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) };
+        }
+        let tell: fn(&str) = |line| TOLD.with_borrow_mut(|told| told.push(line.into()));
+        let real = Asked {
+            tell: Some(tell),
+            ..REAL
+        };
+        for (closed, large) in [(2, false), (6, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let backend = InMemory::new();
+            let place = |n: usize| match n < closed {
+                true => format!("Taxes/{n}.md"),
+                false => format!("Notes/{n}.md"),
+            };
+            for n in 0..10 {
+                put(root, &place(n), "");
+            }
+            put(root, "Taxes/never read.md", "");
+            map(&backend, root).await;
+            for n in 0..10 {
+                backend.model.borrow_mut().set_read(&place(n));
+            }
+            let settings = Settings {
+                private: vec!["Taxes".into()],
+                ..Settings::default()
+            };
+            let now = walk(root, &settings);
+            let dry = run(&backend, &now, &settings, DRY).await.unwrap();
+            assert_eq!(dry.would_take_back, Some(closed as u64));
+            assert!(TOLD.with_borrow(Vec::is_empty));
+            let done = run(&backend, &now, &settings, real).await.unwrap();
+            assert_eq!(done.would_take_back, None);
+            assert!(done.sent.ops.gone > 0);
+            let told = TOLD.take();
+            assert_eq!(told.len(), usize::from(large), "{told:?}");
+            assert!(
+                told.iter()
+                    .all(|line| line.contains("make 6 of the 10 files"))
+            );
+        }
+        assert!(is_large_taking_back(100, 100_000) && !is_large_taking_back(99, 100_000));
     }
 
     /// Two batches, and the numbers of both are told (g13 step 3).

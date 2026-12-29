@@ -652,7 +652,11 @@ Ingest owns the code collections (`codebase_files`, `codebase_symbols`,
   `hash` (of the bytes that were read, `null` while a reading is being stored),
   `read_at`, `job`, `root` (the key of the code root, code only), `old` (ids of
   readings that this one replaced and that are not removed yet) and `next` (the
-  id that a read is about to store). Such a document has the file's key as its own
+  id that a read is about to store). After a read that did not go well it also holds
+  `failed` (`hash`, `reason`, `detail`, `at` and `doubt`: these bytes are not tried
+  again by themselves), `trying` (`hash` and `job`, set before a file is parsed) or
+  `lost` (a read ended while it was at this file and others). A reading that is stored
+  clears all three. Such a document has the file's key as its own
   and `source: "home_map"`. Such a code file has a **folder key** as its
   `ingest_root`, not a path, and the file's key as `home_file`. So
   `hades codebase drift` does not apply to it: the state of the row in

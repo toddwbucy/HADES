@@ -234,7 +234,7 @@ pub fn kept(summary: &Summary) -> Vec<String> {
         let links = match taken.links_cut {
             0 => String::new(),
             cut => format!(
-                " {} that a person or an agent had made to it now ends at nothing.",
+                " {} that a person or an agent had made to it now leads to nothing.",
                 count(cut, "link")
             ),
         };
@@ -288,6 +288,13 @@ pub fn compared(summary: &Summary) -> Vec<String> {
             "A run would first open {} here, new and of the size of a missing one that the \
              backend has read. One with the same bytes is moved or returned, and not new and gone.",
             count(summary.hashed.files, "file")
+        ));
+    }
+    if let Some(files) = summary.would_take_back.filter(|files| *files > 0) {
+        lines.push(format!(
+            "A run would remove what the backend has read of {}, because your settings make them \
+             private or closed now.",
+            count(files, "file")
         ));
     }
     if summary.would_stop == Some(true) {
@@ -382,7 +389,7 @@ pub fn forgotten(told: &Forgotten) -> Vec<String> {
     if told.kept_for_links > 0 {
         lines.push(format!(
             "What was read of {} stays, because a person or an agent made a link to it. Add \
-             --with-links to remove that too. The links then end at nothing.",
+             --with-links to remove that too. The links then lead to nothing.",
             count(told.kept_for_links, "file")
         ));
     }
@@ -588,7 +595,7 @@ mod tests {
         let lines = kept(&summary);
         assert!(
             lines[0]
-                .ends_with("1 link that a person or an agent had made to it now ends at nothing.")
+                .ends_with("1 link that a person or an agent had made to it now leads to nothing.")
         );
         assert!(lines[1].starts_with("The backend could not yet remove"));
     }
@@ -794,6 +801,15 @@ mod tests {
         assert!(lines[6].contains("--allow-large-removal"), "{}", lines[6]);
         summary.would_stop = Some(false);
         assert_eq!(compared(&summary).len(), 7);
+        summary.would_take_back = Some(0);
+        assert_eq!(compared(&summary).len(), 7);
+        summary.would_take_back = Some(12);
+        let lines = compared(&summary);
+        assert!(
+            lines[6].contains("read of 12 files, because your settings"),
+            "{}",
+            lines[6]
+        );
         // A real run has its summary and no such list.
         assert!(compared(&Summary::default()).is_empty());
     }

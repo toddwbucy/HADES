@@ -622,7 +622,9 @@ this limits the daemon's Unix socket or the `hades` CLI, whose caller is on the 
 the ingest process, and starts no build tool, no language server and no git. A project
 that a user uploads can therefore not run a build script or a plugin on the host. The
 links between files are those that the parsers find, which is less than a language
-server finds.
+server finds. A file that ends the process, for example for lack of memory, is named by
+the next read, which goes on with the others. The daemon's log then has the job, the exit
+code and the signal, and no text of the process, because that can hold names.
 
 **What is kept and what is not.** The copies are in no database, so a backup of the
 databases does not hold them. HADES does not remove a user's folder when the user's
