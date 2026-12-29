@@ -4,7 +4,7 @@
 use std::fs;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -1502,18 +1502,8 @@ async fn a_choice_taken_back_between_two_parts_leaves_no_copy() {
             upload_refusal(home::put(&pool, part(&files, 10, whole, 5, 10)).await),
             format!("not_chosen: no choice covers file {}", key(10))
         );
-        // The part is young, so the first sweep leaves it for its upload.
-        let unfinished = format!("{}.part", key(10));
-        assert_eq!(sweep(&pool, &files).await, 0);
-        assert_eq!(copies(&files), std::slice::from_ref(&unfinished));
-
-        let old = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
-        fs::File::options()
-            .write(true)
-            .open(files.home().join(&unfinished))
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        // The part is young. No choice covers its file, so the first sweep takes it.
+        assert_eq!(copies(&files), [format!("{}.part", key(10))]);
         assert_eq!(sweep(&pool, &files).await, 0);
         assert_eq!(copies(&files), [""; 0]);
     })
