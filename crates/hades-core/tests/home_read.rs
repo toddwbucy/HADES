@@ -1360,11 +1360,19 @@ async fn a_project_at_whose_links_a_read_died_is_named_and_the_others_are_read()
             );
         }
         let failed = get(&pool, READING, &key(10)).await["failed"].clone();
-        assert_eq!(failed["doubt"], false);
+        // One kill proves nothing of a single file.
+        assert_eq!(failed["doubt"], true);
+        assert!(next.failed[0].detail.contains("after a day"));
         assert_eq!(
             keys(&plan(&pool, Some(&[10]), 100).await.code[0].files),
             [10]
         );
+        let aql = format!(
+            "FOR e IN {READING} FILTER e.failed != null \
+               UPDATE e WITH {{failed: {{at: \"2020-01-01T00:00:00.000000000Z\"}}}} IN {READING}"
+        );
+        rows(&pool, &aql, json!({})).await;
+        assert_eq!(keys(&plan(&pool, None, 100).await.code[0].files), [10, 11]);
     })
     .await;
 }

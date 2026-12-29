@@ -300,8 +300,11 @@ fn judge(
 /// The reason of a file at which a read died.
 const STOPPED: &str = "stopped";
 const STOPPED_LINKING: &str = "a read ended while it made the links between the files of its \
-     project. The project is tried again when one of them has other bytes, with --again, and \
-     when a request names one";
+     project. The project is tried again after a day, when one of them has other bytes, with \
+     --again, and when a request names one";
+const STOPPED_DOUBT: &str = "two reads were ended from outside while they were at this file. It \
+     is tried again after a day, when it has other bytes, with --again, and when a request \
+     names it";
 const STOPPED_DETAIL: &str = "the read of it ended the whole job. It is tried again when it \
      has other bytes, with --again, and when a request names it";
 
@@ -1152,7 +1155,8 @@ pub async fn record(pool: &ArangoPool, reading: Reading) -> Result<Recorded, Han
 
 /// What is written of the files at which a read died. `doubt`: it did not die by itself.
 fn stopped_note(doubt: bool) -> Value {
-    json!({"reason": STOPPED, "detail": STOPPED_DETAIL, "at": now_stamp(), "doubt": doubt})
+    let detail = if doubt { STOPPED_DOUBT } else { STOPPED_DETAIL };
+    json!({"reason": STOPPED, "detail": detail, "at": now_stamp(), "doubt": doubt})
 }
 
 /// Write to the edges of the files of `filter` what `with` says, an AQL object. A field
@@ -1258,7 +1262,7 @@ fn judged(blamed: &str) -> String {
     format!(
         "({blamed}) \
            ? {{failed: MERGE(@stopped, {{hash: e.trying.hash}}, \
-               e.trying.linking == true ? {{detail: @linking}} : {{}}), trying: null, lost: null}} \
+               e.trying.linking == true ? {{detail: @linking, doubt: true}} : {{}}), trying: null, lost: null}} \
            : {{lost: e.trying.hash, trying: null}}"
     )
 }
@@ -1274,7 +1278,8 @@ pub async fn ended_from_outside(pool: &ArangoPool, job: &str) -> Result<(), Hand
 
 /// Blame the file at which the last read died. When that read was at several files, no
 /// one can tell which it was, and each is read alone now. When it made the links of a
-/// project, that is all files of the project. For whoever holds the read lock, at the
+/// project, that is all files of the project, and they are in doubt: a kill proves nothing
+/// of a single one. For whoever holds the read lock, at the
 /// start.
 pub async fn blame_the_last(pool: &ArangoPool) -> Result<(), HandlerError> {
     let found = rows(

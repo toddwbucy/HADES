@@ -674,7 +674,9 @@ stderr too, up to 20.
 A file that could not be read is named again by each `map ingest`, and the exit code stays
 1. It is tried again when it changes, or with `--again`. A file that failed because a
 service was away is tried again by the next run. The reason `stopped` means that the
-reading process ended at this file, for example for lack of memory.
+reading process ended at this file, for example for lack of memory. When it ended while
+it made the links between the files of a project, that is said, and the project is tried
+again after a day.
 
 ```bash
 hades-viewer map forget                # list, and remove nothing

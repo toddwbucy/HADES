@@ -1562,9 +1562,10 @@ the cause is in doubt, it is tried again after a day.
 
 The `reason` `stopped` means that the reading process itself ended while it was at this
 file, for example for lack of memory. When it ended while it made the links between the
-files of a project, all waiting files of that project have this reason. When a read was
-stopped from outside twice at one file, that file is tried again after a day. When it was at several files at once, the next
-read takes each of them alone, and only the one that ends it again is named.
+files of a project, all waiting files of that project have this reason, and the project
+is tried again after a day. When a read was stopped from outside twice at one file, that
+file is tried again after a day too. When it was at several files at once, the next read
+takes each of them alone, and only the one that ends it again is named.
 
 The job row of a read holds no text of its process, because such a text can name a file.
 `detail` has the exit status and fixed sentences. The daemon's log has the job, the exit
