@@ -9,8 +9,9 @@
 //!       <key>.part   an upload under way
 //! ```
 //!
-//! This module is the only code that opens, writes, renames or removes anything
-//! in there. Three things keep one user's files from everybody else:
+//! This module and [`view`](super::view), which gives a read the copies under their
+//! names, are the only code that opens, writes, renames or removes anything in
+//! there. Three things keep one user's files from everybody else:
 //!
 //! - No text of a client becomes a path. The database comes from the client's
 //!   entry in the operator's file, and a file has a [`MapKey`] for its name.
@@ -33,7 +34,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use rustix::fs::{AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat};
@@ -44,6 +45,7 @@ use tokio::sync::{OwnedMutexGuard, Semaphore};
 use tokio::task::{JoinError, spawn_blocking};
 
 use super::rules::valid_key;
+use super::view::OtherNames;
 use crate::db::keys::hex_digest;
 use crate::workspace_setup::owned;
 
@@ -360,7 +362,7 @@ impl UserFiles {
     fn open_within(&self, make: bool, wait: Duration) -> Result<Option<OpenHome>, Refusal> {
         let folder = self.home();
         let unusable = |error| unusable(&folder, "opening", error);
-        let Some((home, lock)) = self.folders(make).map_err(unusable)? else {
+        let Some((user, home, lock)) = self.folders(make).map_err(unusable)? else {
             return Ok(None);
         };
 
@@ -380,6 +382,8 @@ impl UserFiles {
         }
         Ok(Some(OpenHome {
             home,
+            user,
+            others: OnceLock::new(),
             _lock: lock,
             folder,
             limits: self.limits,
@@ -388,8 +392,8 @@ impl UserFiles {
         }))
     }
 
-    /// The open `home` folder and the open lock file, not yet locked.
-    fn folders(&self, make: bool) -> io::Result<Option<(File, OwnedFd)>> {
+    /// `<files dir>/<database>`, open, or `None` when it is not there.
+    pub(super) fn user_folder(&self, make: bool) -> io::Result<Option<File>> {
         // A link is allowed in the operator's own setting, and nowhere below it.
         let files_dir = File::from(rustix::fs::open(
             &self.files_dir,
@@ -400,7 +404,19 @@ impl UserFiles {
         // file. Who may write in it could swap the folders of two users, and
         // both would still pass the check below.
         closed_to_others(&files_dir, 0o022)?;
-        let Some(user) = enter(&files_dir, &self.database, make)? else {
+        enter(&files_dir, &self.database, make)
+    }
+
+    /// The path of [`user_folder`](Self::user_folder), for a program that is given
+    /// one. This module and `view.rs` open nothing by it.
+    pub(super) fn user_path(&self) -> PathBuf {
+        self.files_dir.join(&self.database)
+    }
+
+    /// The open folder of the user, the open `home` folder in it, and the open lock
+    /// file, not yet locked.
+    fn folders(&self, make: bool) -> io::Result<Option<(File, File, OwnedFd)>> {
+        let Some(user) = self.user_folder(make)? else {
             return Ok(None);
         };
         let Some(home) = enter(&user, "home", make)? else {
@@ -412,12 +428,12 @@ impl UserFiles {
             OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             OWNER_ONLY,
         )?;
-        Ok(Some((home, lock)))
+        Ok(Some((user, home, lock)))
     }
 }
 
 /// Open the folder `name` in `parent`, or give `None` when it is not there.
-fn enter(parent: &File, name: &str, make: bool) -> io::Result<Option<File>> {
+pub(super) fn enter(parent: &File, name: &str, make: bool) -> io::Result<Option<File>> {
     if make {
         match rustix::fs::mkdirat(parent, name, Mode::RWXU) {
             // So that a power loss does not take the new folder, and with it a
@@ -471,7 +487,12 @@ fn closed_to_others(folder: &File, denied: u32) -> io::Result<()> {
 /// The folder, open and locked. Every call is relative to the open folder.
 /// Dropping it frees the lock, and so does the end of the process.
 pub(crate) struct OpenHome {
-    home: File,
+    pub(super) home: File,
+    /// The folder that holds `home`, the lock and the named trees.
+    pub(super) user: File,
+    /// The other names that copies have, looked up when the first copy with more
+    /// than one name is met. They are made and removed under the lock.
+    others: OnceLock<OtherNames>,
     _lock: OwnedFd,
     /// For the log and as the name in [`HELD`]. Nothing is opened by it.
     folder: PathBuf,
@@ -645,12 +666,57 @@ impl OpenHome {
     /// Whether a copy of this size lies under `key`. It reads no content. What
     /// [`holds`](Self::holds) would not take as a copy is none here either.
     pub fn has_copy(&self, key: &MapKey, size: u64) -> Result<bool, Refusal> {
-        let found = self
-            .stat(key.as_str())
-            .map_err(|error| self.failed("looking at a copy", error))?;
-        Ok(found.is_some_and(|stat| {
-            kind(&stat).is_file() && stat.st_nlink == 1 && u64::try_from(stat.st_size) == Ok(size)
-        }))
+        let has = || -> io::Result<bool> {
+            let Some(stat) = self.stat(key.as_str())? else {
+                return Ok(false);
+            };
+            Ok(kind(&stat).is_file()
+                && u64::try_from(stat.st_size) == Ok(size)
+                && (stat.st_nlink == 1 || self.names_are_ours(key)?))
+        };
+        has().map_err(|error| self.failed("looking at a copy", error))
+    }
+
+    /// Whether every name that the copy `key` has is in this user's folder: its own
+    /// and those that a running read or a picture gave it (g13 step 3). Another name
+    /// is one by which the bytes could be changed from outside.
+    fn names_are_ours(&self, key: &MapKey) -> io::Result<bool> {
+        let others = self.others()?;
+        // Looked at after the names were counted: a picture's name can go at any
+        // time, and then there are fewer than were counted.
+        let Some(stat) = self.stat(key.as_str())? else {
+            return Ok(false);
+        };
+        Ok(stat.st_nlink <= 1 + others.count(&stat))
+    }
+
+    fn others(&self) -> io::Result<&OtherNames> {
+        if let Some(others) = self.others.get() {
+            return Ok(others);
+        }
+        let found = OtherNames::read(&self.user)?;
+        Ok(self.others.get_or_init(|| found))
+    }
+
+    /// Give the copy `key` one more name, in an open folder of this user. `false`
+    /// when there is no copy that is this user's alone.
+    pub(super) fn link(&self, key: &MapKey, folder: &File, name: &str) -> io::Result<bool> {
+        if self.open_copy(key)?.is_none() {
+            return Ok(false);
+        }
+        // Without `SYMLINK_FOLLOW`: a link that took the place of the copy just now
+        // is not followed. It would be linked itself, so what is there is looked at.
+        match rustix::fs::linkat(&self.home, key.as_str(), folder, name, AtFlags::empty()) {
+            Ok(()) => {}
+            Err(Errno::NOENT) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        let made = rustix::fs::statat(folder, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if !kind(&made).is_file() {
+            rustix::fs::unlinkat(folder, name, AtFlags::empty())?;
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Make the copy `key` from the copy `from`, when that still hashes to
@@ -706,9 +772,15 @@ impl OpenHome {
     /// An unfinished upload of the same file goes too. Its folder can have become
     /// private after a part was sent, and that part must not stay.
     ///
+    /// So do the names that a running read or a picture gave the copy (g13 step 3).
+    /// Only a code file that was sent again while a read had the old bytes keeps
+    /// those, until the end of that read.
+    ///
     /// The folder is not flushed: a copy that a power loss brings back is one
     /// that the next sweep removes again.
     pub fn remove(&self, key: &MapKey) -> Result<bool, Refusal> {
+        self.remove_other_names(key)
+            .map_err(|error| self.failed("removing the names of a copy", error))?;
         let held = self.held()?;
         let unfinished = key.unfinished();
         let (old, part) = (
@@ -722,6 +794,16 @@ impl OpenHome {
             .map_err(|error| self.failed("removing an unfinished upload", error))?;
         self.remember(held.without(old).without(part));
         Ok(removed)
+    }
+
+    fn remove_other_names(&self, key: &MapKey) -> io::Result<()> {
+        if let Some(stat) = self.stat(key.as_str())?
+            && kind(&stat).is_file()
+            && stat.st_nlink > 1
+        {
+            self.others()?.remove(&self.user, &stat)?;
+        }
+        super::view::remove_document(&self.user, key)
     }
 
     /// The keys of the copies, sorted, and at most [`MAX_COPIES`] of them. This
@@ -891,8 +973,8 @@ impl OpenHome {
     }
 
     /// Open a copy to read it, or give `None` when what lies there is no copy:
-    /// nothing, a link, something other than a file, or a file with a second
-    /// name, which could be changed from outside the folder.
+    /// nothing, a link, something other than a file, or a file with a name outside
+    /// this user's folder, by which it could be changed.
     fn open_copy(&self, key: &MapKey) -> io::Result<Option<File>> {
         let opened = rustix::fs::openat(
             &self.home,
@@ -908,7 +990,8 @@ impl OpenHome {
             Err(error) => return Err(error.into()),
         };
         let info = file.metadata()?;
-        Ok((info.is_file() && info.nlink() == 1).then_some(file))
+        let ours = info.is_file() && (info.nlink() == 1 || self.names_are_ours(key)?);
+        Ok(ours.then_some(file))
     }
 
     /// Remove a name, and say whether it was there. A link goes itself, and
@@ -1047,7 +1130,7 @@ fn leaves_reserve(free: u64, written: u64, reserve: u64) -> bool {
         .is_some_and(|left| left >= reserve)
 }
 
-fn kind(stat: &Stat) -> FileType {
+pub(super) fn kind(stat: &Stat) -> FileType {
     FileType::from_raw_mode(stat.st_mode)
 }
 

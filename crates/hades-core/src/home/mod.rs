@@ -24,6 +24,7 @@ mod put;
 pub mod reading;
 mod reconcile;
 pub mod rules;
+pub mod view;
 
 pub use apply::apply;
 pub use choose::{choices, choose};
