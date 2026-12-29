@@ -57,7 +57,15 @@ const LOCK_RETRY: Duration = Duration::from_millis(50);
 /// Held for a whole read. The kernel frees it when the process ends, so a read that
 /// died never blocks the next one.
 #[derive(Debug)]
-pub struct ReadLock(#[allow(dead_code, reason = "it is held, not used")] OwnedFd);
+pub struct ReadLock(OwnedFd);
+
+/// A process that is being started has a copy of each open file until it runs its own
+/// program. So the lock is given back by name, and not only with the last copy.
+impl Drop for ReadLock {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.0, FlockOperation::Unlock);
+    }
+}
 
 /// One file that a tree is to have, at its place.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -846,6 +854,17 @@ mod tests {
         let lock = files.read_lock().unwrap();
         assert!(lock.is_some());
         assert_eq!(files.clear_views(lock.as_ref()).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_lock_is_free_at_once_when_another_process_has_a_copy_of_it() {
+        let (_dir, files) = user();
+        let lock = files.read_lock().unwrap().unwrap();
+        let copy = lock.0.try_clone().unwrap();
+        assert!(files.read_lock().unwrap().is_none());
+        drop(lock);
+        assert!(files.read_lock().unwrap().is_some());
+        drop(copy);
     }
 
     #[test]
