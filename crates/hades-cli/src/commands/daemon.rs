@@ -49,8 +49,9 @@ pub struct McpOptions {
     /// Folder of `<account>.password` files (s34). Needed once any client in
     /// the clients file has an `arango_user`.
     pub users_dir: Option<std::path::PathBuf>,
-    /// Refuse to start while any client has no account (s34), so that none is
-    /// left running on the shared login by omission.
+    /// Refuse to start while any client has neither an account (s34) nor a user
+    /// it is an agent of (g8), so that none is left running on the shared login
+    /// by omission.
     pub require_accounts: bool,
     /// Refuse a client with no certificate in the handshake, and refuse to
     /// start while any client lists none (g9).
@@ -488,8 +489,8 @@ async fn run_inner(
                 hades_core::home::reconcile_in_background(pool, files);
             }
             // Refuse new calls from the moment shutdown is requested, not from
-            // when `serve_unix` returns: that waits on reading chats without a
-            // bound, and a call admitted meanwhile would lengthen the drain.
+            // when `serve_unix` returns: a call admitted between the two would
+            // lengthen the drain.
             let admission = mcp_server::stop_admitting_when(
                 shutdown.gate().clone(),
                 hades_core::ingest_jobs::shutdown_requested(),
@@ -581,8 +582,6 @@ async fn serve_unix(socket: &str, pool: &Arc<ArangoPool>, config: &Arc<HadesConf
             }
         }
     }
-
-    hades_core::reading::chat::shutdown().await;
 
     // Cleanup socket file.
     let _ = std::fs::remove_file(socket);

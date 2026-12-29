@@ -1,0 +1,255 @@
+/* The page from its first request on (g9 step 2). */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {load} = require('./page.cjs');
+
+const START = {database:'laptop_kb', graphs:[{name:'papers'}, {name:'codebase_graph'}], collections:[
+  {name:'documents', type:'document', count:2}, {name:'codebase_files', type:'document', count:1}, {name:'chunks', type:'document', count:3}]};
+const node = (id, attrs = {}, label = id) => ({id, collection:id.split('/')[0], label, degree:0, attrs});
+const edge = (id, source, target) => ({id, collection:id.split('/')[0], source, target, attrs:{relation:'has_chunk'}});
+const EXACT = {whole:true, gap:false, overlap:false, spacing:false};
+const HIT = {corpus:'default', parent:'paper_a', parent_id:'documents/paper_a', index:0, title:'Pooling', text:'Late chunking.'};
+
+/// The seven routes. `more` replaces one by its path.
+const library = (more = {}) => (path, query) => {
+  if (path in more) return more[path](query);
+  switch (path) {
+    case '/api/start': return START;
+    case '/api/list': return query.corpus === 'default'
+      ? {rows:[{id:'documents/paper_a', label:'Pooling'}, {id:'documents/paper_b', label:'paper_b'}], total:2}
+      : {rows:[{id:'codebase_files/f1', label:'src/search.rs'}], total:1};
+    case '/api/node': return query.id.startsWith('chunks/')
+      ? node(query.id, {parent_key:'paper_a', chunk_index:0, text:'Late chunking.'}) : node(query.id, {status:'PROCESSED'}, 'Pooling');
+    case '/api/neighbors': return {nodes:[node('chunks/c0', {parent_key:'paper_a'})], edges:[edge('links/e0', 'documents/paper_a', 'chunks/c0')]};
+    case '/api/search': return {hits:[HIT]};
+    case '/api/passage': return {id:'chunks/c0'};
+    case '/api/text': return {...EXACT, text:'Late chunking.\n\nThen pooling.'};
+    default: throw new Error(`no route ${path}`);
+  }
+};
+const refusing = (path, status, body) => library({[path]:() => ({status, body})});
+const nodes = page => [...page.run('graph.nodes()')];
+
+test('the page starts empty and asks one route', async () => {
+  const page = await load({answer:library()});
+  assert.deepEqual(page.paths(), ['/api/start']);
+  assert.deepEqual(nodes(page), []);
+  assert.equal(page.text('db-name'), 'laptop_kb');
+  assert.equal(page.text('reader-body'), 'Open a document, a file or a search hit to start.');
+  assert.equal(page.$('graph-picker').value, 'papers');
+  assert.equal(page.text('start-tabs'), 'Documents (2)Code files (1)');
+  assert.match(page.text('collections'), /chunks · 3/);
+});
+
+test('every request names the database it was opened on', async () => {
+  const page = await load({answer:library()});
+  await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling');
+  await page.button('reader-actions', 'Read the text'); await page.doubleClick('documents/paper_a');
+  await page.search('chunking'); await page.button('search-results', 'Pooling');
+  assert.deepEqual([...new Set(page.paths())].sort(), ['/api/list', '/api/neighbors', '/api/node', '/api/passage', '/api/search', '/api/start', '/api/text']);
+  for (const [i, {path, query, headers, method}] of page.requests.entries()) {
+    assert.equal(method, 'GET'); assert.equal('db' in query, false, path);
+    assert.equal(headers['x-hades-page-key'], 'k'.repeat(64), path);
+    assert.equal(headers['x-hades-database'], i ? 'laptop_kb' : undefined, path);
+  }
+});
+
+test('a document opens, then grows', async () => {
+  const page = await load({answer:library()});
+  await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling');
+  assert.deepEqual(page.paths().slice(2), ['/api/node']);
+  assert.deepEqual(nodes(page), ['documents/paper_a']);
+  assert.equal(page.text('reader-title'), 'Pooling');
+  page.$('graph-picker').onchange({target:{value:'codebase_graph'}});
+  await page.doubleClick('documents/paper_a');
+  assert.deepEqual(page.paths().slice(3), ['/api/neighbors']);
+  assert.deepEqual(page.requests.at(-1).query, {id:'documents/paper_a', graph:'codebase_graph'});
+  await page.doubleClick('documents/paper_a');
+  assert.deepEqual(nodes(page), ['documents/paper_a', 'chunks/c0']);
+  assert.equal(page.run('graph.size'), 1);
+  assert.match(page.text('reader-links'), /has_chunk/);
+  assert.equal(page.text('overlay'), 'nothing new in codebase_graph');
+  assert.equal(page.location.search, '?db=laptop_kb&graph=codebase_graph&node=documents%2Fpaper_a&expand=1');
+});
+
+test('a neighbor is asked for, with its text, when it is picked, and once', async () => {
+  const page = await load({answer:library()});
+  await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling');
+  await page.doubleClick('documents/paper_a');
+  const before = page.requests.length;
+  await page.run('selectNode("chunks/c0"); selectNode("chunks/c0")'); await page.settle();
+  await page.run('selectNode(null); selectNode("chunks/c0")'); await page.settle();
+  assert.deepEqual(page.requests.slice(before).map(r => r.query), [{id:'chunks/c0'}]);
+  assert.equal(page.text('reader-body'), 'Late chunking.');
+});
+
+test('a hit opens its chunk, or its document when the chunk is not found', async () => {
+  for (const [hit, found, asked, opened] of [
+    [HIT, 'chunks/c0', true, 'chunks/c0'], [HIT, null, true, 'documents/paper_a'], [{...HIT, index:null}, null, false, 'documents/paper_a']]) {
+    const page = await load({answer:library({'/api/search':() => ({hits:[hit]}), '/api/passage':() => ({id:found})})});
+    await page.search('chunking'); await page.button('search-results', 'Pooling');
+    const passages = page.requests.filter(r => r.path === '/api/passage').map(r => r.query);
+    assert.deepEqual(passages, asked ? [{corpus:'default', parent:'paper_a', index:'0'}] : []);
+    assert.deepEqual(nodes(page), [opened]);
+  }
+});
+
+test('the text of a document and of the document around a chunk', async () => {
+  const page = await load({answer:library()});
+  await page.search('chunking'); await page.button('search-results', 'Pooling');
+  await page.button('reader-actions', 'Read the whole document');
+  assert.deepEqual(page.requests.at(-1).query, {corpus:'default', parent:'paper_a'});
+  assert.equal(page.text('reader-body'), 'Late chunking.\n\nThen pooling.');
+  assert.equal(page.text('reader-title'), 'Pooling'); assert.equal(page.text('reader-note'), '');
+  assert.equal(page.$('notice').hidden, true);
+});
+
+test('a text that arrives while its document is still loading is shown', async () => {
+  let release; const waiting = new Promise(resolve => { release = resolve; });
+  const page = await load({answer:library({
+    '/api/neighbors':() => ({nodes:[node('codebase_files/f1')], edges:[]}),
+    '/api/node':async ({id}) => { if (id === 'codebase_files/f1') await waiting; return node(id, {}, 'src/search.rs'); }})});
+  await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling');
+  await page.doubleClick('documents/paper_a');
+  page.run('selectNode("codebase_files/f1")');
+  await page.button('reader-actions', 'Read the text');
+  release(); await page.settle();
+  assert.equal(page.text('reader-body'), 'Late chunking.\n\nThen pooling.');
+});
+
+test('a text that is not whole says so', async () => {
+  const page = await load({answer:library({'/api/text':() => ({...EXACT, text:'A part.', whole:false})})});
+  await page.button('start-tabs', 'Code files'); await page.button('start-list', 'src/search.rs');
+  await page.button('reader-actions', 'Read the text');
+  assert.equal(page.requests.at(-1).query.corpus, 'codebase');
+  assert.equal(page.text('reader-body'), 'A part.');
+  assert.equal(page.text('reader-note'), 'This text is longer than one reply can hold. Some parts are missing.');
+});
+
+test('what is not exact about a text is said, in the page and in a quotation', async () => {
+  const page = await load({answer:library({'/api/text':() => ({text:'One.\n\n[…]\n\nTwo.', whole:true, gap:true, overlap:true, spacing:true})})});
+  await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling');
+  await page.button('reader-actions', 'Read the text');
+  const note = '[…] stands where a part may be missing. Some passages may overlap, so words can be here twice. '
+    + 'Blank lines and spaces between passages may differ from the original.';
+  assert.equal(page.text('reader-note'), note);
+  await page.click(page.$('add-context'));
+  assert.equal(page.run('HadesWorkspaceModel.reference({db:"a"}, {id:"documents/a", attrs:{}, sourceText:"One.", sourceNote:"n"}, "node").excerpt_note'), 'n');
+  page.run('selectNode(null)');
+  assert.equal(page.text('reader-note'), '');
+});
+
+test('with no index for passages a hit opens its document and says why', async () => {
+  const why = 'This database has no index for finding the passages of a document or file.';
+  const none = () => ({status:502, body:{code:'NO_PASSAGE_INDEX', error:why}});
+  const page = await load({answer:library({'/api/passage':none, '/api/text':none})});
+  await page.search('chunking'); await page.button('search-results', 'Pooling');
+  assert.deepEqual(nodes(page), ['documents/paper_a']);
+  assert.equal(page.text('reader-title'), 'Pooling');
+  assert.equal(page.text('notice'), `${why} (NO_PASSAGE_INDEX)`);
+  await page.button('reader-actions', 'Read the text');
+  assert.equal(page.text('notice'), `${why} (NO_PASSAGE_INDEX)`);
+});
+
+test('a cut list and an empty database say so', async () => {
+  const cut = await load({answer:library({'/api/list':() => ({rows:[{id:'documents/a', label:'A'}], total:4200})})});
+  await cut.button('start-tabs', 'Documents');
+  assert.equal(cut.text('start-status'), 'Showing 1 of 4200. Search may find others.');
+  const empty = await load({answer:library({'/api/start':() => ({database:'reader_kb', graphs:[], collections:[]})})});
+  assert.equal(empty.text('reader-body'), 'This database holds no documents and no code files yet.');
+  assert.ok(empty.$('start-tabs').children.every(button => button.disabled));
+  assert.equal(empty.$('graph-picker').disabled, true);
+});
+
+test('each refusal has its text', async () => {
+  for (const [status, body, text] of [
+    [401, 'Open the link', 'This page has no access. Open the link that hades-viewer printed when it started.'],
+    [409, {error:'x'}, 'This page was opened on another database. Reload it.'],
+    [413, {code:'MCP_RESPONSE_TOO_LARGE', error:'x'}, 'This is too large to show here.'],
+    [503, {code:'MCP_BUSY', error:'x'}, 'The library is busy. Try again.'],
+    [403, {code:'REFUSED', error:'not held for this client'}, 'not held for this client (REFUSED)'],
+    [502, {code:'TRANSPORT', error:'no route'}, 'no route (TRANSPORT)'],
+    [404, {code:'NOT_FOUND', error:'gone'}, 'gone (NOT_FOUND)'],
+    [502, 'not json', 'The request failed. (HTTP 502)'],
+  ]) {
+    const list = await load({answer:refusing('/api/list', status, body)});
+    await list.button('start-tabs', 'Documents');
+    assert.equal(list.text('start-status'), text); assert.equal(list.$('start-list').children.length, 0);
+    const search = await load({answer:refusing('/api/search', status, body)});
+    await search.search('x'); assert.equal(search.text('search-status'), text);
+    for (const path of ['/api/node', '/api/neighbors', '/api/text', '/api/passage']) {
+      const page = await load({answer:refusing(path, status, body)});
+      if (path === '/api/passage') { await page.search('x'); await page.button('search-results', 'Pooling'); }
+      else { await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling'); }
+      if (path === '/api/neighbors') await page.doubleClick('documents/paper_a');
+      if (path === '/api/text') await page.button('reader-actions', 'Read the text');
+      assert.equal(page.text('notice'), text, path); assert.equal(page.$('notice').hidden, false);
+    }
+    const start = await load({answer:refusing('/api/start', status, body)});
+    assert.equal(start.text('reader-body'), text);
+  }
+  const gone = await load({answer:library({'/api/start':() => { throw new TypeError('failed to fetch'); }})});
+  assert.match(gone.text('reader-body'), /^hades-viewer does not answer/);
+  // A browser that never opened the link holds no key, and asks all the same.
+  const keyless = await load({key:null, answer:refusing('/api/start', 401, '')});
+  assert.equal(keyless.requests[0].headers['x-hades-page-key'], '');
+  assert.match(keyless.text('reader-body'), /^This page has no access/);
+});
+
+test('a link opens its node, its connections and its edge', async () => {
+  const search = '?db=laptop_kb&graph=codebase_graph&node=documents%2Fpaper_a&expand=1&edge=links%2Fe0';
+  const page = await load({search, answer:library()});
+  assert.deepEqual(page.paths(), ['/api/start', '/api/node', '/api/neighbors']);
+  assert.equal(page.requests[2].query.graph, 'codebase_graph');
+  assert.equal(page.text('reader-kind'), 'Relationship');
+  assert.equal(page.run('currentLink(state.selected, state.selectedEdge)').includes('edge=links%2Fe0'), true);
+  const only = await load({search:'?node=documents%2Fpaper_a', answer:library()});
+  assert.deepEqual(only.paths(), ['/api/start', '/api/node']);
+});
+
+test('a link for another database is not followed', async () => {
+  const page = await load({search:'?db=reader_kb&graph=papers&node=documents%2Fpaper_a&expand=1', answer:library()});
+  assert.deepEqual(page.paths(), ['/api/start']);
+  assert.equal(page.text('notice'), 'This page was opened on another database. Reload it.');
+  assert.equal(page.location.search, '?db=laptop_kb&graph=papers');
+});
+
+test('a late answer does not replace what the person picked since', async () => {
+  let release; const waiting = new Promise(resolve => { release = resolve; });
+  const page = await load({answer:library({'/api/node':async ({id}) => { if (id === 'documents/paper_a') await waiting; return node(id, {}, id); }})});
+  await page.button('start-tabs', 'Documents');
+  await page.button('start-list', 'Pooling'); await page.button('start-list', 'paper_b');
+  release(); await page.settle();
+  assert.equal(page.text('reader-title'), 'documents/paper_b');
+});
+
+test('text from the database stays text', async () => {
+  const markup = '<img src=x onerror=alert(1)>', images = page => page.root.querySelectorAll('img').length;
+  const evil = id => node(id, {[markup]:markup, type:markup, text:markup}, markup);
+  const page = await load({answer:library({
+    '/api/start':() => ({...START, graphs:[{name:markup}], collections:[...START.collections, {name:markup, type:'document', count:1}]}),
+    '/api/list':() => ({rows:[{id:'documents/a', label:markup}], total:1}),
+    '/api/node':({id}) => evil(id),
+    '/api/neighbors':() => ({nodes:[evil('chunks/c')], edges:[{...edge('l/1', 'documents/a', 'chunks/c'), collection:markup, attrs:{relation:markup, [markup]:markup}}]}),
+    '/api/search':() => ({hits:[{...HIT, title:markup, text:markup}]}),
+    '/api/text':() => ({...EXACT, text:markup, whole:false})})});
+  const before = images(await load({answer:library()}));
+  assert.equal(images(page), before);
+  await page.button('start-tabs', 'Documents'); await page.button('start-list', markup);
+  await page.doubleClick('documents/a'); await page.button('reader-actions', 'Read the text');
+  assert.equal(page.text('reader-body'), markup);
+  await page.click(page.$('add-context')); await page.search('x');
+  page.run('inspectEdge("l/1")');
+  assert.ok(page.text('search-results').includes(markup) && page.text('context-items').includes(markup));
+  assert.equal(images(page), before);
+});
+
+test('the briefing holds no command', async () => {
+  const page = await load({answer:library({'/api/node':({id}) => node(id, {long:'word '.repeat(5000), note:'short'}, 'Pooling')})});
+  await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling');
+  const briefing = page.run('agentPayload("documents/paper_a")');
+  assert.equal(/hades --db|```|db get|CLI|Run /.test(briefing), false, briefing.slice(0, 400));
+  assert.ok(briefing.includes('> 1 attribute(s) shortened to fit.'));
+  assert.ok(briefing.includes('http://127.0.0.1:4321/?db=laptop_kb&graph=papers&node=documents%2Fpaper_a'));
+  assert.ok(briefing.length < 13000);
+});

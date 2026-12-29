@@ -285,7 +285,7 @@ pub(crate) fn update_endpoint_cert(dir: &Path, endpoint_cert: &EndpointCert) -> 
 /// then the folder. Never recursively, so nothing that this command did not
 /// write is deleted. When that fails too, the error names the folder, because
 /// it may hold a key.
-fn discard_folder(made: &Path, error: anyhow::Error) -> anyhow::Error {
+pub(crate) fn discard_folder(made: &Path, error: anyhow::Error) -> anyhow::Error {
     for name in [CERT_FILE, KEY_FILE, TOKEN_FILE, ENDPOINT_FILE] {
         // One that stays makes the removal of the folder fail, which is reported.
         let _ = std::fs::remove_file(made.join(name));

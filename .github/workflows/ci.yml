@@ -94,10 +94,10 @@ jobs:
       - name: Frontend workspace projections
         run: |
           node crates/hades-frontend/web/tests/workspace.test.cjs
-          node crates/hades-frontend/web/tests/workspace-chat.test.cjs
+          node crates/hades-frontend/web/tests/viewer-start.test.cjs
           node crates/hades-frontend/web/tests/reading-poll.test.cjs
           node crates/hades-frontend/web/tests/reading-desk.test.cjs
-          node crates/hades-frontend/web/tests/reading-chat.test.cjs
+          node crates/hades-frontend/web/tests/open.test.cjs
 
       - name: cargo build
         run: cargo build --workspace --verbose
@@ -110,7 +110,6 @@ jobs:
       # Explicit service-free targets; analyzer/CUDA probes remain opt-in.
       - name: cargo test (service-free tests/ targets)
         run: |
-          cargo test -p hades-frontend --test process_lifecycle --verbose
           cargo test -p hades-cli --test daemon_shutdown --test db_response_shapes --test db_setup_refusals --test proxy_error_codes --verbose
           cargo test -p hades-proto --test proto_types --verbose
           cargo test -p hades-core --test structural_vectors --verbose
@@ -126,6 +125,9 @@ jobs:
           # real docling.rs on the Office and text formats (the Python
           # converter test this job ran until s9), `.json` read as text, and
           # audio and video refused.
+          # The real hades-viewer against a stand-in endpoint, with no hades on
+          # its PATH. Its browser test stays opt-in.
+          cargo test -p hades-frontend --test viewer_without_hades --verbose
           cargo test -p hades-extractor --test contract --test scanned --test socket --test binary --test formats --verbose
 
   python-contracts:

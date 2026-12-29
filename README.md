@@ -37,11 +37,8 @@ for the workflows you use.
 | Create a managed database | Register a verified embedding model, create a database bound to it through a recoverable setup ledger, and ingest and search documents under that binding. |
 
 The graph explorer offers Read, Split, and Graph views with Auto, Wide, and
-Compact layouts. The guided-reading desk has its own converted/original PDF
-controls and side-by-side layout. Its optional **Chat** tab connects a saved reading
-to a local Codex conversation, whose history Codex keeps (see
-[Reading with Codex](docs/codex-reading.md)). Other agent conversations remain in the
-agent's terminal or client.
+Compact layouts. Agent conversations remain in the agent's
+terminal or client.
 
 ## Requirements
 
@@ -142,25 +139,32 @@ hold, both print `"success": false` with a null receipt and exit 1. See
 ### Explore existing knowledge
 
 ```bash
-hades-viewer serve --db research --hades-bin hades --bind 127.0.0.1:8088
+hades-viewer serve --mcp-endpoint https://<endpoint>/mcp --identity-dir <identity-folder>
 ```
 
-Open **http://127.0.0.1:8088/** and choose a graph. Repeat `--db` to enable more
-databases in the picker. Omitting `--db` exposes all databases accessible to the
-configured account. Use an explicit list when you want a narrower workspace.
+The viewer runs on your own machine and is a client of the
+[MCP endpoint](docs/mcp-deployment.md). It needs no `hades` program there, only the
+endpoint's address and an [identity folder](docs/frontend-workspace.md#the-identity-folder)
+with its credential. It shows the one database that the credential holds.
+
+Open the link it prints. It opens the page once, and each start prints a new one on a
+new port; see [The link](docs/frontend-workspace.md#the-link) and
+[The address](docs/frontend-workspace.md#the-address). Then open a document, a code
+file or a search hit, and double-click a node to add what it connects to.
 
 The context tray copies bounded node/edge references and excerpts for an agent.
-A shared link can reopen a selected object. The graph explorer is read-only and
-uses **Reload** for changes made elsewhere. See
+A copied view link reopens a selected object until the viewer restarts on another
+port. The page is read-only. See
 [Knowledge workspace](docs/frontend-workspace.md) for controls and limits.
 
 ### Read and review a document
 
-The `/reading` desk uses a daemon dedicated to one reading database. Follow the
-[guided-reading setup](docs/guided-reading.md#start-a-reading-workspace) to start
-that daemon, the extractor, and the viewer with matching `--reading-db` and
-`--reading-socket` settings. Enable its restricted MCP endpoint if an agent will
-participate.
+The reading desk has no page at present: `hades-viewer` does not serve `/reading`
+until g10 brings it back. Saved readings stay, and the `hades reading` commands and
+the MCP tools `reading_context` and `reading_propose` work. They need a daemon for the
+reading database: see
+[guided-reading setup](docs/guided-reading.md#start-a-reading-workspace). With the
+desk, a reading goes like this:
 
 1. **Add a document.** The upload picker reflects the extractor's advertised
    formats, including PDF and DOCX. Optional converter dependencies and source
@@ -184,8 +188,7 @@ an agent turn.
 This slice accepts originals up to **8 MiB** and converted surfaces up to **4 MiB**.
 It does not automatically embed accepted notes or corrections. See
 [Guided document reading](docs/guided-reading.md) for recovery, attribution,
-stage requirements, and session limits, and [Reading with Codex](docs/codex-reading.md)
-to discuss a reading with a local Codex conversation.
+stage requirements, and session limits.
 
 ### Import an already graphable document
 
@@ -317,8 +320,8 @@ and [Daemon protocol](docs/daemon-protocol.md) for the wire contracts. Some
 operational measurements in those documents describe a particular workstation;
 keep your own addresses, tokens, models, and GPU configuration local.
 
-The viewer and MCP server bind to loopback or private LAN addresses. Use `--password-file` for LAN viewer
-authentication; guided reading requires file-based passwords. The viewer serves plain HTTP, not TLS. The MCP
+The viewer binds to loopback only and serves plain HTTP there. The page needs the link that the viewer prints.
+The MCP server binds to loopback or private LAN addresses. The MCP
 endpoint serves only HTTPS (TLS 1.3 with post-quantum key exchange) and gives each client its own credential and
 tier from a clients file; see [MCP deployment](docs/mcp-deployment.md#clients-and-credentials).
 A merged change does not update a running service: install the intended binaries,
@@ -328,7 +331,7 @@ restart the relevant services, and verify their advertised operations.
 
 | Component | Responsibility |
 | --- | --- |
-| `crates/hades-frontend` | Browser graph explorer and reading desk. Graph reads use CLI JSON; reading operations use the daemon's Unix socket. |
+| `crates/hades-frontend` | `hades-viewer`: a browser graph explorer and a mapper of the home folder. A client of the MCP endpoint that depends on no other HADES crate. |
 | `crates/hades-cli` | `hades` commands, daemon entry point, and MCP transport. |
 | `crates/hades-core` | Shared operations, graphable import, guided-reading state, configuration, ArangoDB access, analysis, and ingestion pipelines. |
 | `crates/hades-proto`, `proto/` | gRPC contracts and generated Rust bindings. |

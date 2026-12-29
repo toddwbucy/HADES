@@ -39,9 +39,24 @@ pub(crate) async fn list<B: UserBackend>(
         problems.push(format!("MCP clients file {path} does not exist"));
     }
 
-    let (mut rows, mut other_clients) = (Vec::new(), Vec::new());
+    let (mut rows, mut agents, mut other_clients) = (Vec::new(), Vec::new(), Vec::new());
     let mut all_agree = true;
     for entry in doc.entries() {
+        let (days_left, past) = end_of_certificate(entry, today);
+        if let Some(user) = &entry.agent_of {
+            // Its database, its login and its tier are its user's or fixed, and
+            // the loader has checked that the user is there (g8).
+            all_agree &= past.is_none();
+            agents.push(json!({
+                "name": entry.name,
+                "agent_of": user,
+                "cert_sha256": entry.cert_sha256,
+                "cert_not_after": entry.cert_not_after,
+                "cert_days_left": days_left,
+                "differs": past.as_slice(),
+            }));
+            continue;
+        }
         let Some(account) = &entry.arango_user else {
             other_clients.push(json!({
                 "name": entry.name,
@@ -51,17 +66,7 @@ pub(crate) async fn list<B: UserBackend>(
             continue;
         };
         let mut differs = differences(arango, users, entry, account, service).await;
-        // The clients file has passed the daemon's loader, so a date that is
-        // there is valid.
-        let not_after = entry.cert_not_after.as_deref();
-        let end = not_after.and_then(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok());
-        let days_left = end.map(|end| (end - today).num_days());
-        // The endpoint goes on accepting it, so nothing else would stop a script
-        // that goes by the exit code (g9). Below zero, as in the daemon's
-        // warning: the stated date itself is still a good day.
-        if let Some(end) = end.filter(|end| *end < today) {
-            differs.push(format!("certificate past its stated end date {end}"));
-        }
+        differs.extend(past);
         all_agree &= differs.is_empty();
         rows.push(json!({
             "name": entry.name,
@@ -71,6 +76,7 @@ pub(crate) async fn list<B: UserBackend>(
             "cert_sha256": entry.cert_sha256,
             "cert_not_after": entry.cert_not_after,
             "cert_days_left": days_left,
+            "agents": doc.agent_names(&entry.name),
             "differs": differs,
         }));
     }
@@ -97,6 +103,7 @@ pub(crate) async fn list<B: UserBackend>(
     let ok = all_agree && problems.is_empty();
     let data = json!({
         "users": rows,
+        "agents": agents,
         "other_clients": other_clients,
         "unfinished_setups": unfinished,
         "ownerless_databases": ownerless,
@@ -104,6 +111,23 @@ pub(crate) async fn list<B: UserBackend>(
         "arango_checked": arango.is_some(),
     });
     Ok((data, ok))
+}
+
+/// The days until the stated end of the entry's certificate, and what is wrong
+/// once that day is past.
+fn end_of_certificate(entry: &FileEntry, today: NaiveDate) -> (Option<i64>, Option<String>) {
+    // The clients file has passed the daemon's loader, so a date that is there
+    // is valid.
+    let not_after = entry.cert_not_after.as_deref();
+    let end = not_after.and_then(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok());
+    // The endpoint goes on accepting it, so nothing else would stop a script
+    // that goes by the exit code (g9). Below zero, as in the daemon's warning:
+    // the stated date itself is still a good day.
+    let past = end.filter(|end| *end < today);
+    (
+        end.map(|end| (end - today).num_days()),
+        past.map(|end| format!("certificate past its stated end date {end}")),
+    )
 }
 
 /// What `user list` says on stderr: every difference and every problem in full,
@@ -120,6 +144,12 @@ pub(crate) fn list_notices(report: &Value) -> Vec<String> {
         let name = text(&user["name"]);
         for line in items(&user, "differs") {
             notices.push(format!("User '{name}': {}", text(&line)));
+        }
+    }
+    for agent in items(report, "agents") {
+        let (name, user) = (text(&agent["name"]), text(&agent["agent_of"]));
+        for line in items(&agent, "differs") {
+            notices.push(format!("Agent '{name}' of '{user}': {}", text(&line)));
         }
     }
     for line in items(report, "problems") {
@@ -309,8 +339,10 @@ mod tests {
                     "cert_sha256": null,
                     "cert_not_after": null,
                     "cert_days_left": null,
+                    "agents": [],
                     "differs": [],
                 }],
+                "agents": [],
                 "other_clients": [],
                 "unfinished_setups": [],
                 "ownerless_databases": [],

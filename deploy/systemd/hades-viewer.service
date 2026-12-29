@@ -9,7 +9,8 @@
 #
 # then http://127.0.0.1:8088/ in the browser. The Unix socket gives a local
 # peer the admin ceiling, so the viewer is never bound to a LAN address here,
-# and the password file guards it from other local users on the host.
+# and it asks every local user on the host for the password. The comment at
+# ExecStart states the limit of that.
 #
 # /etc/hades/viewer.conf sets HADES_VIEWER_DB (the database served) and
 # HADES_VIEWER_READING_DB (the guided-reading database). Guided reading runs
@@ -41,6 +42,10 @@ SupplementaryGroups=arango-ro arango-rw
 EnvironmentFile=/etc/hades/daemon.conf
 EnvironmentFile=/etc/hades/viewer.conf
 
+# The port is fixed on purpose: the ssh tunnel must know it. The viewer serves
+# nothing without the password in the password file. That guards only while the
+# viewer holds the port: a program that takes the port while the viewer or the
+# tunnel is down can receive the password from the browser.
 ExecStart=/usr/local/bin/hades-viewer serve \
     --db ${HADES_VIEWER_DB} \
     --reading-db ${HADES_VIEWER_READING_DB} \

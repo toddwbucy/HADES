@@ -28,36 +28,20 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
-use crate::mcp_client::{Identity, McpClient, check_folder, effective_user, load_identity};
+use crate::EndpointArgs;
+use crate::mcp_client::{McpClient, check_folder, effective_user, load_identity};
 use report::Source;
 use settings::{Settings, load_settings};
 
 /// The options of `hades-viewer map`. None of them takes a token or a key.
 ///
 /// They are global, so that each stands before or after a task (g13 step 2).
-/// Clap takes no option that is global and required, so [`command`] asks for the
-/// two that are needed.
 #[derive(clap::Args)]
 pub struct MapArgs {
     #[command(subcommand)]
     task: Option<Task>,
-    /// Address of the MCP endpoint, its path included.
-    // Its value is not shown in the help: a credential can be pasted into it.
-    #[arg(
-        long,
-        global = true,
-        env = "HADES_MCP_ENDPOINT",
-        hide_env_values = true
-    )]
-    mcp_endpoint: Option<String>,
-    /// Folder that holds client.token and endpoint.crt.
-    #[arg(
-        long,
-        global = true,
-        env = "HADES_IDENTITY_DIR",
-        hide_env_values = true
-    )]
-    identity_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) endpoint: EndpointArgs,
     /// Folder to map (defaults to the home folder).
     #[arg(long, global = true)]
     root: Option<PathBuf>,
@@ -123,32 +107,19 @@ pub async fn command(args: MapArgs, home: Option<&OsStr>) -> anyhow::Result<()> 
     told.map_err(|error| anyhow::anyhow!(report::plain(&safe(&format!("{error:#}")))))
 }
 
+#[cfg(test)]
 impl MapArgs {
     /// The four options with a value, for the test of the command line.
-    #[cfg(test)]
     pub fn named(&self) -> [&str; 4] {
         fn path(path: &Option<PathBuf>) -> &str {
             path.as_ref().unwrap().to_str().unwrap()
         }
         [
-            self.mcp_endpoint.as_ref().unwrap(),
-            path(&self.identity_dir),
+            self.endpoint.mcp_endpoint.as_ref().unwrap(),
+            path(&self.endpoint.identity_dir),
             path(&self.root),
             path(&self.settings),
         ]
-    }
-
-    /// The endpoint's address and the identity, or what is missing. Asked before
-    /// any work, so a missing token is told at once.
-    fn endpoint(&self) -> anyhow::Result<(&str, Identity)> {
-        let endpoint = self
-            .mcp_endpoint
-            .as_deref()
-            .context("the endpoint is not named. Give --mcp-endpoint or set HADES_MCP_ENDPOINT")?;
-        let folder = self.identity_dir.as_deref().context(
-            "the identity folder is not named. Give --identity-dir or set HADES_IDENTITY_DIR",
-        )?;
-        Ok((endpoint, load_identity(&absolute(folder)?)?))
     }
 }
 
@@ -163,7 +134,8 @@ async fn chosen(
         !args.dry_run && !args.allow_large_removal,
         "`map choose` takes no --dry-run and no --allow-large-removal"
     );
-    let (endpoint, identity) = args.endpoint()?;
+    let (endpoint, folder) = args.endpoint.named()?;
+    let identity = load_identity(&absolute(folder)?)?;
     // As for a walk: an entry in doubt may be the folder that is chosen here.
     let real = root
         .canonicalize()
@@ -197,7 +169,9 @@ async fn mapped(
     root: &Path,
     safe: &dyn Fn(&str) -> String,
 ) -> anyhow::Result<()> {
-    let (endpoint, identity) = args.endpoint()?;
+    // Before the walk, so a missing token is told at once.
+    let (endpoint, folder) = args.endpoint.named()?;
+    let identity = load_identity(&absolute(folder)?)?;
     let walk = walk::walk(root, settings)?;
     for line in report::before_sending(source, settings, &walk) {
         eprintln!("{}", safe(&line));
@@ -366,8 +340,8 @@ fn check_way(file: &Path) -> anyhow::Result<()> {
 /// Folder names that are closed wherever they are: the ingest walker's list,
 /// so the map and an ingest of one tree skip the same folders.
 ///
-/// A copy, because this crate is to lose its dependency on `hades-core` (g9).
-/// A test compares the two.
+/// A copy, because this crate depends on no other HADES crate (g9). Both crates
+/// test their list against `hades-core/testdata/ingest/skip_dirs.json`.
 pub const SKIP_DIRS: &[&str] = &[
     "__pycache__",
     "node_modules",
@@ -509,11 +483,12 @@ mod testing {
 mod tests {
     use super::*;
 
-    // When the g9 work takes `hades-core` out of this crate, this test moves
-    // to a place that sees both lists.
+    /// `hades-core` compares its own list with the same file.
     #[test]
     fn the_skip_list_is_the_ingest_walkers() {
-        assert_eq!(SKIP_DIRS, hades_core::ingest_routing::discovery::SKIP_DIRS);
+        let file = include_str!("../../../hades-core/testdata/ingest/skip_dirs.json");
+        let walker: Vec<&str> = serde_json::from_str(file).unwrap();
+        assert_eq!(SKIP_DIRS, walker);
     }
 
     /// Rows S6 and S7 of the review: what is in force is known to the person.

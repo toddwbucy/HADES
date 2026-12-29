@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -271,6 +272,23 @@ class StateChecks(Scratch):
                          '["documents", "hades_schema", "reading_notes"]\n')
         self.assertEqual(json.loads(self.call("names-bind", moving)[1]),
                          {"names": out.split()})
+
+    def test_the_workspace_collections_move(self):
+        """The four collections of the workspace store move, and no other name does."""
+        model = Path(__file__).resolve().parents[2] / "crates/hades-core/src/workspace/model.rs"
+        store = re.findall(r'^pub const \w+: &str = "(hades_ws_\w+)";', model.read_text(),
+                           re.MULTILINE)
+        self.assertEqual(len(store), 4)
+        names = [*store, "hades_ws_other", "hades_ws_", "my_hades_ws_entries", "documents"]
+        aql = self.write("names.json", envelope({"results": [names]}))
+        out = self.call("moving-aql", aql)[1]
+        self.assertEqual(out.split(), sorted(store))
+        for name in names:
+            self.write(f"dump/{name}_x.structure.json",
+                       json.dumps({"parameters": {"name": name}}))
+        self.assertEqual(self.call("moving-dump", self.root / "dump")[1], out)
+        moving = self.write("moving.txt", out)
+        self.assertEqual(json.loads(self.call("staying", aql, moving)[1]), names[4:])
 
     def test_check_graphs(self):
         """check-graphs refuses an unlisted collection and a non-reading graph."""

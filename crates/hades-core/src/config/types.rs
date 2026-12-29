@@ -26,7 +26,6 @@ pub struct HadesConfig {
     /// Not a worker marker; ordinary configuration cannot populate this guard.
     #[serde(skip)]
     pub ingest_binding: Option<crate::ingest_jobs::Binding>,
-    pub reading_chat: crate::reading::chat::ChatConfig,
     pub chunking: crate::chunking::prechunk::ChunkingPolicy,
     pub database: DatabaseConfig,
     pub embedding: EmbeddingConfig,

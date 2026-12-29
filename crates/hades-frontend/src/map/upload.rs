@@ -22,7 +22,7 @@ use super::run::{MapBackend, Summary, read_whole_map};
 use super::settings::Settings;
 use super::walk::{Kind, Walk};
 use super::wire::entries_by_key;
-use crate::mcp_client::{TRANSPORT, ToolError};
+use crate::mcp_client::{REFUSED, RPC_ERROR, TRANSPORT, ToolError};
 
 const MIB: usize = 1024 * 1024;
 
@@ -351,7 +351,11 @@ fn ended(error: ToolError) -> Ended {
         // `CONFLICT`: the map changed each time the folders above the file were read.
         "MCP_BUSY" | "CONFLICT" | DATABASE_UNAVAILABLE => return Ended::Busy(error),
         "UPLOAD_REFUSED" => error.message.split(':').next().unwrap_or_default(),
-        "ACCESS_DENIED" | "MCP_SHUTTING_DOWN" | "PROXY_REFUSED" => return stops(error),
+        // The login has no access, or the endpoint does not know the call.
+        "ACCESS_DENIED" | REFUSED | RPC_ERROR | "MCP_NO_AUTHORITY" | "MCP_SHUTTING_DOWN"
+        | "PROXY_REFUSED" => {
+            return stops(error);
+        }
         _ => "",
     };
     match reason {
@@ -957,6 +961,12 @@ mod tests {
         let others = [
             refused("ACCESS_DENIED", "changed: no"),
             refused("MCP_SHUTTING_DOWN", ""),
+            refused(
+                REFUSED,
+                "database 'a' is not held for this client (held: b)",
+            ),
+            refused(RPC_ERROR, "tool not found"),
+            refused("MCP_NO_AUTHORITY", ""),
         ];
         for error in stops.into_iter().chain(others) {
             let backend = chosen(dir.path(), &states).await;

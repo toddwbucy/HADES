@@ -44,6 +44,7 @@ pub mod task_mgmt;
 pub mod tools;
 pub mod user;
 pub mod user_add;
+pub mod user_agent;
 pub mod user_arango;
 pub mod user_certs;
 pub mod user_list;
