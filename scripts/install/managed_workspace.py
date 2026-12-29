@@ -22,7 +22,11 @@ import stat
 import subprocess
 import sys
 
-MOVING = re.compile(r"hades_reading_.+|reading_.+_(nodes|edges)")
+# The workspace store's four collections by exact name, as setup accepts them in the new
+# database (is_data_owned in workspace_setup/database.rs): any other hades_ws_ name
+# would make `diagnose` refuse after the move (g8).
+MOVING = re.compile(r"hades_reading_.+|reading_.+_(nodes|edges)"
+                    r"|hades_ws_(workspaces|entries|proposals|events)")
 VERIFIER_DIR = re.compile(r"/tmp/hades-recovery-[A-Za-z0-9_]+")
 
 
@@ -308,13 +312,13 @@ def aql_results(path):
 
 
 def cmd_moving_aql(a):
-    """List, sorted, the reading-desk collections a live collection listing names."""
+    """List, sorted, the desk and workspace collections a live listing names."""
     names = aql_results(a.file)[0]
     return "\n".join(sorted(n for n in names if MOVING.fullmatch(n)))
 
 
 def cmd_moving_dump(a):
-    """List, sorted, the reading-desk collections a dump directory holds."""
+    """List, sorted, the desk and workspace collections a dump directory holds."""
     names = {load(p)["parameters"]["name"] for p in Path(a.dump).glob("*.structure.json")}
     return "\n".join(sorted(n for n in names if MOVING.fullmatch(n)))
 

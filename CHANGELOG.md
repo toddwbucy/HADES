@@ -19,6 +19,35 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Workspaces and agent entries (g8): a workspace is scratch space in a user's own
+  database, with items, pins and notes, a request id on every write and a
+  hash-chained history. Nothing in one is in the graph. The daemon gains
+  `workspace.read`, `workspace.write` and `workspace.decide`, the MCP endpoint gains
+  eleven `workspace_*` tools, and there are two new access tiers, `Workspace` and
+  `Commit`. A clients file entry may name with `agent_of` the user's entry it is an
+  agent of. An agent reads its user's database and writes workspaces there, and
+  every other write is refused to it, `task_create`, `task_update` and
+  `workspace_delete` included. A client with neither an `arango_user` nor an
+  `agent_of` only reads workspaces. `--mcp-require-accounts` accepts an agent entry.
+  In this build an agent's calls log in to ArangoDB as its user, so HADES's own
+  checks are the only wall between an agent and its user's graph. A pointer whose
+  collection or key cannot be part of a request path is refused when it is written.
+  A `hades` from before this change does not start with an `agent_of` in the
+  clients file: remove the whole agent entry before a rollback. The `move-desk` step
+  of the ThinkPad installer carries the four workspace collections too. See
+  `docs/daemon-protocol.md` and `docs/mcp-deployment.md`.
+- `hades user agent add <name> --of <user>` and `hades user agent remove <name>` (g8)
+  make and remove the entry of a user's agent, with a token file or an identity folder
+  of its own. They need no root password. `hades user rotate` gives an agent new
+  credentials. New credentials for a user leave those of its agents valid, and stderr
+  and the report (`agents_unchanged`) name these agents.
+  `hades user remove` takes a user's agents out with it (`agents_removed`).
+  `hades user transfer` leaves each agent with its user, and reports which agents hold
+  no database now and which reach the moved one (`agents_without_database`,
+  `agents_with_access`). A transfer that stops after the clients file is saved names
+  the old owner's agents in its error. `hades user list` has the names in each user's
+  `agents` and one row for each agent in its own `agents`, and exits non-zero for an
+  agent's certificate past its stated end date. The runbook is in `deploy/systemd/README.md`.
 - The home folder map (g13 step 1): one row for each folder and file of a user's
   home folder, in that user's own database, with names, sizes and times and no
   file content. `config/schemas/home.yaml` is the schema file that makes its
@@ -29,7 +58,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   does not reach the home folder within 4,096 folders. At most two batches are
   applied at once in one daemon. The MCP tools are
   `home_list` and `home_apply`. Both are held only for a client with its own database account,
-  and only in its own database. The map relations are not in the file's
+  and only in its own database. An agent of that client reads the map and does not
+  write it. The map relations are not in the file's
   `relation_order`, so a graph load and training do not see the map. See
   `docs/daemon-protocol.md` and `docs/mcp-deployment.md`.
 - `hades-viewer map` (g13 step 1) walks the home folder, compares it with the stored
@@ -49,7 +79,6 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   private later is taken off the map by the next run. `--dry-run` lists what would be
   sent. The command reads its token and the endpoint's certificate from the identity
   folder. See "Map the home folder" in `docs/frontend-workspace.md`.
-
 - `hades user` hands out client certificates (g9). `hades user add --identity-dir`
   makes a folder with a new token, a new certificate, its private key and a copy of the
   endpoint's certificate (`--endpoint-cert` or `HADES_MCP_TLS_CERT`), and lists the

@@ -213,8 +213,9 @@ post-quantum key exchange only, so clients need OpenSSL 3.5 or later. Making
 the certificate and the hashes is in
 [MCP deployment](../../docs/mcp-deployment.md#clients-and-credentials).
 To give clients their own ArangoDB accounts, `HADES_MCP_USERS_DIR` names the
-folder of password files and `HADES_MCP_REQUIRE_ACCOUNTS` requires one for every
-client; set neither without `HADES_MCP_BIND`, and see
+folder of password files and `HADES_MCP_REQUIRE_ACCOUNTS` stops startup while any
+entry has neither an account nor a user it is an agent of; set neither without
+`HADES_MCP_BIND`, and see
 [Client accounts](../../docs/mcp-deployment.md#client-accounts-one-database-for-each-client).
 `hades user` makes the accounts and the files
 ([Users](#users-one-account-and-one-database-for-each-client)).
@@ -222,6 +223,12 @@ client; set neither without `HADES_MCP_BIND`, and see
 connection, `/healthz` included, and stops startup while any client in the clients
 file lists none; do not set it without `HADES_MCP_BIND` either, and see
 [Client certificates](../../docs/mcp-deployment.md#client-certificates).
+
+**An agent of a user gets its own entry.** `hades user agent add` makes it, with a token
+or an identity folder of its own ([An agent of a user](#an-agent-of-a-user)). The agent's
+calls log in to ArangoDB as its user, so HADES's own checks are all that keep it from
+writing the user's graph. See
+[Agent entries](../../docs/mcp-deployment.md#agent-entries).
 
 **Binding is not reaching.** If the host runs a firewall, a bind to a
 non-loopback address still needs that port opened, and testing from the server
@@ -244,7 +251,9 @@ one database at most. What the daemon does with them is in
 | `hades user list` | shows every user, and what differs from what ArangoDB holds |
 | `hades user transfer` | gives a user's database to another user |
 | `hades user rotate` | gives a user a new token, or a new certificate with its token. Also a new password |
-| `hades user remove` | deletes a user. Its database stays |
+| `hades user remove` | deletes a user, and the entries of its agents. Its database stays |
+| `hades user agent add` | makes an agent of a user: an entry with its own token or certificate |
+| `hades user agent remove` | takes an agent's entry out. Its user stays |
 
 These are manual steps. They are CLI commands only: the daemon and the MCP endpoint
 have none of them.
@@ -568,8 +577,9 @@ it needs the same user as the other commands. The report holds:
 
 | Field | What it holds |
 |---|---|
-| `users` | each user's name, tier, account and database, its `cert_sha256`, `cert_not_after` and `cert_days_left` (null when the entry lists none), and `differs` |
-| `other_clients` | the entries without an account, which this command does not manage |
+| `users` | each user's name, tier, account and database, its `cert_sha256`, `cert_not_after` and `cert_days_left` (null when the entry lists none), the names of its `agents`, and `differs` |
+| `agents` | each agent's name, the user it is an agent of (`agent_of`), the same three certificate fields, and `differs`, which holds only a certificate past its date |
+| `other_clients` | the entries with neither an account nor an `agent_of`, which this command does not manage |
 | `unfinished_setups` | setups that stopped, or that are running now |
 | `ownerless_databases` | databases whose user was removed |
 | `problems` | a missing clients file, or a record in the users folder that cannot be used |
@@ -608,7 +618,7 @@ change that. In every other case the exit code is not 0, so a script can go by i
 
 `-f table` prints the `users` rows only. Every difference, problem, unfinished setup and
 database without an owner is also one line on stderr, in every format. For the
-`other_clients`, use `-f json`.
+`other_clients`, and for the certificates of the `agents`, use `-f json`.
 
 An unfinished setup is not always a stopped one. A `hades user add` or a
 `hades user transfer --new` that is running now shows the same way. Check that none is
@@ -643,6 +653,12 @@ file whose account reaches the database gets an explicit `none` on it.
 Leave out `--new`, `--tier` and `--token-file` when `desk` is already a user that holds
 no database.
 
+An agent stays with its user and does not move with the database. An agent of `laptop`
+keeps its entry and its token, and reaches nothing, as `laptop` does. It would reach the
+next database that `laptop` gets. An agent of `desk` reads `laptop_kb` from the restart
+on, and writes workspaces in it. The report names both kinds, in
+`agents_without_database` and `agents_with_access`, and each has a line on stderr.
+
 `transfer` opens only a database that the clients file gives to a user, or that a
 left-database record names (see **Remove a user**). For any other it says
 `so this command does not open it. Nothing was changed.`
@@ -661,6 +677,16 @@ the move can be taken back it gives the command: `To take the move back, run ...
 an entry with an `arango_user`: they delete that account, or change its password. They
 refuse `root`, `hades` and the account that `--service-account` names. A shared account
 under any other name is not protected.
+
+**A user that has agents.** An agent's token and certificate are its own. New ones for the
+user do not change them, and they stay valid. stderr says so and names the agents, and
+the report has the names in `agents_unchanged`. A new password reaches the agents too:
+their calls log in with it from the restart on.
+
+**After a theft**, rotate the user, and each agent that ran on the stolen machine:
+`hades user rotate <agent> --identity-dir <folder>`, or `--token-file` for an agent
+without a certificate. `hades user agent remove <agent>` ends one that is not needed any
+more. Then restart the daemon at once: until then the old tokens still work.
 
 **A lost token, or a reinstalled client.** This makes a new token. It needs no root
 password:
@@ -712,7 +738,8 @@ hades user rotate laptop --password
 ```
 
 Restart the daemon right after it. ArangoDB takes only the new password, and the daemon
-logs in with the old one until it restarts, so the user's calls fail until then.
+logs in with the old one until it restarts, so the user's calls, and those of its agents,
+fail until then.
 
 `--password` works in one run with `--token-file` or with `--identity-dir`, and the
 password goes first. In the report, `password_rotated` and `token_rotated` are `true`,
@@ -734,7 +761,9 @@ hades user remove laptop --force
 ```
 
 Without `--force` it refuses, and says what it would delete. The ArangoDB account goes
-first, then the password file and the entry. A removal that stopped is finished by the
+first, then the password file and the entry. The entries of the user's agents go in the
+same save, and `agents_removed` in the report names them. A removal that stopped is
+finished by the
 same command. Do not restart the daemon before it is finished: with the password file
 gone and the entry still there, the daemon does not start, for any client. Then restart
 the daemon. If no client is left, it does not start until one is added.
@@ -770,7 +799,7 @@ Each one also has a line on stderr:
 |---|---|---|
 | `<users folder>/<account>.password` | `0640`, the folder's group | until `remove` |
 | `<users folder>/<name>.setup.json` | `0600` | until the setup is finished or cleared. It holds the id of the database that the setup made, and no secret |
-| `<users folder>/<name>.rotate.json` | `0600` | while a rotation with `--identity-dir` runs, or after it stopped, until one is finished or the user is removed. It holds hashes and a date, and no secret |
+| `<users folder>/<name>.rotate.json` | `0600` | while a rotation with `--identity-dir` runs, or after it stopped, until one is finished or the user or agent is removed. It holds hashes and a date, and no secret |
 | `<users folder>/<database>.left.json` | `0600` | until a `transfer` of that database |
 | `<users folder>/.lock` | `0600` | always. A second `hades user` command that changes something is refused while the first one runs. Anything else with that name, such as a link or a folder, is refused too: if no `hades user` command is running, remove it by hand |
 | the clients file | `0640` and the users folder's group when it is new, else as it was | always |
@@ -788,8 +817,36 @@ rotation that stopped: delete the folder and rotate again. For a left-database r
 database any more.
 
 The clients file is written whole each time. Entries made by hand are kept, with their
-certificate fields. Comments are not. Do not edit the file while a `hades user` command
+`agent_of` and certificate fields. Comments are not. Do not edit the file while a `hades user` command
 runs, because the edit can be lost.
+
+### An agent of a user
+
+An agent is a client of its own that works for one user. It reads the user's database
+and writes workspaces there, and nothing else. Neither command needs a root password,
+because an agent has no ArangoDB account. They change files alone:
+
+```sh
+hades user agent add reader --of laptop --token-file ./reader.token
+hades user agent add reader --of laptop --identity-dir /var/lib/hades-identities/reader
+hades user agent remove reader
+```
+
+The first two are the two ways to add one, and one of the two flags must be given. The
+rules for the token file and for the identity folder are those of `hades user add`: carry
+it to the agent, delete it here, and restart the daemon. With
+`HADES_MCP_REQUIRE_CLIENT_CERTS` on, use the identity folder.
+
+- `add` is refused when the name is in the clients file, when `--of` does not name a user
+  with an account, while the setup of either name is unfinished, and when something is at
+  the path. A run that is refused, or whose save of the clients file fails, leaves no new
+  token and no new key. A run that was killed can leave them. They open nothing: delete
+  them, and run the command again.
+- `remove` takes the entry out. The agent's token works until the restart, so after a
+  theft restart at once.
+- `hades user rotate reader --token-file` or `--identity-dir` gives an agent new
+  credentials, as for a user. `--password` is refused, because an agent has none.
+- `hades user remove` and `hades user transfer --to` refuse the name of an agent.
 
 ## Moving an endpoint from the shared login to accounts
 

@@ -47,8 +47,9 @@ pub struct McpOptions {
     /// Folder of `<account>.password` files (s34). Needed once any client in
     /// the clients file has an `arango_user`.
     pub users_dir: Option<std::path::PathBuf>,
-    /// Refuse to start while any client has no account (s34), so that none is
-    /// left running on the shared login by omission.
+    /// Refuse to start while any client has neither an account (s34) nor a user
+    /// it is an agent of (g8), so that none is left running on the shared login
+    /// by omission.
     pub require_accounts: bool,
     /// Refuse a client with no certificate in the handshake, and refuse to
     /// start while any client lists none (g9).

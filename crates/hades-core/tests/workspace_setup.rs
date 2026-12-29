@@ -840,13 +840,17 @@ async fn data_owned_collections_are_tolerated_by_identical_retries() {
                     ("reading_s_abc_nodes", 2),
                     ("reading_s_abc_edges", 3),
                     ("reading_fixture_edges", 3),
+                    ("hades_ws_workspaces", 2),
+                    ("hades_ws_entries", 2),
+                    ("hades_ws_proposals", 2),
+                    ("hades_ws_events", 2),
                 ],
             )
             .await;
             let retried = setup.run(request.clone()).await.unwrap();
             assert_eq!(retried, receipt);
             assert_eq!(retried.step, SetupStep::Complete);
-            for name in ["hades_schema", "reading_s_abc_edges"] {
+            for name in ["hades_schema", "reading_s_abc_edges", "hades_ws_entries"] {
                 assert_untouched(&pool, name).await;
             }
             crud::create_collection(&pool, "authored", Some(2))
