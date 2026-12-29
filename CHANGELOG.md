@@ -28,8 +28,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   database account, in its own database and folder. `home.list` with `chosen` pages
   the chosen files and says of each whether its copy is held. A `gone` op of
   `home.apply` also removes the file's copy, unless the row is kept and a choice
-  still covers it. No MCP tool sends these two commands yet, so no client can upload
-  until a later change adds the tools. See `docs/daemon-protocol.md`.
+  still covers it. The MCP tools `home_choose` and `home_put` send the two commands,
+  and `home_list` takes `chosen`. A malformed upload is answered without repeating
+  what was sent, and so is a call whose `arguments` are no object. A daemon request
+  that is a JSON list is refused. See `docs/daemon-protocol.md`.
 - A folder for the files that users upload (g13 step 2). `--mcp-user-files-dir`
   (`HADES_MCP_USER_FILES_DIR`) names it, and each client with its own database
   account has its own part of it, in which `db_figure` shows it the pictures.

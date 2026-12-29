@@ -1457,6 +1457,10 @@ struct HomeListArgs {
     to: Option<String>,
     #[schemars(description = "Whether each row carries its `path`. Default true.")]
     paths: Option<bool>,
+    #[schemars(
+        description = "True gives only the present files that a choice covers, each with `upload`. Default false."
+    )]
+    chosen: Option<bool>,
     #[schemars(description = "Maximum rows in the page, 1 to 2000 (default 1000)")]
     limit: Option<u32>,
     #[schemars(description = "The `next` value of the page before")]
@@ -1477,6 +1481,110 @@ struct HomeApplyArgs {
         description = "The changes, in order. Each is an object with `op`, a `key`, and for add, change and back a `node` that holds the row's kind and metadata."
     )]
     ops: Vec<serde_json::Value>,
+}
+
+// No type of the choices drops a field that it does not know (g13 step 2). A
+// `pattern` for `patterns`, dropped without a word, would choose a whole folder.
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HomeChooseArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(
+        description = "Choices to set. One replaces the choice that its node holds with the same rule. At most 100 in `set` and `remove` together."
+    )]
+    set: Option<Vec<HomeChoiceArg>>,
+    #[schemars(description = "Choices to remove. One that is not held changes nothing.")]
+    remove: Option<Vec<HomeUnchooseArg>>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+struct HomeChoiceArg {
+    #[schemars(
+        description = "Row key of a folder or a file in the home map, `root` for the home folder"
+    )]
+    node: String,
+    #[schemars(description = "What the choice says about what it covers: `include` or `exclude`")]
+    rule: HomeRuleArg,
+    #[schemars(
+        description = "File name patterns with `*` and `?`, letter case ignored: at most 16, each of at most 64 bytes. Omitted: every name."
+    )]
+    patterns: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+struct HomeUnchooseArg {
+    #[schemars(description = "Row key of the folder or file, `root` for the home folder")]
+    node: String,
+    #[schemars(description = "Rule of the choice to remove. Omitted: both.")]
+    rule: Option<HomeRuleArg>,
+}
+
+#[derive(Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+enum HomeRuleArg {
+    Include,
+    Exclude,
+}
+
+impl From<HomeRuleArg> for hades_core::home::choice::Rule {
+    fn from(rule: HomeRuleArg) -> Self {
+        match rule {
+            HomeRuleArg::Include => Self::Include,
+            HomeRuleArg::Exclude => Self::Exclude,
+        }
+    }
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HomePutFields {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = "Row key of the file in the home map")]
+    key: String,
+    #[schemars(description = "SHA-256 of the whole file, 64 lowercase hex characters")]
+    sha256: String,
+    #[schemars(description = "Size of the whole file in bytes, as the map holds it")]
+    size: u64,
+    #[schemars(description = "Modification time of the file, as the map holds it")]
+    mtime: String,
+    #[schemars(description = "Byte of the file at which `data` starts (default 0)")]
+    offset: Option<u64>,
+    #[schemars(
+        description = "One part of the file in base64 with padding. Omitted: the call asks whether the copy is held."
+    )]
+    data: Option<String>,
+}
+
+/// The arguments of `home_put`, with a parse of their own (g13 step 2).
+///
+/// rmcp parses the arguments before any code of this endpoint runs and answers
+/// with the error of that parse, and serde's errors repeat what was sent. Here that can be the content of a file, so every error is
+/// [`PUT_SHAPE`](hades_core::home::model::PUT_SHAPE).
+struct HomePutArgs(HomePutFields);
+
+impl<'de> serde::Deserialize<'de> for HomePutArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        HomePutFields::deserialize(from)
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom(hades_core::home::model::PUT_SHAPE))
+    }
+}
+
+impl schemars::JsonSchema for HomePutArgs {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        HomePutFields::schema_name()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        HomePutFields::json_schema(generator)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1582,7 +1690,11 @@ impl HadesMcpServer {
         };
         // Chosen by the command itself, so no other tool can end up in the
         // context that skips the served-database check (s34).
-        let dispatch = if matches!(cmd, DaemonCommand::DbCreateDatabase(_)) {
+        let creates = matches!(cmd, DaemonCommand::DbCreateDatabase(_));
+        // The payload holds it all. A part of an upload is 10.7 MiB, and this
+        // would keep a second one until the dispatch ends (g13 step 2).
+        drop(cmd);
+        let dispatch = if creates {
             self.dispatcher.dispatch_creation(target, policy, payload)
         } else {
             self.dispatcher.dispatch(target, policy, payload)
@@ -2200,7 +2312,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "The stored map of the home folder of the client that owns this database: one row for each mapped folder and file, with its name, the key of its folder, its path below the home folder, size, times, route (code, document or unrouted) and state (mapped, current, drifted, gone). The map holds no file content. A path is made when a page is read and is not a stored field, so `db_get`, `db_lookup` and the graph tools return rows without one. Without a folder the whole map is paged. With `folder` (a row key) or `path`, the rows directly inside that folder, or everything below it with `below`. A `path` that names a file gives that file's one row. A page below a folder walks every row below it, so its cost follows the size of that folder. At most two such walks run at once, for all clients together, and one more is refused with CONFLICT. `paths: false` leaves the path out of the rows. Filters: part of a name, extension, state, kind, and a date range on first_seen, mtime or gone_at. A closed folder is one row with the reason. No present row is below it, but a gone row from an earlier run can still be listed there. Limit defaults to 1000, capped at 2000, and a page also ends at 1 MiB. `next` holds the cursor of the following page. `revision` changes whenever the map changes. Held only for a client with its own database account."
+        description = "The stored map of the home folder of the client that owns this database: one row for each mapped folder and file, with its name, the key of its folder, its path below the home folder, size, times, route (code, document or unrouted) and state (mapped, current, drifted, gone). The map holds no file content. A path is made when a page is read and is not a stored field, so `db_get`, `db_lookup` and the graph tools return rows without one. Without a folder the whole map is paged. With `folder` (a row key) or `path`, the rows directly inside that folder, or everything below it with `below`. A `path` that names a file gives that file's one row. A page below a folder walks every row below it, so its cost follows the size of that folder. At most two such walks run at once, for all clients together, and one more is refused with CONFLICT. `paths: false` leaves the path out of the rows. `chosen: true` gives only the present files that a choice covers, each with `upload`: kept, wanted, or not_taken with the reason in `why`. Such a page can be empty while `next` is set. Filters: part of a name, extension, state, kind, and a date range on first_seen, mtime or gone_at. A closed folder is one row with the reason. No present row is below it, but a gone row from an earlier run can still be listed there. Limit defaults to 1000, capped at 2000, and a page also ends at 1 MiB. `next` holds the cursor of the following page. `revision` changes whenever the map changes. Held only for a client with its own database account."
     )]
     async fn home_list(
         &self,
@@ -2223,9 +2335,7 @@ impl HadesMcpServer {
                 from: a.from,
                 to: a.to,
                 paths: a.paths,
-                // The tool takes this argument with the upload tools, in Task 8
-                // of g13 step 2.
-                chosen: None,
+                chosen: a.chosen,
                 limit: a.limit,
                 cursor: a.cursor,
             }),
@@ -2250,6 +2360,65 @@ impl HadesMcpServer {
                 ops: a.ops,
                 // The service sets both from the credential (g13).
                 caller: None,
+                files: None,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set and remove the choices of the home map, and list the choices held. A choice names a folder or a file by its row key, with the rule `include` or `exclude`. A file follows the nearest choice at or above it, and a file with none is not chosen. A choice on a folder may hold patterns such as `*.pdf`, matched against file names. With patterns, `include` covers only the names that match, and `exclude` takes out only the names that match. A choice follows its folder when the folder is renamed. The reply lists every choice with its path, at most 500 in one map. A call with neither `set` nor `remove` changes no choice. The backend's copy of a file that is no longer chosen is removed later, and what was read from it stays. Requires provisioning, and writes only into the client's own database."
+    )]
+    async fn home_choose(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<HomeChooseArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        use hades_core::home::{choice::Choice, model};
+        let set = a.set.unwrap_or_default().into_iter().map(|choice| Choice {
+            node: choice.node,
+            rule: choice.rule.into(),
+            patterns: choice.patterns.unwrap_or_default(),
+        });
+        let remove = a.remove.unwrap_or_default().into_iter();
+        let remove = remove.map(|choice| model::Unchoose {
+            node: choice.node,
+            rule: choice.rule.map(Into::into),
+        });
+        self.run(
+            "home_choose",
+            &parts,
+            a.db,
+            DaemonCommand::HomeChoose(model::ChooseParams {
+                set: set.collect(),
+                remove: remove.collect(),
+                // The service sets it from the credential (g13).
+                caller: None,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Store the backend's copy of one chosen file of the home folder. The front end sends it. A call names the file by its row key, with its SHA-256, size and modification time, and never by a path. Without `data`, the reply says whether the copy is held, and bytes this user already holds under that hash are taken with nothing sent. `data` is one part of the file in base64, at most 8 MiB before encoding, and `offset` is where the part starts. The copy is in place only when the whole file has arrived and its hash is the one named. One copy is held for each file, and a later upload replaces it. A refusal comes back as UPLOAD_REFUSED with a reason first: off, not_mapped, gone, not_chosen, not_taken, too_large, changed, out_of_order, hash_mismatch, quota, no_space, busy or unavailable. Requires provisioning, and writes only into the client's own folder."
+    )]
+    async fn home_put(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(HomePutArgs(a)): Parameters<HomePutArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "home_put",
+            &parts,
+            a.db,
+            DaemonCommand::HomePut(hades_core::home::model::PutParams {
+                key: a.key,
+                sha256: a.sha256,
+                size: a.size,
+                mtime: a.mtime,
+                offset: a.offset,
+                data: a.data,
+                // The service sets it from the credential (g13).
                 files: None,
             }),
         )
@@ -2326,7 +2495,9 @@ impl ServerHandler for HadesMcpServer {
              `graph_neighbors` and `graph_traverse` on the graph `home_map` read the stored \
              rows, which hold a folder key and a name and no path. A traversal with no graph \
              named is refused while the database holds two graphs. The map holds names, sizes \
-             and times, never file content. `home_apply` writes it and needs provisioning.\n\n\
+             and times, never file content. `home_apply` writes it. `home_choose` holds which \
+             folders and files are chosen for reading, and `home_put` takes the front end's \
+             copy of a chosen file. All three need provisioning.\n\n\
              Ownership: `ingest_start` rewrites rows and edges its files own. \
              `kg_add_node` and `kg_add_edge` write into separate authored \
              collections, so re-ingest does not replace those rows. An authored \
@@ -2376,8 +2547,41 @@ async fn enforce_body_limit_with_timeout(
             return (StatusCode::REQUEST_TIMEOUT, "MCP request body timed out").into_response();
         }
     };
+    if let Some(refusal) = refuse_arguments_that_are_no_object(&bytes) {
+        return refusal;
+    }
     next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
         .await
+}
+
+/// Refuse a call whose `arguments` are not an object, before rmcp reads it.
+///
+/// rmcp answers such a call with the value itself and logs that answer, and in a
+/// `home_put` the value can be a part of a file (g13 step 2). Every other call
+/// goes on as it is, one that cannot be read here too.
+fn refuse_arguments_that_are_no_object(body: &[u8]) -> Option<Response> {
+    #[derive(serde::Deserialize)]
+    struct Call<'a> {
+        id: serde_json::Value,
+        #[serde(borrow)]
+        params: Params<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Params<'a> {
+        #[serde(borrow)]
+        arguments: &'a serde_json::value::RawValue,
+    }
+    let call: Call = serde_json::from_slice(body).ok()?;
+    let arguments = call.params.arguments.get();
+    if arguments.starts_with('{') || arguments == "null" {
+        return None;
+    }
+    let refusal = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": call.id,
+        "error": {"code": -32602, "message": "the arguments of a call are a JSON object"},
+    });
+    Some(axum::Json(refusal).into_response())
 }
 
 /// Refuse any `/mcp` request that is not HTTP/1.0 or HTTP/1.1 with 505.
@@ -3825,7 +4029,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 28);
+        assert_eq!(listed.len(), 30);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -3865,7 +4069,9 @@ mod tests {
                 "graph_neighbors",
                 "graph_traverse",
                 "home_apply",
+                "home_choose",
                 "home_list",
+                "home_put",
                 "ingest_start",
                 "ingest_status",
                 "kg_add_edge",
@@ -4207,7 +4413,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 28);
+        assert_eq!(tools.len(), 30);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);

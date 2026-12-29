@@ -428,7 +428,7 @@ async fn every_agent_facing_text_reads_as_a_catalog_not_directions() {
         }
         descriptions(&value["result"]["tools"], &mut texts);
     }
-    assert!(texts.len() > 28, "found only {} texts", texts.len());
+    assert!(texts.len() > 30, "found only {} texts", texts.len());
     let offending: Vec<String> = texts
         .iter()
         .filter_map(|text| {
@@ -518,7 +518,41 @@ fn the_new_refusals_read_as_a_catalog() {
         "an extension holds at most 379 bytes",
         "a time holds at most 30 bytes",
         "two walks below a folder are running, and no more than two run at once",
-        "the map changed each time the paths of this page were read",
+        "the map changed each time this page was read",
+        "chosen is about files",
+        // `home_choose`, from `home/choose.rs` and `home/choice.rs` (g13 step 2).
+        "one call holds at most 100 choices and this one holds 101. Nothing was changed",
+        "one map holds at most 500 choices and this one would hold 501. Nothing was changed",
+        "one choice holds at most 16 patterns. Nothing was changed",
+        "a node is a row key of the home map, or root. Nothing was changed",
+        "node 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is set twice with one rule. Nothing was \
+         changed",
+        "the choices were changed as asked, and only the list of them could not be read: \
+         reading the choices of the home map",
+        "home_choices holds a row that home_choose does not write: root-include",
+        // `home_put`, from `home/put.rs` and `home/files.rs`.
+        hades_core::home::model::PUT_SHAPE,
+        "a file is named by its row key in the home map",
+        "a hash is 64 lowercase hex characters",
+        "an offset is where data starts, and this call has no data",
+        "a part holds 1 byte to 8388608 bytes",
+        "data is base64 with padding",
+        "the part ends after the size named",
+        "off: this endpoint keeps no copies of chosen files",
+        "too_large: one file holds at most 5 bytes here and this one holds 6",
+        "not_mapped: no file with key 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is in the home map",
+        "gone: file 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is gone from the home folder",
+        "not_chosen: no choice covers file 3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+        "not_taken: file 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is chosen and not uploaded (media)",
+        "changed: the map holds another size or time for file 3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+        "changed: the map's row of file 3f8a1c5e9b2d4760a1c3e5f7092b4d68 changed while the \
+         file was sent",
+        "out_of_order: this upload holds 5 bytes of file 3f8a1c5e9b2d4760a1c3e5f7092b4d68 \
+         and the part starts at 9",
+        "quota: this user's copies hold 5 bytes, and the most held for one user is 5",
+        "no_space: the backend's disk is at the reserve it keeps free",
+        "busy: another upload of this user is being written",
+        "unavailable: this user's folder on the backend is not usable",
     ] {
         assert!(directive_phrases(text).is_empty(), "{text}");
     }
@@ -586,6 +620,170 @@ async fn home_apply_reaches_the_dispatcher_with_the_fixture_ops() {
     assert_eq!(dispatched_frame("home_apply", claimed).await, expected);
 }
 
+fn home_fixture(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+
+#[tokio::test]
+async fn home_list_passes_chosen_on() {
+    for chosen in [true, false] {
+        let frame = dispatched_frame("home_list", json!({"chosen": chosen})).await;
+        assert_eq!(frame["params"]["chosen"], json!(chosen));
+    }
+}
+
+#[tokio::test]
+async fn home_choose_reaches_the_dispatcher_with_the_fixture() {
+    let call = home_fixture(include_str!(
+        "../../../hades-core/testdata/home/choose_call.json"
+    ));
+    // The defaults filled in: no patterns, and both rules.
+    let mut params = call.clone();
+    params["set"][1]["patterns"] = json!([]);
+    params["remove"][0]["rule"] = Value::Null;
+    let expected = json!({"command": "home.choose", "params": params});
+    assert_eq!(dispatched_frame("home_choose", call).await, expected);
+
+    // With neither list it asks for the choices held.
+    let frame = dispatched_frame("home_choose", json!({})).await;
+    assert_eq!(frame["params"], json!({"set": [], "remove": []}));
+    let one = json!({"remove": [{"node": "root", "rule": "exclude"}]});
+    let frame = dispatched_frame("home_choose", one).await;
+    assert_eq!(frame["params"]["remove"][0]["rule"], "exclude");
+}
+
+/// A field that is dropped without a word would choose more than was asked for:
+/// `pattern` for `patterns` would choose a whole folder.
+#[tokio::test]
+async fn home_choose_refuses_a_field_it_does_not_know() {
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    for arguments in [
+        json!({"set": [{"node": "root", "rule": "include", "pattern": ["*.pdf"]}]}),
+        json!({"remove": [{"node": "root", "rules": "include"}]}),
+        json!({"sets": []}),
+        json!({"set": [{"node": "root", "rule": "maybe"}]}),
+        json!({"caller": "reader"}),
+    ] {
+        let value = call_tool(&router, 44, "home_choose", arguments).await;
+        assert_eq!(value["result"]["isError"], json!(true), "{value}");
+    }
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn home_put_reaches_the_dispatcher_with_the_fixture() {
+    let call = home_fixture(include_str!(
+        "../../../hades-core/testdata/home/put_call.json"
+    ));
+    let expected = json!({"command": "home.put", "params": call});
+    assert_eq!(dispatched_frame("home_put", call.clone()).await, expected);
+
+    // The question, with neither data nor offset.
+    let mut question = call.clone();
+    for field in ["data", "offset"] {
+        question.as_object_mut().unwrap().remove(field);
+    }
+    let frame = dispatched_frame("home_put", question).await;
+    assert_eq!(frame["params"]["data"], Value::Null);
+    assert_eq!(frame["params"]["offset"], Value::Null);
+
+    // The database goes to the pool lookup, and never into the frame.
+    let fake = ok_fake();
+    let mut named = call;
+    named["db"] = json!("laptop_kb");
+    call_tool(&router(fake.clone()), 45, "home_put", named).await;
+    let (db, _, frame) = &fake.calls()[0];
+    assert_eq!(db.named.as_deref(), Some("laptop_kb"));
+    assert_eq!(frame, &expected);
+}
+
+/// The library parses the arguments before the service sees them, and its error
+/// repeats a value of the wrong type (g13 step 2). In a `home_put` that can be a
+/// part of a file, so neither the answer nor the log may hold it.
+#[tokio::test]
+async fn a_malformed_home_put_never_comes_back_or_gets_logged() {
+    use hades_core::home::model::PUT_SHAPE;
+    const PART: &str = "c2VjcmV0IGZpbGUgdGV4dA==";
+
+    let lines = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || LogLines(sink.clone()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // With one subscriber alone, another test's thread could decide that a line
+    // is off.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    let good = home_fixture(include_str!(
+        "../../../hades-core/testdata/home/put_call.json"
+    ));
+    let with = |field: &str, value: Value| {
+        let mut call = good.clone();
+        call[field] = value;
+        call
+    };
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    let mut lacking = with("data", json!(PART));
+    lacking.as_object_mut().unwrap().remove("key");
+    for arguments in [
+        with("offset", json!(PART)),
+        with("size", json!(PART)),
+        with("db", json!([PART])),
+        with("data", json!([PART])),
+        with("data", json!({PART: PART})),
+        with(PART, json!("x")),
+        with("path", json!(PART)),
+        lacking,
+    ] {
+        let value = call_tool(&router, 46, "home_put", arguments).await;
+        assert_eq!(value["result"]["isError"], json!(true), "{value}");
+        let message = value["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(message.ends_with(PUT_SHAPE), "{message}");
+        assert!(!value.to_string().contains("c2Vjc"), "{value}");
+    }
+
+    // The library repeats arguments that are no object at all, and logs them.
+    for arguments in [json!(PART), json!([PART])] {
+        let body = modern_body(
+            47,
+            "tools/call",
+            json!({"name": "home_put", "arguments": arguments}),
+            meta("2026-07-28", "t"),
+        );
+        let headers = modern_headers("2026-07-28", "tools/call", Some("home_put"));
+        let (_, _, value) = post(&router, &body, &headers).await;
+        assert_eq!(value["id"], 47, "{value}");
+        assert_eq!(
+            value["error"],
+            json!({"code": -32602, "message": "the arguments of a call are a JSON object"})
+        );
+    }
+
+    assert!(fake.calls().is_empty(), "a malformed call was dispatched");
+    let logged = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+    assert!(!logged.is_empty(), "the log was not captured");
+    assert!(!logged.contains("c2Vjc"), "{logged}");
+}
+
+#[tokio::test]
+async fn an_upload_part_of_8_mib_fits_one_request() {
+    use base64::Engine as _;
+    let part = vec![7_u8; hades_core::home::files::PART_BYTES];
+    let data = base64::engine::general_purpose::STANDARD.encode(&part);
+    let mut call = home_fixture(include_str!(
+        "../../../hades-core/testdata/home/put_call.json"
+    ));
+    call["size"] = json!(part.len());
+    call["data"] = json!(data);
+    let frame = dispatched_frame("home_put", call).await;
+    assert_eq!(frame["params"]["data"].as_str().unwrap().len(), data.len());
+}
+
 #[test]
 fn the_directive_check_catches_a_planted_instruction() {
     let found = directive_phrases("Orient yourself. Call this first in a new session.");
@@ -612,7 +810,7 @@ async fn modern_tools_list_has_no_session_header() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_json_content_type(&headers);
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 28);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 30);
 }
 
 #[tokio::test]
@@ -627,7 +825,7 @@ async fn legacy_tools_list_without_session_succeeds() {
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 28);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 30);
 }
 
 #[tokio::test]

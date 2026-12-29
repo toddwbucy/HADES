@@ -374,6 +374,14 @@ pub struct ParsedRequest {
 pub fn parse_request(payload: &[u8]) -> Result<ParsedRequest, DaemonResponse> {
     let frame: Value = serde_json::from_slice(payload)
         .map_err(|e| DaemonResponse::err("MALFORMED_JSON", e.to_string()))?;
+    // serde reads a list as the command too, and the check for a `home.put` below
+    // would not see it (g13 step 2).
+    if !frame.is_object() {
+        return Err(DaemonResponse::err(
+            "MALFORMED_JSON",
+            "a request is a JSON object",
+        ));
+    }
 
     let request_id = frame
         .get("request_id")
@@ -865,6 +873,15 @@ mod tests {
         let resp = parse_request(b"not json at all").unwrap_err();
         assert!(!resp.success);
         assert_eq!(resp.error_code.as_deref(), Some("MALFORMED_JSON"));
+    }
+
+    /// serde would read this list as a `home.put` and repeat what is in it.
+    #[test]
+    fn parse_rejects_a_list_and_repeats_nothing_of_it() {
+        let payload = br#"["home.put", {"offset": "c2VjcmV0"}]"#;
+        let resp = parse_request(payload).unwrap_err();
+        assert_eq!(resp.error_code.as_deref(), Some("MALFORMED_JSON"));
+        assert_eq!(resp.error.as_deref(), Some("a request is a JSON object"));
     }
 
     #[test]

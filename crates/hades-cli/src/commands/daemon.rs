@@ -1343,7 +1343,8 @@ mod tests {
     }
 
     /// g13 step 2: a part of a file is in the request, and no line of the log at
-    /// `info` or above holds it, whatever becomes of the request. It stands here
+    /// `info` or above holds it, for an upload that the map refuses and for three
+    /// that are malformed. It stands here
     /// because `hades-core` has no subscriber to read the log with.
     #[tokio::test]
     async fn no_log_line_holds_what_an_upload_sent() {

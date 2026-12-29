@@ -46,6 +46,8 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 | `hades_schema` | `graph_list` and `orient` show derived parts, raw documents by key only | PARTIAL |
 | Authored graphs `NAME_nodes`, `NAME_edges`, and reading-workspace graphs | `graph_list`, `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
 | `home_folders`, `home_files`, `home_contains_edges` (g13 step 1, only in the database of a client with its own account) | `home_list`, `db_get`, `db_lookup` (not on `home_contains_edges`), `graph_neighbors`, `graph_traverse` | ROUTE |
+| `home_choices` (g13 step 2, the same databases) | `home_choose` with no change, `db_lookup` on `node` | ROUTE |
+| The kept copies of chosen files (g13 step 2, files and not rows) | `db_figure` for a stored picture | PARTIAL |
 | Graphable `NAME_imports` | `db_get` or `db_lookup` by key only | PARTIAL |
 | `hades_ingest_jobs` | `ingest_status` by job id (no list of jobs) | ROUTE |
 | `hades_reading_sessions`, `hades_reading_events`, `hades_reading_exchanges` | `reading_context`, `reading_exchange_context` | ROUTE |
@@ -78,13 +80,13 @@ Every daemon command is classified into exactly one tier:
 | Tier | Who | What | Count |
 |------|-----|------|-------|
 | **Agent** | Model/AI agents | Bounded reads, task management, semantic search, graph traversal, code quality, the home map | 43 |
-| **Provisioning** | A connection that was granted provisioning | What a client needs to build and fill its own graph | 8 |
+| **Provisioning** | A connection that was granted provisioning | What a client needs to build and fill its own graph | 10 |
 | **Admin** | Human operators | Raw AQL, schema mutation, unbounded writes, destructive operations | 19 |
 | **Internal** | Any caller | System diagnostics, health checks — not part of model vocabulary | 6 |
 
-The counts are those of `DaemonCommand::access_tier()` at g13 step 1. The sections below do not list every command.
+The counts are those of `DaemonCommand::access_tier()` at g13 step 2. The sections below do not list every command.
 
-The Provisioning commands are `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `reading.propose` and `home.apply`. `home.apply` applies one batch of changes to the home map, and only a client with its own database account reaches it.
+The Provisioning commands are `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `reading.propose`, `home.apply`, `home.choose` and `home.put`. `home.apply` applies one batch of changes to the home map, `home.choose` changes which of its files are chosen, and `home.put` takes the copy of a chosen file. Only a client with its own database account reaches these three.
 
 **Enforcement**: `DaemonCommand::access_tier()` returns the tier. The daemon rejects `Admin` commands from agent sessions with `WriteDenied`.
 
@@ -173,7 +175,7 @@ Models manage their own work through the full task lifecycle:
 
 | Command | Parameters | Returns | Purpose |
 |---------|-----------|---------|---------|
-| `home.list` | `folder?`, `path?`, `below?`, `kind?`, `name?`, `ext?`, `state?`, `date_field?`, `from?`, `to?`, `paths?`, `limit?`, `cursor?` | One page of map rows with their paths, the map revision and the next cursor | Read the stored map of the home folder. Held only for a client with its own database account |
+| `home.list` | `folder?`, `path?`, `below?`, `kind?`, `name?`, `ext?`, `state?`, `date_field?`, `from?`, `to?`, `paths?`, `chosen?`, `limit?`, `cursor?` | One page of map rows with their paths, the map revision and the next cursor | Read the stored map of the home folder. Held only for a client with its own database account |
 
 ---
 

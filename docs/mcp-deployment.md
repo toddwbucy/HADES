@@ -24,6 +24,7 @@ context for the whole session, so the surface has to earn its size.
 | `task_list` / `task_show` / `task_create` / `task_update` | kanban board |
 | `kg_create` / `kg_add_node` / `kg_add_edge` | create an authored graph and add nodes or links to processed documents |
 | `home_list` / `home_apply` | page and change the stored map of a client's home folder, only for a [client with its own account](#the-home-map) |
+| `home_choose` / `home_put` | choose what is read from the home folder, and take the front end's copy of a chosen file, for the same clients |
 
 Every call is serialized to the daemon frame format and routed through the
 same parse/authorize/dispatch path the Unix socket uses, under an Agent ceiling
@@ -36,7 +37,8 @@ may connect authored nodes to existing `documents` or `codebase_files` rows.
 `ingest_start` still rewrites the rows and edges its source files own; it does
 not replace authored rows. An authored edge can become dangling if an ingested
 endpoint is later deleted. `home_apply` writes only the three collections of the
-home map. The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
+home map, and `home_choose` only its choices. `home_put` writes a kept copy and
+marks its row. The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
 section describes the remaining source and adapter ownership boundaries.
 
 ### Create and extend a graph over MCP
@@ -355,8 +357,9 @@ holds no database gets `this client holds no database` for every call.
 One that holds none gets `this client holds no database`, and a `tier: read`
 client that holds one is stopped by its tier first.
 
-The seven provisioning writes (`db_schema_init`, `ingest_start`, `kg_create`,
-`kg_add_node`, `kg_add_edge`, `reading_propose` and `home_apply`) need
+The nine provisioning writes (`db_schema_init`, `ingest_start`, `kg_create`,
+`kg_add_node`, `kg_add_edge`, `reading_propose`, `home_apply`, `home_choose` and
+`home_put`) need
 `tier: provision` and land only in the client's own database. A call that names another database gets
 the "not held" refusal above. The service layer checks again and would refuse
 with `provisioning writes land only in this client's own database '{own}'; '{name}' is not it`.
@@ -372,7 +375,8 @@ one row for each folder and file, with names, sizes and times and no file
 content. The map is in the client's own database.
 
 - `home_list` works for either tier.
-- `home_apply` needs `tier: provision` on the client's entry, and an endpoint
+- `home_apply`, `home_choose` and `home_put` need `tier: provision` on the
+  client's entry, and an endpoint
   started with provisioning on (`--mcp-db-prefix` and `--mcp-ingest-root`). A
   `tier: read` client is stopped by its tier, with an account or without one.
 - A client without an account that gets past its tier is refused with
@@ -411,9 +415,9 @@ and training do not see the map.
 
 #### Each user's own folder
 
-The endpoint can keep a copy of each file that a user chose and uploaded. No MCP
-tool sends the upload commands yet, so the folder stays empty until they are added. Each
-client with an account and a `default_db` has its own folder for them:
+The endpoint can keep a copy of each file that a user chose and uploaded, with
+`home_choose` and `home_put`
+([Choose and upload](frontend-workspace.md#choose-and-upload)). Each client with an account and a `default_db` has its own folder for them:
 
 ```text
 <user files dir>/      the operator makes it: the daemon's Unix user, mode 0700
@@ -1327,11 +1331,11 @@ hades daemon \
   --mcp-ingest-root <allowed-source-root>
 ```
 
-Eight tools are Provisioning tier: `create_database`, `db_schema_init`,
+Ten tools are Provisioning tier: `create_database`, `db_schema_init`,
 `ingest_start`, `kg_create`, `kg_add_node`, `kg_add_edge`, `reading_propose`,
-and `home_apply` (`DaemonCommand::access_tier`,
+`home_apply`, `home_choose` and `home_put` (`DaemonCommand::access_tier`,
 `crates/hades-core/src/dispatch.rs`).
-`ingest_status` is Agent tier, so any client may poll a job. All eight are
+`ingest_status` is Agent tier, so any client may poll a job. All ten are
 advertised on every endpoint and authorized on none by default, so a client
 without provisioning gets `ACCESS_DENIED` naming the tier the tool needs
 rather than concluding the capability does not exist.
@@ -1340,8 +1344,9 @@ rather than concluding the capability does not exist.
 
 The rest of this section describes clients on the shared login. A client with
 its own database account is held to that database instead
-([Client accounts](#client-accounts-one-database-for-each-client)). `home_apply`
-is only for such a client: on the shared login it is refused whatever the prefix.
+([Client accounts](#client-accounts-one-database-for-each-client)). The three
+`home_*` tools among the ten are only for such a client: on the shared login they
+are refused whatever the prefix.
 
 `--mcp-db-prefix` bounds every database a provisioning command may write:
 the one `create_database` creates, the one `db_schema_init` seeds or
@@ -1356,7 +1361,7 @@ server is reachable too, so choose a prefix nothing else uses.
 
 **Databases exposed for reading cannot be provisioned.** The prefix is enforced in the
 service layer (`crates/hades-core/src/service.rs`, the provisioning-limits
-check) for the seven commands other than `home.apply`, against the database each
+check) for the seven commands that are not of the home map, against the database each
 one would actually write, including the endpoint default when a client omits `db`. An `--mcp-dbs`
 entry or default that matches no prefix is never seeded or ingested into
 (#193). It is not read-only, though: `task_create` and `task_update` are Agent
@@ -1419,8 +1424,8 @@ operator can find the file.
 
 **What this does not change.** The tier ceiling stays at Agent, so raw AQL,
 `db.purge`, `db.insert` and `db.graph.drop` remain unavailable to the endpoint.
-Provisioning grants eight commands, `home.apply` among them only for a client with
-its own database account, and not a promotion.
+Provisioning grants ten commands, `home.apply`, `home.choose` and `home.put` among
+them only for a client with its own database account, and not a promotion.
 
 **What it assumes.** That ArangoDB is enforcing its own access control. If the
 instance runs with `authentication = false`, the daemon can reach every database
