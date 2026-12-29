@@ -16,6 +16,7 @@ mod calls;
 mod contract;
 mod map;
 mod mcp_client;
+mod passages;
 mod payload;
 mod server;
 mod shutdown;

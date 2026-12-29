@@ -9,6 +9,9 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 
+use hades_core::chunking::prechunk::prechunk;
+use hades_core::chunking::{ChunkingStrategy, SlidingWindowChunking, TextChunk, TokenChunking};
+use hades_core::code::AstChunking;
 use hades_core::config::HadesConfig;
 use hades_core::db::{ArangoPool, crud};
 use hades_core::dispatch::{DispatchError, HandlerError, dispatch};
@@ -18,6 +21,10 @@ use hades_core::test_support::{Fixtures, with_temp_db};
 use serde_json::{Value, json};
 #[path = "common/embedding_mock.rs"]
 mod embedding_mock;
+/// The viewer's own joining, so that it meets the chunkers it has to undo. It is
+/// a file of this repository and no dependency between the crates.
+#[path = "../../hades-frontend/src/passages.rs"]
+mod passages;
 
 const CALLS: &str = include_str!("../testdata/viewer/calls.json");
 /// The model name `embedding_mock` answers with. A search refuses a stored
@@ -138,18 +145,106 @@ fn vector(x: f64, y: f64) -> Vec<f64> {
     vector
 }
 
+const PAPER_A: &str = "Late chunking reads the whole window first. Each passage is then pooled.";
+const PAPER_B: &str = "A reader opens each page in order.";
+const SEARCH_RS: &str = "pub fn window(text: &str) -> usize { text.len() }\n\n\
+     pub fn pool(rows: &[f32]) -> f32 { rows.iter().sum() }\n";
+
+/// Ingest's own chunker, with passages short enough for these texts.
+fn cut(text: &str) -> Vec<TextChunk> {
+    TokenChunking {
+        chunk_size: 7,
+        overlap: 2,
+    }
+    .chunk(text)
+}
+
+/// The passage of [`SEARCH_RS`] that starts with `start`, as the code ingest
+/// cuts it: without the white space around it.
+fn definition(index: usize, start: &str) -> TextChunk {
+    let from = SEARCH_RS.find(start).unwrap();
+    let text = SEARCH_RS[from..].lines().next().unwrap();
+    TextChunk {
+        text: text.to_string(),
+        start_char: from,
+        end_char: from + text.len(),
+        chunk_index: index,
+        total_chunks: 2,
+    }
+}
+
+/// The viewer cuts what two passages share by these offsets, so the file has to
+/// hold what the chunker makes. This part needs no server.
+#[test]
+fn the_passages_of_the_lookup_file_are_the_chunkers() {
+    let file: Value =
+        serde_json::from_str(include_str!("../testdata/viewer/replies/db_lookup.json")).unwrap();
+    let cut: Vec<Value> = cut(PAPER_A)
+        .iter()
+        .map(|chunk| {
+            json!({"chunk_index": chunk.chunk_index, "text": chunk.text,
+                "start_char": chunk.start_char, "end_char": chunk.end_char})
+        })
+        .collect();
+    assert_eq!(file["documents"], json!(cut));
+}
+
+/// What the viewer shows of these passages, in the shape of its route's reply.
+fn joined(chunks: &[TextChunk], code: bool) -> passages::Text {
+    let rows = chunks.iter().map(|chunk| passages::Passage {
+        index: chunk.chunk_index as u32,
+        text: chunk.text.clone(),
+        start: Some(chunk.start_char),
+        end: Some(chunk.end_char),
+    });
+    passages::join(rows.collect(), code, true)
+}
+
+#[test]
+fn the_viewer_joins_what_ingest_cuts() {
+    let line = "Le café 🦀 est naïve; 👩\u{200d}🔬 lit\tla  fenêtre entière.\n\u{c}\n";
+    let long = line.repeat(400);
+    let source = long.trim();
+    let by_words = TokenChunking::default().chunk(source);
+    let by_letters = SlidingWindowChunking::default().chunk(source);
+    let (by_bytes, _) = prechunk(by_words.clone(), 1000, 300).unwrap();
+    for chunks in [by_words, by_letters, by_bytes] {
+        assert!(chunks.len() > 3 && chunks[1].start_char < chunks[0].end_char);
+        let text = joined(&chunks, false);
+        assert_eq!(text.text, source);
+        assert!(!text.gap && !text.overlap && !text.spacing);
+    }
+
+    // One definition too long for a passage, cut at its lines.
+    let body: String = (0..2000)
+        .map(|i| format!("    x_{i} = {i}  # é\n"))
+        .collect();
+    let code = format!("def big():\n{body}");
+    let lines = AstChunking::new(Vec::new()).chunk(&code);
+    let (parts, _) = prechunk(lines.clone(), 1000, 300).unwrap();
+    assert!(lines.len() > 3 && parts.len() > lines.len());
+    // The last line break of all is lost, with nothing after it.
+    assert_eq!(joined(&lines, true).text, code.trim_end());
+    assert_eq!(joined(&parts, true).text, code.trim_end());
+    let carriage = AstChunking::new(Vec::new()).chunk(&code.replace('\n', "\r\n"));
+    let text = joined(&carriage, true);
+    assert_eq!(text.text, code.trim_end());
+    assert!(text.spacing);
+}
+
 /// One chunk row and its embedding row, with the key names the ingest writes.
 async fn insert_chunk(
     pool: &ArangoPool,
     (chunks, embeddings, key_field): (&str, &str, &str),
     parent: &str,
-    (index, total): (usize, usize),
-    text: &str,
+    passage: &TextChunk,
     vector: Vec<f64>,
 ) {
+    let index = passage.chunk_index;
     let key = format!("{parent}_chunk_{index}");
     let mut chunk = json!({
-        "_key": key, "chunk_index": index, "total_chunks": total, "text": text,
+        "_key": key, "chunk_index": index, "total_chunks": passage.total_chunks,
+        "text": passage.text, "start_char": passage.start_char, "end_char": passage.end_char,
     });
     chunk[key_field] = json!(parent);
     if key_field == "parent_key" {
@@ -192,8 +287,7 @@ async fn seed(pool: &ArangoPool) {
             "status": "PROCESSED",
             "processing_timestamp": "2026-12-20T09:14:03.120000+00:00",
             // Absent from db_get.json: a bulk field is not sent unasked.
-            "full_text": "Late chunking reads the whole window first. \
-                          Each passage is then pooled from its own tokens.",
+            "full_text": PAPER_A,
         }),
     )
     .await;
@@ -203,7 +297,7 @@ async fn seed(pool: &ArangoPool) {
         "documents",
         json!({
             "_key": "paper_b",
-            "full_text": "A reader opens each page in order.",
+            "full_text": PAPER_B,
             "tables": 0,
             "equations": 0,
             "images": 0,
@@ -238,44 +332,19 @@ async fn seed(pool: &ArangoPool) {
 
     let document = ("chunks", "embeddings", "parent_key");
     let code = ("codebase_chunks", "codebase_embeddings", "file_key");
-    for (names, parent, place, text, vector) in [
-        (
-            document,
-            "paper_a",
-            (0, 2),
-            "Late chunking reads the whole window first.",
-            vector(1.0, 0.0),
-        ),
-        (
-            document,
-            "paper_a",
-            (1, 2),
-            "Each passage is then pooled from its own tokens.",
-            vector(0.6, 0.8),
-        ),
-        (
-            document,
-            "paper_b",
-            (0, 1),
-            "A reader opens each page in order.",
-            vector(0.8, 0.6),
-        ),
-        (
-            code,
-            "src_search_rs",
-            (0, 2),
-            "pub fn window(text: &str) -> usize { text.len() }",
-            vector(1.0, 0.0),
-        ),
-        (
-            code,
-            "src_search_rs",
-            (1, 2),
-            "pub fn pool(rows: &[f32]) -> f32 { rows.iter().sum() }",
-            vector(0.6, 0.8),
-        ),
+    let paper_a = cut(PAPER_A);
+    assert_eq!(paper_a.len(), 2);
+    let paper_b = &cut(PAPER_B)[0];
+    let window = definition(0, "pub fn window");
+    let pooled = definition(1, "pub fn pool");
+    for (names, parent, passage, vector) in [
+        (document, "paper_a", &paper_a[0], vector(1.0, 0.0)),
+        (document, "paper_a", &paper_a[1], vector(0.6, 0.8)),
+        (document, "paper_b", paper_b, vector(0.8, 0.6)),
+        (code, "src_search_rs", &window, vector(1.0, 0.0)),
+        (code, "src_search_rs", &pooled, vector(0.6, 0.8)),
     ] {
-        insert_chunk(pool, names, parent, place, text, vector).await;
+        insert_chunk(pool, names, parent, passage, vector).await;
     }
 
     pool.writer()
@@ -491,6 +560,16 @@ async fn the_calls_without_a_file_are_answered_with_the_rows_they_name() {
             assert!(row["title"].is_null(), "{row}");
         }
 
+        // The offsets that the viewer joins by are where the texts stand.
+        let mut text = answer(&pool, command("text_document")).await.unwrap();
+        let rows = text["documents"].as_array_mut().unwrap();
+        rows.sort_by_key(|row| row["start_char"].as_u64());
+        for row in rows.iter() {
+            let at = |name: &str| row[name].as_u64().unwrap() as usize;
+            assert_eq!(row["text"], PAPER_A[at("start_char")..at("end_char")]);
+        }
+        assert!(rows[1]["start_char"].as_u64() < rows[0]["end_char"].as_u64());
+
         // An index lookup promises no order, so the rows are sorted here.
         let mut passage = answer(&pool, command("passage")).await.unwrap();
         let rows = passage["documents"].as_array_mut().unwrap();
@@ -517,7 +596,8 @@ async fn the_calls_without_a_file_are_answered_with_the_rows_they_name() {
         for row in text["documents"].as_array().unwrap() {
             assert_eq!(
                 shape(row),
-                json!({"chunk_index": "number", "text": "string"})
+                json!({"chunk_index": "number", "text": "string",
+                    "start_char": "number", "end_char": "number"})
             );
         }
     })

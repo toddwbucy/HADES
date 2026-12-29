@@ -400,7 +400,7 @@ mod tests {
             &["id"],
             &["attrs", "collection", "degree", "id", "label"],
             &["edges", "nodes"],
-            &["chunks", "whole"],
+            &["gap", "overlap", "spacing", "text", "whole"],
         ]) {
             let (status, value) = viewer.get(uri).await;
             assert_eq!(status, StatusCode::OK, "{uri}: {value}");

@@ -58,6 +58,7 @@
     const supplied = excerpt || text(item);
     ref.excerpt = supplied.slice(0, 1200);
     ref.excerpt_truncated = supplied.length > 1200;
+    if (item.sourceNote && item.sourceText) ref.excerpt_note = item.sourceNote;
     return ref;
   }
 

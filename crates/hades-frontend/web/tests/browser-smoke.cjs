@@ -110,6 +110,9 @@ function devtools(child) {
     // --- the text, and a quotation of it ---
     await click('#reader-actions button');
     await until("document.getElementById('reader-body').textContent.includes('Each passage is then pooled')");
+    // The two passages share two words, which the page shows once.
+    assert.equal(await text('reader-body'), 'Late chunking reads the whole window first. Each passage is then pooled.');
+    assert.equal(await text('reader-note'), '');
     await page.shot('2-text');
     await run(`(() => { const t = document.querySelector('#reader-body').firstChild, r = document.createRange();
       r.setStart(t, 0); r.setEnd(t, 13); getSelection().removeAllRanges(); getSelection().addRange(r); })()`);

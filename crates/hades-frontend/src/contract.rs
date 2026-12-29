@@ -32,13 +32,6 @@ pub struct Edge {
     pub attrs: serde_json::Map<String, serde_json::Value>,
 }
 
-/// One chunk of a file's source text, ordered by `chunk_index`.
-#[derive(Debug, Serialize)]
-pub struct ChunkText {
-    pub chunk_index: u32,
-    pub text: String,
-}
-
 /// A node's neighborhood, for the page to merge into the graph it holds. The page
 /// leaves out what it has already and counts the degrees again.
 #[derive(Debug, Serialize)]

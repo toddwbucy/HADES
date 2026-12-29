@@ -245,7 +245,7 @@ const PASS: [(&str, &str); 9] = [
     ),
     (
         "/api/text?corpus=default&parent=paper_a",
-        "Each passage is then pooled from its own tokens.",
+        "the whole window first. Each passage is then pooled.",
     ),
 ];
 

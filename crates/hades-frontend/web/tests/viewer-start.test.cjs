@@ -7,6 +7,7 @@ const START = {database:'laptop_kb', graphs:[{name:'papers'}, {name:'codebase_gr
   {name:'documents', type:'document', count:2}, {name:'codebase_files', type:'document', count:1}, {name:'chunks', type:'document', count:3}]};
 const node = (id, attrs = {}, label = id) => ({id, collection:id.split('/')[0], label, degree:0, attrs});
 const edge = (id, source, target) => ({id, collection:id.split('/')[0], source, target, attrs:{relation:'has_chunk'}});
+const EXACT = {whole:true, gap:false, overlap:false, spacing:false};
 const HIT = {corpus:'default', parent:'paper_a', parent_id:'documents/paper_a', index:0, title:'Pooling', text:'Late chunking.'};
 
 /// The seven routes. `more` replaces one by its path.
@@ -22,7 +23,7 @@ const library = (more = {}) => (path, query) => {
     case '/api/neighbors': return {nodes:[node('chunks/c0', {parent_key:'paper_a'})], edges:[edge('links/e0', 'documents/paper_a', 'chunks/c0')]};
     case '/api/search': return {hits:[HIT]};
     case '/api/passage': return {id:'chunks/c0'};
-    case '/api/text': return {chunks:[{chunk_index:0, text:'Late chunking.'}, {chunk_index:1, text:'Then pooling.'}], whole:true};
+    case '/api/text': return {...EXACT, text:'Late chunking.\n\nThen pooling.'};
     default: throw new Error(`no route ${path}`);
   }
 };
@@ -113,11 +114,11 @@ test('a text that arrives while its document is still loading is shown', async (
   page.run('selectNode("codebase_files/f1")');
   await page.button('reader-actions', 'Read the text');
   release(); await page.settle();
-  assert.equal(page.text('reader-body'), 'Late chunking.Then pooling.');
+  assert.equal(page.text('reader-body'), 'Late chunking.\n\nThen pooling.');
 });
 
 test('a text that is not whole says so', async () => {
-  const page = await load({answer:library({'/api/text':() => ({chunks:[{chunk_index:0, text:'A part.'}], whole:false})})});
+  const page = await load({answer:library({'/api/text':() => ({...EXACT, text:'A part.', whole:false})})});
   await page.button('start-tabs', 'Code files'); await page.button('start-list', 'src/search.rs');
   await page.button('reader-actions', 'Read the text');
   assert.equal(page.requests.at(-1).query.corpus, 'codebase');
@@ -125,10 +126,35 @@ test('a text that is not whole says so', async () => {
   assert.equal(page.text('reader-note'), 'This text is longer than one reply can hold. Some parts are missing.');
 });
 
+test('what is not exact about a text is said, in the page and in a quotation', async () => {
+  const page = await load({answer:library({'/api/text':() => ({text:'One.\n\n[…]\n\nTwo.', whole:true, gap:true, overlap:true, spacing:true})})});
+  await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling');
+  await page.button('reader-actions', 'Read the text');
+  const note = '[…] stands where a part may be missing. Some passages may overlap, so words can be here twice. '
+    + 'Blank lines and spaces between passages may differ from the original.';
+  assert.equal(page.text('reader-note'), note);
+  await page.click(page.$('add-context'));
+  assert.equal(page.run('HadesWorkspaceModel.reference({db:"a"}, {id:"documents/a", attrs:{}, sourceText:"One.", sourceNote:"n"}, "node").excerpt_note'), 'n');
+  page.run('selectNode(null)');
+  assert.equal(page.text('reader-note'), '');
+});
+
+test('with no index for passages a hit opens its document and says why', async () => {
+  const why = 'This database has no index for finding the passages of a document or file.';
+  const none = () => ({status:502, body:{code:'NO_PASSAGE_INDEX', error:why}});
+  const page = await load({answer:library({'/api/passage':none, '/api/text':none})});
+  await page.search('chunking'); await page.button('search-results', 'Pooling');
+  assert.deepEqual(nodes(page), ['documents/paper_a']);
+  assert.equal(page.text('reader-title'), 'Pooling');
+  assert.equal(page.text('notice'), `${why} (NO_PASSAGE_INDEX)`);
+  await page.button('reader-actions', 'Read the text');
+  assert.equal(page.text('notice'), `${why} (NO_PASSAGE_INDEX)`);
+});
+
 test('a cut list and an empty database say so', async () => {
   const cut = await load({answer:library({'/api/list':() => ({rows:[{id:'documents/a', label:'A'}], total:4200})})});
   await cut.button('start-tabs', 'Documents');
-  assert.equal(cut.text('start-status'), 'Showing 1 of 4200. Search finds the rest.');
+  assert.equal(cut.text('start-status'), 'Showing 1 of 4200. Search may find others.');
   const empty = await load({answer:library({'/api/start':() => ({database:'reader_kb', graphs:[], collections:[]})})});
   assert.equal(empty.text('reader-body'), 'This database holds no documents and no code files yet.');
   assert.ok(empty.$('start-tabs').children.every(button => button.disabled));
@@ -206,7 +232,7 @@ test('text from the database stays text', async () => {
     '/api/node':({id}) => evil(id),
     '/api/neighbors':() => ({nodes:[evil('chunks/c')], edges:[{...edge('l/1', 'documents/a', 'chunks/c'), collection:markup, attrs:{relation:markup, [markup]:markup}}]}),
     '/api/search':() => ({hits:[{...HIT, title:markup, text:markup}]}),
-    '/api/text':() => ({chunks:[{chunk_index:0, text:markup}], whole:false})})});
+    '/api/text':() => ({...EXACT, text:markup, whole:false})})});
   const before = images(await load({answer:library()}));
   assert.equal(images(page), before);
   await page.button('start-tabs', 'Documents'); await page.button('start-list', markup);

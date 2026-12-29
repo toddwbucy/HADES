@@ -41,7 +41,6 @@
   // Which text route a document's text comes from, or null.
   const corpusOf = id => Object.keys(CORPORA).find(name => id.startsWith(`${CORPORA[name].rows}/`)) || null;
   const keyOf = id => id.slice(id.indexOf("/") + 1);
-  const textOf = id => texts.get(id)?.text;
   // The document or file that a chunk or a symbol is part of, or null.
   function parentOf(item) {
     const a = item.attrs || {};
@@ -77,18 +76,23 @@
     const here = () => state.selected === id && !state.selectedEdge;
     notice("Loading the text…");
     try {
-      const {chunks, whole} = await api("/api/text", {corpus, parent:keyOf(id)});
-      // Code chunks hold their own line breaks. The passages of a document do not.
-      texts.set(id, {text:chunks.map(chunk => chunk.text).join(corpus === "codebase" ? "" : "\n\n"), whole});
+      const reply = await api("/api/text", {corpus, parent:keyOf(id)});
+      texts.set(id, {text:reply.text, note:inexact(reply)});
       if (!here()) return;
-      notice(chunks.length ? "" : "No text is stored for this one.");
+      notice(reply.text ? "" : "No text is stored for this one.");
       show("node", {id, ...graph.getNodeAttributes(id)});
     } catch (error) { if (here()) notice(error.message); }
   }
+  /// What the stored passages do not tell about the text, in words.
+  const inexact = ({whole, gap, overlap, spacing}) => [
+    whole ? "" : "This text is longer than one reply can hold. Some parts are missing.",
+    gap ? "[…] stands where a part may be missing." : "",
+    overlap ? "Some passages may overlap, so words can be here twice." : "",
+    spacing ? "Blank lines and spaces between passages may differ from the original." : "",
+  ].filter(Boolean).join(" ");
   function renderActions(kind, item) {
     const actions = $("reader-actions"); actions.replaceChildren();
-    $("reader-note").textContent = kind === "node" && texts.get(item.id)?.whole === false
-      ? "This text is longer than one reply can hold. Some parts are missing." : "";
+    $("reader-note").textContent = item.sourceNote || "";
     if (kind !== "node") return;
     const act = (name, run) => { const button = el("button", name); button.onclick = run; actions.append(button); };
     const parent = parentOf(item);
@@ -97,7 +101,8 @@
     if (!grown.has(item.id)) act("Show what it connects to", () => expandNode(item.id));
   }
   function show(kind, item) {
-    item = {...item, sourceText:kind === "node" ? textOf(item.id) : undefined};
+    const stored = kind === "node" ? texts.get(item.id) : undefined;
+    item = {...item, sourceText:stored?.text, sourceNote:stored?.note};
     selected = {kind, id:item.id, item};
     $("add-context").disabled = false;
     $("reader-kind").textContent = kind === "edge" ? "Relationship" : M.kind(item).replaceAll("_", " ");
@@ -221,7 +226,7 @@
         $("start-list").append(startRow(row.label, "", () => open(row.id)));
       }
       $("start-status").textContent = total > rows.length
-        ? `Showing ${rows.length} of ${total}. Search finds the rest.` : `${total} ${many}.`;
+        ? `Showing ${rows.length} of ${total}. Search may find others.` : `${total} ${many}.`;
     } catch (error) { if (request === listSequence) $("start-status").textContent = error.message; }
   }
   $("start-tabs").onclick = event => { if (event.target.dataset.list) showList(event.target.dataset.list); };
@@ -229,13 +234,18 @@
   /// a person opens the hit, and the document opens when no chunk is found.
   async function openHit(hit) {
     const selection = ++selectionSequence;
-    let id = null;
+    let id = null, problem = "";
     if (hit.index !== null) {
       notice();
       try { ({id} = await api("/api/passage", {corpus:hit.corpus, parent:hit.parent, index:hit.index})); }
-      catch (error) { if (selection === selectionSequence) notice(error.message); return; }
+      catch (error) {
+        if (selection !== selectionSequence) return;
+        if (error.code !== "NO_PASSAGE_INDEX") { notice(error.message); return; }
+        // No passage of this database can be found, but its documents can.
+        problem = error.message;
+      }
     }
-    if (selection === selectionSequence) await open(id || hit.parent_id);
+    if (selection === selectionSequence && await open(id || hit.parent_id) && problem) notice(problem);
   }
   $("search-form").onsubmit = async event => {
     event.preventDefault(); const request = ++searchSequence;

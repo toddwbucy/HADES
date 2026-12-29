@@ -32,7 +32,7 @@
     },
     {
       "parent_key": "paper_a",
-      "text": "Each passage is then pooled from its own tokens.",
+      "text": "window first. Each passage is then pooled.",
       "chunk_index": 1,
       "total_chunks": 2,
       "title": "Pooling after the window",

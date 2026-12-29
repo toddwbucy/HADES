@@ -168,7 +168,7 @@
       "field": "parent_key",
       "value": "paper_a",
       "limit": 1000,
-      "fields": ["chunk_index", "text"]
+      "fields": ["chunk_index", "text", "start_char", "end_char"]
     },
     "command": {
       "command": "db.lookup",
@@ -177,7 +177,7 @@
         "field": "parent_key",
         "value": "paper_a",
         "limit": 1000,
-        "fields": ["chunk_index", "text"]
+        "fields": ["chunk_index", "text", "start_char", "end_char"]
       }
     }
   },
@@ -189,7 +189,7 @@
       "field": "file_key",
       "value": "src_search_rs",
       "limit": 1000,
-      "fields": ["chunk_index", "text"]
+      "fields": ["chunk_index", "text", "start_char", "end_char"]
     },
     "command": {
       "command": "db.lookup",
@@ -198,7 +198,7 @@
         "field": "file_key",
         "value": "src_search_rs",
         "limit": 1000,
-        "fields": ["chunk_index", "text"]
+        "fields": ["chunk_index", "text", "start_char", "end_char"]
       }
     }
   }
