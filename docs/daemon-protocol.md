@@ -1193,7 +1193,7 @@ backend:
 | `too_large`     | `size` is over the endpoint's limit for one file |
 | `changed`       | The map holds another size or time for the file, or its row changed while the file was sent |
 | `out_of_order`  | The part does not start where the upload ends. The message says how many bytes are there |
-| `hash_mismatch` | The bytes received do not hash to `sha256`. None were kept |
+| `hash_mismatch` | The bytes received do not hash to `sha256`. They are not taken as the copy |
 | `quota`         | The user's copies are at the most bytes or the most files held for one user |
 | `no_space`      | The disk is at the reserve that the endpoint keeps free |
 | `busy`          | Another upload of the same user was still being written after 10 seconds |

@@ -56,7 +56,8 @@ const CLIMBS_AT_ONCE: usize = 256;
 
 /// The fields of a row that an op reads or writes. The rest of a row is not
 /// read, so a field that a later writer adds costs nothing here, and no op
-/// changes it.
+/// changes it. That holds for the stamp of a kept copy too (g13 step 2): it says
+/// what lies on the disk, and only `put.rs` changes that.
 const FIELDS: [&str; 18] = [
     "_key", "parent", "name", "entry", "present", "gone_at", "dev", "ino", "btime", "closed",
     "repo", "size", "mtime", "ext", "route", "state", "link", "revision",

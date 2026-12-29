@@ -241,7 +241,7 @@ async fn edit(
     // The length is asked for too, because `$` also matches before a last newline.
     //
     // The scan stops one row past `MOST_AFTER_A_CALL`, and so does the count. Only
-    // a map filled by hand has more, and there a later call drops the rest.
+    // a map filled by hand has more. There each call drops those that it comes to.
     let limit = MOST_AFTER_A_CALL + 1;
     let aql = format!(
         "FOR c IN {CHOICES} LIMIT {limit} \

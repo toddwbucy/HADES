@@ -1390,7 +1390,7 @@ async fn an_empty_file_is_kept_without_a_part() {
             upload_refusal(home::put(&pool, wrong).await),
             format!(
                 "hash_mismatch: the bytes received for file {} do not hash to the value named, \
-                 and none were kept",
+                 so they are not taken as its copy",
                 key(10)
             )
         );

@@ -587,7 +587,7 @@ impl OpenHome {
                 reason: "hash_mismatch",
                 detail: format!(
                     "the bytes received for file {} do not hash to the value named, \
-                     and none were kept",
+                     so they are not taken as its copy",
                     key.as_str()
                 ),
             });
@@ -824,6 +824,12 @@ impl OpenHome {
             .map_err(|error| self.failed("asking for the free space", error.into()))?;
         let free = disk.f_bavail.saturating_mul(disk.f_frsize);
         if !leaves_reserve(free, room.written, self.limits.reserve) {
+            // Only the operator can make room.
+            tracing::warn!(
+                free,
+                reserve = self.limits.reserve,
+                "an upload was refused, because the disk of the users' files is at its reserve"
+            );
             return Err(no_space());
         }
         Ok(())
@@ -1243,7 +1249,7 @@ mod tests {
             refusal.detail,
             format!(
                 "the bytes received for file {KEY} do not hash to the value named, \
-                 and none were kept"
+                 so they are not taken as its copy"
             )
         );
         assert!(names(&files.home()).is_empty());

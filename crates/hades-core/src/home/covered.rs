@@ -262,7 +262,7 @@ impl Climbs<Above> {
 pub(crate) fn upload_of(row: &Value, above: Option<&Above>, choices: &Choices) -> Upload {
     let text = |field: &str| row[field].as_str();
     // Bounded before it is matched. A stored name can be put there by hand and be
-    // of any length, and 8,000 patterns on 1 MiB would run for hours without a
+    // of any length, and 8,000 patterns on 1 MiB would run for minutes without a
     // pause in which a time limit could end them.
     let name = text("name").filter(|name| name.len() <= MAX_NAME_BYTES);
     let (Some(above), Some(key), Some(name)) = (above, text("_key"), name) else {
