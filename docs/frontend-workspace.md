@@ -37,7 +37,7 @@ backend the page gets a refusal and no rows. Restart the viewer then.
 ### The link
 
 The link opens the page **once**, in one browser. The next use of it answers "This
-link was used already". The browser holds two proofs after it, and both end with the
+link was already used." The browser holds two proofs after it, and both end with the
 viewer:
 
 - a cookie, which every request needs. No script can read it.
@@ -62,6 +62,8 @@ What this does not stop:
 - **The link before you use it.** Whoever uses it first has the page. If you start a
   browser with the link on its command line, other users can see it in the process list
   until it is used. If your own first use is refused, stop the viewer.
+- **Another user who holds the connection slots.** Any user of the machine can open
+  connections to the port and so block the page. They cannot read it.
 
 ### The address
 
@@ -94,7 +96,9 @@ viewer's own page.
   the other graph's edges. When nothing comes, the map names the graph that was asked.
 - **Read the text** shows the stored text of a whole document or code file. From one
   passage, **Read the whole document** goes to the document around it. A text that is
-  too long for one reply says that parts are missing, or that it is too large.
+  too long for one reply says that parts are missing, or that it is too large. The
+  text is put together from the stored passages. A note under it says where that is
+  not exact, and a quotation from it carries the note.
 - **On the map** lists what you opened. **Outline** there follows `contains` edges
   between nodes with `attrs.type` equal to `document` or `section`. Source positions
   order siblings when available. **Glossary** lists `concept` and `unresolved_keyword`
@@ -151,6 +155,7 @@ limits](viewer-limits.md). The page's texts for a refusal:
 | This page has no access. | open the link of this start in this browser, or restart the viewer |
 | This page was opened on another database. Reload it. | a link names another database, or the viewer was restarted on another one |
 | The library is busy. Try again. | the endpoint or the viewer has no free slot at this moment |
+| This database has no index for finding the passages of a document or file. | the operator applies a schema file to the database, `config/schemas/codebase.yaml` or, with a home map, `config/schemas/home.yaml`. Until then a search hit opens its document, and no text can be read |
 | This is too large to show here. | the reply is over the endpoint's limit |
 | a text with a code in brackets, such as `(REFUSED)` | the endpoint's own answer. Ask the backend's operator |
 

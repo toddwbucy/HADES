@@ -1306,7 +1306,9 @@ ssh -N -L 127.0.0.1:8088:127.0.0.1:8088 <backend host>
 # then open http://127.0.0.1:8088/
 ```
 
-Setup, as root on the backend host:
+Setup, as root on the backend host, **only with a `hades-viewer` that was built from
+a commit before g9 step 2**. The block installs what is in `target/release`, and a newer
+build does not start with this unit:
 
 ```bash
 # <served-db>: the database the viewer shows. <reading-db>: must equal

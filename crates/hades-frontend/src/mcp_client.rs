@@ -483,6 +483,9 @@ impl ToolError {
     /// URL is left out: it says nothing the caller does not know, and a query
     /// in it could.
     fn http(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            return Self::transport("The endpoint did not answer in time.");
+        }
         Self::transport(format!("{:#}", anyhow::Error::new(error.without_url())))
     }
 
@@ -2092,7 +2095,9 @@ mod tests {
             .await
             .unwrap();
         let started = Instant::now();
-        assert_eq!(call_err(&client).await.code, "TRANSPORT");
+        let error = call_err(&client).await;
+        assert_eq!(error.code, "TRANSPORT");
+        assert_eq!(error.message, "The endpoint did not answer in time.");
         assert!(started.elapsed() >= limit && started.elapsed() < limit * 5);
         assert_eq!(listener.calls_of("home_list"), 1);
 
@@ -2101,7 +2106,8 @@ mod tests {
         let url = format!("https://{}/mcp", silent.local_addr().unwrap());
         let started = Instant::now();
         let connecting = McpClient::connect_within(&url, identity(&[&pair.cert]), limit);
-        shown(&connecting.await.err().unwrap());
+        let error = shown(&connecting.await.err().unwrap());
+        assert!(error.contains("did not answer in time"), "{error}");
         assert!(started.elapsed() < limit * 5);
     }
 }
