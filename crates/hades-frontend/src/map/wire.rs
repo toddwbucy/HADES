@@ -195,8 +195,13 @@ pub fn change_op(key: &str, entry: &Entry) -> Value {
     json!({"op": "change", "key": key, "node": node(entry)})
 }
 
-pub fn gone_op(key: &str) -> Value {
-    json!({"op": "gone", "key": key})
+/// `reason` is for what the settings take off the map: `private` or `closed`. Then
+/// the backend removes what it read of it as well (g13 step 3).
+pub fn gone_op(key: &str, reason: Option<&str>) -> Value {
+    match reason {
+        Some(reason) => json!({"op": "gone", "key": key, "reason": reason}),
+        None => json!({"op": "gone", "key": key}),
+    }
 }
 
 pub fn back_op(key: &str, entry: &Entry) -> Value {
@@ -264,7 +269,7 @@ mod tests {
                 "old notes.md"
             ),
             change_op("5c0e7a21d9f64b8a93c1e4d6a8b02f75", &edited),
-            gone_op("e91b4d7a06c352f8b4a9d1c70e8f2a36"),
+            gone_op("e91b4d7a06c352f8b4a9d1c70e8f2a36", None),
             back_op("0a6f3b8c2e1d49f5a7c4b9e8d2f10563", &link),
         ]);
         assert_eq!(ops, call["ops"]);

@@ -117,11 +117,24 @@ pub struct Summary {
     /// Whether the backend may still hold copies of files that this run took off the
     /// map. It goes on removing them by itself.
     pub copies_left: bool,
+    /// What the backend removed because the settings make it private or closed now.
+    pub taken_back: TakenBack,
+    /// Whether it may still hold something that it read from such a file. It goes on
+    /// removing it by itself.
+    pub readings_left: bool,
     /// Bytes of file content. The map pass opens no file for its content, so
     /// nothing adds to it. An upload has a count of its own.
     pub content_bytes_sent: u64,
     pub revision: u64,
     pub dry_run: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct TakenBack {
+    /// Files of which the backend had read the content.
+    pub readings: u64,
+    /// Links that a person or an agent had made to them. They point at nothing now.
+    pub links_cut: u64,
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -245,8 +258,15 @@ pub async fn run<B: MapBackend>(
     };
     match passes(backend, walk, settings, asked, &mut summary).await {
         // Told also when the run stops after it.
-        Err(error) if summary.copies_left => Err(error.context(COPIES_LEFT)),
-        Err(error) => Err(error),
+        Err(mut error) => {
+            if summary.copies_left {
+                error = error.context(COPIES_LEFT);
+            }
+            if summary.readings_left {
+                error = error.context(READINGS_LEFT);
+            }
+            Err(error)
+        }
         Ok(()) => Ok(summary),
     }
 }
@@ -254,6 +274,12 @@ pub async fn run<B: MapBackend>(
 /// What the person is told when copies may be left.
 pub(crate) const COPIES_LEFT: &str = "the backend could not remove all its copies of files that \
      left the map. It tries again by itself, and at its next start";
+
+/// What the person is told when something that was read from a file may be left which
+/// their settings make private or closed now (g13 step 3).
+pub(crate) const READINGS_LEFT: &str = "the backend could not yet remove everything that it read \
+     from files that your settings make private or closed now. It tries again by itself, at the \
+     next read and at its next start";
 
 /// The work of [`run`]: again from the start whenever another run was faster.
 async fn passes<B: MapBackend>(
@@ -277,7 +303,10 @@ async fn passes<B: MapBackend>(
         // One entry is the mapped folder itself.
         let empty = walk.entries.len() <= 1;
         let by_settings = plan.by_settings;
-        let (gone, others) = (ops.gone - by_settings, present - by_settings);
+        let (gone, others) = (
+            ops.gone - by_settings - plan.gone_before,
+            present - by_settings,
+        );
         let stops = !asked.allow_large_removal && is_large_removal(gone, others, empty);
         let stop_text = large_removal(gone, others, by_settings);
         summary.kept = plan.kept.iter().map(|kept| kept.rows).sum();
@@ -393,6 +422,10 @@ async fn send<B: MapBackend>(
         sent.batches += 1;
         sent.ops.count(batch);
         summary.copies_left |= reply["copies_left"] == true;
+        summary.readings_left |= reply["readings_left"] == true;
+        let count = |field: &str| reply["withheld"][field].as_u64().unwrap_or(0);
+        summary.taken_back.readings += count("readings");
+        summary.taken_back.links_cut += count("links_cut");
         let applied = |op: &str| reply["applied"][op].as_u64();
         let counts = (applied("add"), applied("back"), applied("gone"));
         let (Some(next), (Some(add), Some(back), Some(gone))) =
@@ -451,6 +484,8 @@ pub(super) mod tests {
         pub(in crate::map) lists_fail: RefCell<bool>,
         /// Whether the answer to a batch says that copies are left.
         pub(in crate::map) copies_left: bool,
+        /// What it says of the readings that a batch took back.
+        pub(in crate::map) taken_back: Option<Value>,
         pub(in crate::map) max_file: Option<u64>,
         pub(in crate::map) page_rows: usize,
     }
@@ -621,6 +656,10 @@ pub(super) mod tests {
                     *self.conflicts.borrow_mut() += self.later_conflicts.take();
                     if self.copies_left {
                         reply["copies_left"] = json!(true);
+                    }
+                    if let Some(taken) = &self.taken_back {
+                        reply["withheld"] = taken.clone();
+                        reply["readings_left"] = json!(true);
                     }
                     reply
                 })
@@ -1005,6 +1044,26 @@ pub(super) mod tests {
         }
     }
 
+    /// Two batches, and the numbers of both are told (g13 step 3).
+    #[tokio::test]
+    async fn what_the_backend_took_back_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..=BATCH_OPS {
+            put(dir.path(), &format!("{n}.md"), "");
+        }
+        let backend = InMemory {
+            taken_back: Some(json!({"rows": 3, "readings": 2, "links_cut": 1})),
+            ..InMemory::new()
+        };
+        let summary = map(&backend, dir.path()).await;
+        let told = TakenBack {
+            readings: 4,
+            links_cut: 2,
+        };
+        assert_eq!(summary.taken_back, told);
+        assert!(summary.readings_left);
+    }
+
     #[tokio::test]
     async fn the_summary_counts_what_was_walked_and_sent() {
         let dir = tempfile::tempdir().unwrap();
@@ -1023,6 +1082,7 @@ pub(super) mod tests {
             "skipped": {"not_utf8": 0, "special": 1, "vanished": 0, "name_too_long": 0},
             "rules": {"left_out": 1, "notices": 1},
             "stored": 6, "kept": 0, "copies_left": false,
+            "taken_back": {"readings": 0, "links_cut": 0}, "readings_left": false,
             "sent": {"add": 6, "move": 0, "change": 0, "gone": 0, "back": 0,
                      "batches": 1, "bytes": bytes},
             "content_bytes_sent": 0, "revision": 1, "dry_run": false,

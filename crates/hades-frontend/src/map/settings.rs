@@ -11,6 +11,7 @@ use anyhow::Context;
 use serde::Deserialize;
 
 use super::read_configured;
+use super::walk::stamp;
 use crate::mcp_client::{check_not_writable, check_owner, effective_user};
 
 /// Folders by their path below the home folder, with `/` between the parts.
@@ -200,13 +201,17 @@ impl Settings {
     /// A private folder that the system will not show to this user has no
     /// identity here. The walk skips it by its name, before it looks at it.
     pub(super) fn check_folders(&self, root: &Path) -> anyhow::Result<Marked> {
-        let identities = |list: &str, entries: &[String]| {
+        let mut born = Vec::new();
+        let mut identities = |list: &str, entries: &[String]| {
             let mut found = Vec::new();
             for (index, entry) in entries.iter().enumerate() {
                 let place = || format!("the settings: entry {} of {list}", index + 1);
                 let folder = real_folder(root, entry).with_context(place)?;
                 match folder {
-                    Folder::Seen(identity) => found.push(identity),
+                    Folder::Seen(identity, btime) => {
+                        found.push(identity);
+                        born.extend(btime.map(|btime| (identity, btime)));
+                    }
                     Folder::Refused(_) if list == "private" => {}
                     Folder::Refused(error) => {
                         return Err(error)
@@ -216,9 +221,12 @@ impl Settings {
             }
             anyhow::Ok(found)
         };
+        let closed = identities("closed", &self.closed)?;
+        let private = identities("private", &self.private)?;
         Ok(Marked {
-            closed: identities("closed", &self.closed)?,
-            private: identities("private", &self.private)?,
+            closed,
+            private,
+            born,
         })
     }
 }
@@ -233,6 +241,20 @@ impl Settings {
 pub(super) struct Marked {
     pub(super) closed: Vec<Identity>,
     pub(super) private: Vec<Identity>,
+    /// When these folders were made, where the file system says so. A disk gives the
+    /// number of a deleted folder to a new one, and what the map holds of the old one
+    /// must not be taken for what the new one hides (g13 step 3).
+    pub(super) born: Vec<(Identity, String)>,
+}
+
+impl Marked {
+    /// Whether a row with this identity and birth time is of a folder in `list`,
+    /// which is one of the two above. In doubt it is.
+    pub(super) fn holds(&self, list: &[Identity], of: Identity, btime: Option<&str>) -> bool {
+        let another = |born: &str| btime.is_some_and(|btime| btime != born);
+        let mut born = self.born.iter().filter(|(identity, _)| *identity == of);
+        list.contains(&of) && !born.any(|(_, born)| another(born))
+    }
 }
 
 pub(super) type Identity = (u64, u64);
@@ -248,7 +270,8 @@ pub(super) const GIT_FOLDER: &str = "a repository's .git folder holds rules that
 
 /// What the settings' check finds at the path of an entry.
 enum Folder {
-    Seen(Identity),
+    /// With its birth time.
+    Seen(Identity, Option<String>),
     /// The system will not show the last part of the path to this user.
     Refused(io::Error),
 }
@@ -282,9 +305,11 @@ fn real_folder(root: &Path, path: &str) -> anyhow::Result<Folder> {
             "{part} is a link. The entry must name the real folder"
         );
         anyhow::ensure!(meta.is_dir(), "{part} is not a folder");
-        found = Some(identity(&meta));
+        found = Some((identity(&meta), meta.created().ok().map(stamp)));
     }
-    found.map(Folder::Seen).context("it names no folder")
+    found
+        .map(|(identity, btime)| Folder::Seen(identity, btime))
+        .context("it names no folder")
 }
 
 /// Why YAML would read a line otherwise than the person who wrote it.
@@ -703,11 +728,15 @@ mod tests {
             ..Settings::default()
         };
         let of = |path: &str| identity(&std::fs::metadata(dir.path().join(path)).unwrap());
-        let expected = Marked {
-            closed: vec![of("b")],
-            private: vec![of("a/inner"), of("a")],
-        };
-        assert_eq!(settings.check_folders(dir.path()).unwrap(), expected);
+        let marked = settings.check_folders(dir.path()).unwrap();
+        assert_eq!(marked.closed, [of("b")]);
+        assert_eq!(marked.private, [of("a/inner"), of("a")]);
+        for (identity, born) in &marked.born {
+            assert!(marked.holds(&[*identity], *identity, Some(born)));
+            assert!(marked.holds(&[*identity], *identity, None));
+            let other = "1999-12-31T00:00:00.000000000Z";
+            assert!(!marked.holds(&[*identity], *identity, Some(other)));
+        }
     }
 
     /// A mount that this user may not look at, such as another user's FUSE

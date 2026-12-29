@@ -1675,6 +1675,7 @@ mod tests {
         let marked = Marked {
             private: vec![identity_of(&root.join("Secret")), identity_of(&odd)],
             closed: vec![identity_of(&root.join("Big"))],
+            ..Marked::default()
         };
         // A rule does not turn the private folder into a closed row.
         put(root, ".hadesignore", "Secret\n");
@@ -1696,10 +1697,12 @@ mod tests {
             let private = Marked {
                 private: folder.clone(),
                 closed: Vec::new(),
+                ..Marked::default()
             };
             let closed = Marked {
                 private: Vec::new(),
                 closed: folder,
+                ..Marked::default()
             };
             for marked in [private, closed] {
                 let mark = &mut |_: &Path| Ok(marked.clone());

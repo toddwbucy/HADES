@@ -212,8 +212,8 @@ pub fn folders(settings: &Settings, walk: &Walk, terminal: bool) -> Vec<String> 
     lines
 }
 
-/// The folders that keep their rows, because this run could not read them, and
-/// whether copies are left on the backend.
+/// The folders that keep their rows, because this run could not read them, what the
+/// backend took back for the settings, and whether anything is left there.
 pub fn kept(summary: &Summary) -> Vec<String> {
     let line = |kept: &Kept| {
         format!(
@@ -223,12 +223,26 @@ pub fn kept(summary: &Summary) -> Vec<String> {
             count(kept.rows, "entry")
         )
     };
-    let copies = summary.copies_left.then(|| {
-        let mut text = run::COPIES_LEFT.to_owned();
-        text.replace_range(..1, "T");
-        format!("{text}.")
+    let sentence = |text: &str| format!("T{}.", &text[1..]);
+    let copies = summary.copies_left.then(|| sentence(run::COPIES_LEFT));
+    let taken = &summary.taken_back;
+    let back = (taken.readings > 0).then(|| {
+        let links = match taken.links_cut {
+            0 => String::new(),
+            cut => format!(
+                " {} that a person or an agent had made to it now ends at nothing.",
+                count(cut, "link")
+            ),
+        };
+        format!(
+            "Your settings make {} private or closed now, and the backend removed what it had \
+             read there.{links}",
+            count(taken.readings, "file")
+        )
     });
-    summary.kept_in.iter().map(line).chain(copies).collect()
+    let readings = summary.readings_left.then(|| sentence(run::READINGS_LEFT));
+    let lines = summary.kept_in.iter().map(line);
+    lines.chain(back).chain(copies).chain(readings).collect()
 }
 
 /// What a dry run found when it compared the walk with the stored map.
@@ -434,6 +448,27 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines[0].ends_with("at its next start."), "{lines:?}");
+    }
+
+    #[test]
+    fn what_was_taken_back_is_told_in_numbers() {
+        let mut summary = Summary::default();
+        summary.taken_back.readings = 2;
+        assert_eq!(
+            kept(&summary),
+            [
+                "Your settings make 2 files private or closed now, and the backend removed what it \
+              had read there."
+            ]
+        );
+        summary.taken_back.links_cut = 1;
+        summary.readings_left = true;
+        let lines = kept(&summary);
+        assert!(
+            lines[0]
+                .ends_with("1 link that a person or an agent had made to it now ends at nothing.")
+        );
+        assert!(lines[1].starts_with("The backend could not yet remove"));
     }
 
     #[test]

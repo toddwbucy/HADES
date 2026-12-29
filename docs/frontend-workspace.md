@@ -397,7 +397,29 @@ place and a line number and never the text of the line. It stays on the machine.
 most 100 are shown. The summary goes to stdout as one JSON object that holds numbers
 and no names. Its `content_bytes_sent` is always 0. An upload has a count of its own.
 `copies_left` is true when the backend could not yet remove all [copies](#send-the-chosen-files)
-of files that left the map.
+of files that left the map. `taken_back` and `readings_left` say the same of what the
+backend had read, as below.
+
+### When you make a folder private or closed later
+
+The next `hades-viewer map` takes back what the backend has of it, without another
+command: the names of all rows below it, the kept copies, and the text, chunks,
+vectors, symbols and pictures that were read from its files. For a private folder its
+own name goes too. That also holds for a file in it that you had deleted before, and
+whose reading was still there. The command sends the keys of the rows and the word
+`private` or `closed`, and no name.
+
+`taken_back.readings` is the number of files whose content the backend had read, and
+`taken_back.links_cut` the number of links that a person or an agent had made to them.
+Those links stay and end at nothing. `readings_left` is true when the backend could not
+remove everything yet, for example because it was reading. It goes on by itself.
+
+What was read of a file stays when the file was only deleted, or is not chosen any
+more. An ignore rule, and a hidden folder that you take off `open`, take names off the
+map and are no promise of privacy: only `private` and `closed` in the settings file are.
+The same goes for a file that you move into such a folder: the run does not look into
+it, so for the map the file is deleted. Make the folder private before you move it, or
+make its old place private for one run.
 
 A dry run adds the folders directly in the mapped folder:
 
@@ -537,7 +559,7 @@ closed or hidden since the file was chosen, nothing more of its files is sent, a
 run says how many it kept back. When the settings are in doubt then, or the file is
 gone, the run stops. What the run had sent already of such a folder is on the backend
 until the next `hades-viewer map`. That takes its rows off the map, and the backend
-removes the copies right after. When it could not remove them all, the run says so on
+removes the copies and what it read of them right after. When it could not remove them all, the run says so on
 stderr and its summary has `copies_left: true`. The backend then tries again by itself,
 for about seven hours, and at each of its starts. The ignore files count only for the
 map pass at the start.

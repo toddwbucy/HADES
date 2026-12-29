@@ -102,7 +102,13 @@ impl Model {
         let mut applied = json!({"add": 0, "move": 0, "change": 0, "gone": 0, "back": 0});
         let mut unchanged = 0;
         for op in ops {
+            let key = op["key"].as_str().unwrap_or_default();
+            let was_gone = next.rows.get(key).is_some_and(|held| !held.row.present);
             if next.apply(op)? {
+                // The counts are of present rows, so a row that was gone is in none.
+                if op["op"] == "gone" && was_gone {
+                    continue;
+                }
                 let count = &mut applied[op["op"].as_str().unwrap()];
                 *count = json!(count.as_u64().unwrap() + 1);
             } else {
@@ -156,6 +162,23 @@ impl Model {
                     return Ok(false);
                 }
                 self.rows.get_mut(&key).unwrap().row = row;
+            }
+            "gone" if op.get("reason").is_some() => {
+                let reason = text("reason");
+                if !matches!(reason.as_str(), "private" | "closed") {
+                    return Err("an unknown reason".into());
+                }
+                let Some(held) = self.rows.get(&key) else {
+                    return Ok(false);
+                };
+                if self.holds(&key, false) {
+                    return Err("the folder still holds rows".into());
+                }
+                if held.row.present {
+                    self.taken
+                        .remove(&(held.row.parent.clone(), held.row.name.clone()));
+                }
+                self.rows.remove(&key);
             }
             "gone" => {
                 let Some(held) = self.rows.get(&key).filter(|held| held.row.present) else {

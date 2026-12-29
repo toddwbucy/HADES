@@ -26,6 +26,9 @@ pub struct Plan {
     /// How many of the rows that go are listed as private in the settings now,
     /// or are inside a folder that is private or closed there.
     pub by_settings: u64,
+    /// How many ops take off a row that was gone already: a file that was read keeps
+    /// its row, and the settings make its place private or closed now (g13 step 3).
+    pub gone_before: u64,
 }
 
 /// A folder whose rows stay as they are, because this run could not read it.
@@ -320,15 +323,7 @@ pub fn diff(
         }
     }
     let judged = judge(walk, settings, &rows, &matches);
-    let mut plan = order(
-        entries,
-        stored,
-        &rows,
-        &matches,
-        &keys,
-        &depths,
-        &judged.kept,
-    );
+    let mut plan = order(entries, stored, &rows, &matches, &keys, &depths, &judged);
     plan.kept = judged.kept_in;
     plan.by_settings = judged.by_settings;
     Ok(plan)
@@ -354,9 +349,13 @@ struct Judged {
     kept_in: Vec<Kept>,
     /// How many go because of the settings: see [`Plan::by_settings`].
     by_settings: u64,
+    /// The rows that the settings take off the map, and why: `private` or `closed`.
+    /// Also rows that are gone already, because they hold a name.
+    withheld: HashMap<usize, &'static str>,
 }
 
-/// Judges each present row that no entry has.
+/// Judges each row that no entry has. A row that is gone already stays as it is,
+/// unless the settings take it off.
 ///
 /// Those below a folder that is open in the map and that this walk could not
 /// read stay. What is in it is not known, and to take it off the map would give
@@ -368,7 +367,7 @@ struct Judged {
 /// that is closed what is inside.
 fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -> Judged {
     let mut judged = Judged::default();
-    if (0..rows.rows.len()).all(|at| rows.matched[at] || !rows.rows[at].present) {
+    if (0..rows.rows.len()).all(|at| rows.matched[at]) {
         return judged;
     }
     let entry_of: HashMap<usize, usize> = matches
@@ -381,9 +380,10 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
         .collect();
     let mut unread: HashMap<usize, (usize, u64)> = HashMap::new();
     for (at, row) in rows.rows.iter().enumerate() {
-        if !row.present || rows.matched[at] {
+        if rows.matched[at] {
             continue;
         }
+        let present = row.present;
         // Up to the first folder that the walk met, or to the mapped one.
         let mut way = vec![at];
         let mut above = rows.by_key.get(row.parent.as_str()).copied();
@@ -409,19 +409,25 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
         // as well has the reason "ignored".
         let identity = (start_entry.dev, start_entry.ino);
         let mut by_settings = closed == Some("settings") || walk.marked.closed.contains(&identity);
+        let mut reason = "closed";
         if above.is_some_and(|folder| was_in_hidden(walk, rows, &entry_of, folder)) {
             (stays, by_settings) = (false, true);
         }
         for &step in way.iter().rev() {
             let row = &rows.rows[step];
             place = join(&place, &row.name);
-            let is_in = |marked: &[(u64, u64)]| {
-                stored_identity(row).is_some_and(|(dev, ino, _)| marked.contains(&(dev, ino)))
+            let is_in = |list: &[(u64, u64)]| {
+                stored_identity(row)
+                    .is_some_and(|(dev, ino, btime)| walk.marked.holds(list, (dev, ino), btime))
             };
             let private = is_in(&walk.marked.private);
             let closed = step != at && is_in(&walk.marked.closed);
             // Not on another file system, as far as anyone knows.
-            match verdict(&row.name, &place, 0, 0, settings) {
+            let verdict = verdict(&row.name, &place, 0, 0, settings);
+            if private || matches!(verdict, Verdict::Private) {
+                reason = "private";
+            }
+            match verdict {
                 _ if private || closed => (stays, by_settings) = (false, true),
                 Verdict::Private => (stays, by_settings) = (false, true),
                 Verdict::Closed(reason) if step != at => {
@@ -433,6 +439,12 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
             // The rule of the walk: see `Folder::way`.
             stays &= !only_way || on_the_way(&place, settings);
             only_way = goes_only_on(only_way, &row.name, &place, settings);
+        }
+        if by_settings && !stays {
+            judged.withheld.insert(at, reason);
+        }
+        if !present {
+            continue;
         }
         judged.by_settings += u64::from(by_settings);
         if let Some(folder) = above.filter(|_| stays) {
@@ -469,9 +481,10 @@ fn was_in_hidden(
             return false;
         };
         let row = &rows.rows[folder];
-        if let Some((dev, ino, _)) = stored_identity(row) {
+        if let Some((dev, ino, btime)) = stored_identity(row) {
             let marked = &walk.marked;
-            if marked.private.contains(&(dev, ino)) || marked.closed.contains(&(dev, ino)) {
+            let is_in = |list| marked.holds(list, (dev, ino), btime);
+            if is_in(&marked.private) || is_in(&marked.closed) {
                 return true;
             }
             // The walk met this very folder, so it is in nothing that is hidden.
@@ -525,23 +538,32 @@ fn order(
     matches: &[Match],
     keys: &[String],
     depths: &[Vec<usize>],
-    kept: &HashSet<usize>,
+    judged: &Judged,
 ) -> Plan {
+    let (kept, withheld) = (&judged.kept, &judged.withheld);
     let mut ops = Vec::new();
     let mut added = 0;
 
     let mut left: Vec<usize> = (0..stored.rows.len())
-        .filter(|row| stored.rows[*row].present && !rows.matched[*row] && !kept.contains(row))
+        .filter(|row| {
+            let goes = stored.rows[*row].present && !rows.matched[*row] && !kept.contains(row);
+            goes || withheld.contains_key(row)
+        })
         .collect();
+    let gone_before = left.iter().filter(|row| !stored.rows[**row].present);
+    let gone_before = gone_before.count();
     let below = rows.depths(&left);
     left.sort_by_key(|row| (std::cmp::Reverse(below[row]), *row));
     let goes = |ops: &mut Vec<Value>, some: &dyn Fn(usize) -> bool| {
         for &row in left.iter().filter(|row| some(**row)) {
-            ops.push(gone_op(&stored.rows[row].key));
+            ops.push(gone_op(&stored.rows[row].key, withheld.get(&row).copied()));
         }
     };
     let replaced: Vec<bool> = (0..stored.rows.len())
-        .map(|row| stored.rows[row].present && !rows.matched[row] && rows.below_replaced(row))
+        .map(|row| {
+            let goes = stored.rows[row].present || withheld.contains_key(&row);
+            goes && !rows.matched[row] && rows.below_replaced(row)
+        })
         .collect();
     let file_replaced =
         |row: usize| stored.rows[row].kind == RowKind::File && rows.replaced.contains(&row);
@@ -600,9 +622,10 @@ fn order(
     let before = stored.rows.iter().filter(|row| row.present).count();
     Plan {
         ops,
-        present_after: (before - left.len() + added) as u64,
+        present_after: (before + gone_before - left.len() + added) as u64,
         kept: Vec::new(),
         by_settings: 0,
+        gone_before: gone_before as u64,
     }
 }
 
@@ -1138,7 +1161,11 @@ pub(super) mod tests {
             let mut model = mapped(&before);
             let key = model.key("a");
             let mut walk = tree.walk();
-            walk.marked = Marked { private, closed };
+            walk.marked = Marked {
+                private,
+                closed,
+                ..Marked::default()
+            };
             let plan = diff(&walk, &none(), &model.stored(), &mut keys_from(900)).unwrap();
             for op in &plan.ops {
                 model.apply(op).unwrap();
@@ -1217,6 +1244,84 @@ pub(super) mod tests {
         let walk = Tree::new().walk();
         let plan = diff(&walk, &none(), &stored, &mut keys_from(900)).unwrap();
         assert_eq!((plan.ops.len(), plan.by_settings), (2, 0));
+    }
+
+    /// What was read of a file goes with it only when the settings say so, and then
+    /// also for a file that the disk lost before (g13 step 3).
+    #[test]
+    fn what_the_settings_take_back_goes_with_a_reason_and_leaves_no_row() {
+        let before = Tree::new()
+            .folder("diary", 2)
+            .folder("diary/2026", 3)
+            .file("diary/2026/may", 4)
+            .file("diary/2026/june", 5)
+            .folder("big", 6)
+            .file("big/data", 7)
+            .file("big/lost", 8)
+            .file("y", 9)
+            .file("z", 10);
+        let mut model = mapped(&before);
+        for path in [
+            "diary/2026/may",
+            "diary/2026/june",
+            "big/data",
+            "big/lost",
+            "y",
+            "z",
+        ] {
+            model.set_read(path);
+        }
+        // Lost, with a reading that stays: no op has a reason.
+        let after = Tree::new()
+            .folder("diary", 2)
+            .folder("diary/2026", 3)
+            .file("diary/2026/may", 4)
+            .folder("big", 6)
+            .file("big/data", 7)
+            .file("z", 10);
+        let plan = run_kept(&mut model, &after, &none());
+        assert_eq!(told(&plan.ops), ["gone"; 3]);
+        assert!(plan.ops.iter().all(|op| op.get("reason").is_none()));
+        assert_eq!(model.stored().rows.len(), 9);
+
+        let settings = Settings {
+            private: vec!["diary".into()],
+            closed: vec!["big".into()],
+            ..none()
+        };
+        let hidden = Tree::new().closed("big", 6).file("z", 10);
+        let plan = run_kept(&mut model, &hidden, &settings);
+        let reasons = |reason: &str| {
+            let ops = plan.ops.iter();
+            ops.filter(|op| op["reason"] == reason).count()
+        };
+        assert_eq!((reasons("private"), reasons("closed")), (4, 2));
+        assert_eq!((plan.by_settings, plan.gone_before), (4, 2));
+        // `y` was only deleted, so its row and its reading stay.
+        let names = model.stored().rows.into_iter().map(|row| row.name);
+        let mut names: Vec<String> = names.collect();
+        names.sort();
+        assert_eq!(names, ["big", "y", "z"]);
+        assert!(run_kept(&mut model, &hidden, &settings).ops.is_empty());
+    }
+
+    /// A disk gives the number of a deleted folder to a new one.
+    #[test]
+    fn a_new_private_folder_with_the_number_of_a_deleted_one_takes_no_reading_back() {
+        let mut model = mapped(&Tree::new().folder("old", 2).file("old/paper", 3));
+        model.set_read("old/paper");
+        let run = |model: &Model, born: &str| {
+            let mut walk = Tree::new().walk();
+            walk.marked.private = vec![(1, 2)];
+            walk.marked.born = vec![((1, 2), born.to_owned())];
+            diff(&walk, &none(), &model.stored(), &mut keys_from(900)).unwrap()
+        };
+        let renamed = run(&model, &time(2));
+        assert_eq!(renamed.by_settings, 2);
+        assert!(renamed.ops.iter().all(|op| op["reason"] == "private"));
+        let another = run(&model, &time(77));
+        assert_eq!((another.ops.len(), another.by_settings), (2, 0));
+        assert!(another.ops.iter().all(|op| op.get("reason").is_none()));
     }
 
     #[test]
