@@ -163,6 +163,28 @@ pub struct IngestParams {
     pub user_files: Option<UserFiles>,
 }
 
+/// The arguments of one `home_forget` call (g13 step 3). It names no file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForgetParams {
+    /// Say what would go, and change nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Also the readings that authored links end at. The links stay.
+    #[serde(default)]
+    pub with_links: bool,
+    /// Only the files that are gone from the map, and not those that are only not
+    /// chosen.
+    #[serde(default)]
+    pub gone_only: bool,
+    /// The `next` of the call before.
+    pub cursor: Option<String>,
+    /// The caller's folder of kept copies, set by the service from the transport,
+    /// never read from a request.
+    #[serde(skip)]
+    pub files: Option<UserFiles>,
+}
+
 /// The arguments of one `home_list` call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

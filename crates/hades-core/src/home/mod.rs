@@ -18,6 +18,7 @@ pub mod choice;
 mod choose;
 mod covered;
 pub mod files;
+mod forget;
 mod ingest;
 pub mod links;
 mod list;
@@ -31,6 +32,7 @@ pub mod view;
 
 pub use apply::apply;
 pub use choose::{choices, choose};
+pub use forget::{FORGET_PAGE, forget};
 pub use ingest::{HomeRead, ingest};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]

@@ -12,7 +12,7 @@ use hades_core::home::{
     self,
     choice::{Choice, Rule},
     files::{FileLimits, UserFiles},
-    model::{ApplyParams, ChooseParams, IngestParams},
+    model::{ApplyParams, ChooseParams, ForgetParams, IngestParams, Unchoose},
     reading::{self, NotRead, ReadPlan, Reading, Recorded, ToRead, Which},
 };
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
@@ -978,6 +978,247 @@ async fn a_database_without_a_map_has_no_places() {
             let state = home::place::add_places_for_test(&pool, &mut rows, "documents").await;
             assert_eq!((state, rows), ("absent", hits));
         }
+    })
+    .await;
+}
+
+// Forgetting
+
+async fn forget(pool: &ArangoPool, files: &UserFiles, params: Value) -> Value {
+    try_forget(pool, files, params).await.unwrap()
+}
+
+async fn try_forget(
+    pool: &ArangoPool,
+    files: &UserFiles,
+    params: Value,
+) -> Result<Value, HandlerError> {
+    let mut params: ForgetParams = serde_json::from_value(params).unwrap();
+    params.files = Some(files.clone());
+    home::forget(pool, params).await
+}
+
+async fn unchoose(pool: &ArangoPool, node: &str) {
+    let params = ChooseParams {
+        remove: vec![Unchoose {
+            node: node.into(),
+            rule: None,
+        }],
+        ..ChooseParams::default()
+    };
+    home::choose(pool, params).await.unwrap();
+}
+
+fn went(n: u32) -> Value {
+    json!({"op": "gone", "key": key(n)})
+}
+
+#[tokio::test]
+async fn a_deleted_file_is_gone_with_its_reading_until_it_is_forgotten() {
+    with_home("forget_deleted", |pool| async move {
+        read_with_parts(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        rows(&pool, "FOR e IN cites REMOVE e IN cites", json!({})).await;
+        // The folder went with its file, and neither name leaves the map yet.
+        applied(&pool, vec![went(20), went(3)]).await;
+        assert_eq!(state(&pool, 20).await, "gone");
+        assert_eq!(get(&pool, FOLDERS, &key(3)).await["present"], false);
+        assert_eq!(all(&pool, "chunks").await.len(), 2);
+
+        let revision = home::revision(&pool).await.unwrap();
+        let told = forget(&pool, &files, json!({"gone_only": true})).await;
+        let id = format!("documents/{}", key(20));
+        assert_eq!(
+            told,
+            json!({
+                "dry_run": false, "removed": 1, "kept_for_links": 0, "next": null,
+                "readings": [{"file": key(20), "reading": id, "name": "a.md", "why": "gone",
+                    "links": {}, "done": true}],
+            })
+        );
+        assert_eq!(home::revision(&pool).await.unwrap(), revision + 1);
+        for (collection, key) in [
+            (FILES, key(20)),
+            (FOLDERS, key(3)),
+            (CONTAINS, key(20)),
+            (CONTAINS, key(3)),
+            (READING, key(20)),
+            ("documents", key(20)),
+            ("chunks", "c20".into()),
+            ("embeddings", "e20".into()),
+        ] {
+            assert_eq!(
+                get(&pool, collection, &key).await,
+                Value::Null,
+                "{collection}"
+            );
+        }
+        for (name, rows) in dump(&pool).await {
+            let text = json!(rows).to_string();
+            assert!(
+                !text.contains("a.md") && !text.contains("Papers"),
+                "{name}: {text}"
+            );
+        }
+        // Nothing of the files that are there.
+        assert_eq!(state(&pool, 10).await, "current");
+        assert_eq!(all(&pool, "codebase_symbols").await.len(), 1);
+        assert_eq!(get(&pool, "documents", "paper").await["title"], "Mine");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_chosen_file_is_never_forgotten_and_one_not_chosen_is_mapped_again() {
+    with_home("forget_chosen", |pool| async move {
+        home_with_code_and_papers(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        for one in [document(20, 20), code(10, 10, 1, &["main.py"])] {
+            read(&pool, one).await;
+        }
+        // A home read is what the daemon can prove to be its own.
+        let aql = "UPDATE @key WITH {source: \"home_map\"} IN documents";
+        rows(&pool, aql, json!({"key": key(20)})).await;
+        let before = dump(&pool).await;
+        let told = forget(&pool, &files, json!({})).await;
+        assert_eq!(told["readings"], json!([]));
+        assert_eq!(dump(&pool).await, before);
+
+        unchoose(&pool, &key(3)).await;
+        let told = forget(&pool, &files, json!({"gone_only": true})).await;
+        assert_eq!(told["readings"], json!([]));
+        let told = forget(&pool, &files, json!({})).await;
+        assert_eq!(told["readings"][0]["why"], "not_chosen", "{told}");
+        assert_eq!((&told["removed"], &told["next"]), (&json!(1), &Value::Null));
+        assert_eq!(state(&pool, 20).await, "mapped");
+        assert_eq!(get(&pool, "documents", &key(20)).await, Value::Null);
+        assert_eq!(get(&pool, READING, &key(20)).await, Value::Null);
+        assert_eq!(state(&pool, 10).await, "current");
+        assert_eq!(all(&pool, "codebase_files").await.len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_dry_run_of_forget_writes_nothing() {
+    with_home("forget_dry", |pool| async move {
+        read_with_parts(&pool).await;
+        let (dir, files) = user_files(&pool);
+        applied(&pool, vec![went(20)]).await;
+        unchoose(&pool, &key(1)).await;
+        let before = dump(&pool).await;
+        let told = forget(&pool, &files, json!({"dry_run": true, "with_links": true})).await;
+        assert_eq!(told["removed"], 0, "{told}");
+        assert_eq!(told["readings"].as_array().unwrap().len(), 2, "{told}");
+        assert_eq!(dump(&pool).await, before);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_reading_with_links_stays_until_the_call_says_so() {
+    with_home("forget_links", |pool| async move {
+        read_with_parts(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        let link = json!({"_from": "documents/paper", "_to": "chunks/c20"});
+        crud::insert_document(&pool, "cites", &link).await.unwrap();
+        applied(&pool, vec![went(20), went(10)]).await;
+        let before = dump(&pool).await;
+        for dry_run in [true, false] {
+            let told = forget(&pool, &files, json!({"dry_run": dry_run})).await;
+            assert_eq!(
+                (&told["removed"], &told["kept_for_links"]),
+                (&json!(0), &json!(2))
+            );
+            let links: Vec<&Value> = told["readings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|one| &one["links"])
+                .collect();
+            assert_eq!(links, [&json!({"cites": 1}), &json!({"cites": 2})]);
+            assert_eq!(dump(&pool).await, before);
+        }
+        let told = forget(&pool, &files, json!({"with_links": true})).await;
+        assert_eq!(
+            (&told["removed"], &told["kept_for_links"]),
+            (&json!(2), &json!(0))
+        );
+        assert!(all(&pool, READING).await.is_empty());
+        assert!(all(&pool, "codebase_symbols").await.is_empty());
+        assert_eq!(all(&pool, "documents").await.len(), 1);
+        // Three made here and in the fixture, and one that has nothing to do with it.
+        assert_eq!(all(&pool, "cites").await.len(), 4);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn forget_goes_on_after_a_stop() {
+    with_home("forget_stopped", |pool| async move {
+        home_with_code_and_papers(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        for n in [20, 10] {
+            read(&pool, document(n, n)).await;
+        }
+        applied(&pool, vec![went(20), went(10)]).await;
+        // One was stopped before its edge went, the other after it.
+        rows(&pool, "FOR d IN documents REMOVE d IN documents", json!({})).await;
+        let aql = format!("REMOVE @key IN {READING}");
+        rows(&pool, &aql, json!({"key": key(10)})).await;
+        let told = forget(&pool, &files, json!({})).await;
+        assert_eq!(told["removed"], 2, "{told}");
+        assert_eq!(get(&pool, FILES, &key(20)).await, Value::Null);
+        assert_eq!(get(&pool, FILES, &key(10)).await, Value::Null);
+        assert!(all(&pool, READING).await.is_empty());
+        assert_eq!(
+            forget(&pool, &files, json!({})).await["readings"],
+            json!([])
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn fifty_one_readings_take_two_calls() {
+    with_home("forget_pages", |pool| async move {
+        let mut ops = vec![add(1, "root", "Papers", folder(1, false))];
+        ops.extend((10..61).map(|n| add(n, &key(1), &format!("{n}.md"), file(n))));
+        applied(&pool, ops).await;
+        for n in 10..61 {
+            read(&pool, document(n, n)).await;
+        }
+        applied(&pool, (10..61).map(went).collect()).await;
+        let (_dir, files) = user_files(&pool);
+        let first = forget(&pool, &files, json!({})).await;
+        assert_eq!(
+            (&first["removed"], &first["next"]),
+            (&json!(50), &json!(key(59)))
+        );
+        let second = forget(&pool, &files, json!({"cursor": first["next"]})).await;
+        assert_eq!(
+            (&second["removed"], &second["next"]),
+            (&json!(1), &Value::Null)
+        );
+        assert!(all(&pool, FILES).await.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_running_read_makes_forget_busy() {
+    with_home("forget_busy", |pool| async move {
+        home_with_code_and_papers(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        read(&pool, document(20, 20)).await;
+        applied(&pool, vec![went(20)]).await;
+        let _running = files.read_lock().unwrap().expect("nothing reads");
+        let before = dump(&pool).await;
+        let refused = try_forget(&pool, &files, json!({})).await.unwrap_err();
+        let text = "busy: a read of this user's chosen files is running";
+        assert_eq!(refused.to_string(), text);
+        assert_eq!(dump(&pool).await, before);
     })
     .await;
 }
