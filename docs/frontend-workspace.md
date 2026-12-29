@@ -385,6 +385,47 @@ The folders above the identity folder are not checked. The connection is TLS 1.3
 server that proves it holds the key of a certificate in `endpoint.crt`. No error shows
 the token.
 
+## Choose and upload
+
+Choosing says which files of the map are to be read. `hades-viewer map choose` stores
+your choices in your own database:
+
+```bash
+hades-viewer map choose ~/Papers                                 # everything below it
+hades-viewer map choose ~/Documents --pattern '*.pdf' --pattern '*.md'
+hades-viewer map choose ~/Documents/old --exclude
+hades-viewer map choose ~/Documents/old --remove                 # take the choice back
+hades-viewer map choose                                          # list the choices
+```
+
+It takes the [options of `map`](#map-the-home-folder), before or after `choose`, but no
+`--dry-run` and no `--allow-large-removal`. The list goes to stdout as one JSON object.
+
+- A path is a folder or a file that is in the stored map, so run `hades-viewer map`
+  first. The command finds its row on this machine and sends the key of the row. **The
+  path is never sent.** When one path is refused, nothing is sent.
+- A path is taken as text. One with `..`, or outside the mapped folder, is refused, and
+  a link in it is not followed.
+- What your settings make private cannot be chosen. A choice from before can be taken
+  back with `--remove`.
+- A pattern is matched against file names, with `*` and `?` and without regard to letter
+  case. Put it in quotes, or the shell expands it. Only a choice on a folder takes any,
+  at most 16.
+- A choice belongs to the folder or the file and not to its path. It stays when you
+  rename it, and it covers what is added to the folder later.
+- `--remove` takes both rules off a path. A new choice replaces the one with the same rule.
+
+The nearest place at or above a file that says something about its name decides:
+
+| At that place | The file is |
+|---|---|
+| an `--exclude` with no pattern, or with one that matches | not chosen |
+| else a choice with no pattern, or with one that matches | chosen |
+| else a choice whose patterns do not match | not chosen |
+| else only an `--exclude` whose patterns do not match | decided by the next place above |
+
+A file for which no place decides is not chosen.
+
 ## Focused validation
 
 ```bash

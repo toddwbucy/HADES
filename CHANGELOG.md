@@ -32,6 +32,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   and `home_list` takes `chosen`. A malformed upload is answered without repeating
   what was sent, and so is a call whose `arguments` are no object. A daemon request
   that is a JSON list is refused. See `docs/daemon-protocol.md`.
+- `hades-viewer map choose` (g13 step 2): choose folders and files of the home folder
+  by their paths, with `--pattern`, `--exclude` and `--remove`, or list the choices.
+  A path is turned into the key of its row on the user's machine and is never sent, and
+  what the settings make private cannot be chosen. The options of `hades-viewer map`
+  stand before or after `choose`. See `docs/frontend-workspace.md`.
 - A folder for the files that users upload (g13 step 2). `--mcp-user-files-dir`
   (`HADES_MCP_USER_FILES_DIR`) names it, and each client with its own database
   account has its own part of it, in which `db_figure` shows it the pictures.

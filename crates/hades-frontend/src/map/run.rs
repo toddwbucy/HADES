@@ -48,12 +48,14 @@ fn large_removal(gone: u64, present: u64, by_settings: u64) -> String {
     )
 }
 
-/// The two calls of the mapper. A trait, so that a test sees every request.
+/// The calls of this module. A trait, so that a test sees every request.
 pub(crate) trait MapBackend {
     /// The arguments of one `home_list`.
     async fn list(&self, arguments: Value) -> Result<Value, ToolError>;
     /// The arguments of one `home_apply`.
     async fn apply(&self, arguments: Value) -> Result<Value, ToolError>;
+    /// The arguments of one `home_choose`.
+    async fn choose(&self, arguments: Value) -> Result<Value, ToolError>;
 }
 
 impl MapBackend for McpClient {
@@ -63,6 +65,10 @@ impl MapBackend for McpClient {
 
     async fn apply(&self, arguments: Value) -> Result<Value, ToolError> {
         self.call("home_apply", arguments).await
+    }
+
+    async fn choose(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.call("home_choose", arguments).await
     }
 }
 
@@ -222,10 +228,7 @@ pub async fn run<B: MapBackend>(
     loop {
         let Some(stored) = read_map(backend).await? else {
             conflicts += 1;
-            anyhow::ensure!(
-                conflicts < MAX_CONFLICTS,
-                "the stored map changed each time it was read. Another run may be under way"
-            );
+            anyhow::ensure!(conflicts < MAX_CONFLICTS, NEVER_AT_REST);
             continue;
         };
         let plan = diff(walk, settings, &stored, &mut new_key)?;
@@ -279,6 +282,19 @@ pub async fn run<B: MapBackend>(
             }
         }
     }
+}
+
+const NEVER_AT_REST: &str =
+    "the stored map changed each time it was read. Another run may be under way";
+
+/// The whole stored map, for a caller that sends no batch against its revision.
+pub(crate) async fn read_whole_map<B: MapBackend>(backend: &B) -> anyhow::Result<Stored> {
+    for _ in 0..MAX_CONFLICTS {
+        if let Some(stored) = read_map(backend).await? {
+            return Ok(stored);
+        }
+    }
+    anyhow::bail!(NEVER_AT_REST)
 }
 
 /// The whole stored map, or `None` when it changed between two pages.
@@ -356,7 +372,7 @@ pub fn new_key() -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::RefCell;
     use std::path::Path;
 
@@ -367,10 +383,11 @@ mod tests {
 
     /// The backend's rules in memory, with every request that came in.
     #[derive(Default)]
-    struct InMemory {
-        model: RefCell<Model>,
-        lists: RefCell<Vec<Value>>,
-        applies: RefCell<Vec<Value>>,
+    pub(in crate::map) struct InMemory {
+        pub(in crate::map) model: RefCell<Model>,
+        pub(in crate::map) lists: RefCell<Vec<Value>>,
+        pub(in crate::map) applies: RefCell<Vec<Value>>,
+        pub(in crate::map) chooses: RefCell<Vec<Value>>,
         /// How many of the next batches find that another run was faster.
         conflicts: RefCell<u32>,
         /// Whether the map changes between any two pages.
@@ -379,17 +396,16 @@ mod tests {
     }
 
     impl InMemory {
-        fn new() -> Self {
+        pub(in crate::map) fn new() -> Self {
             Self {
                 page_rows: 2_000,
                 ..Self::default()
             }
         }
 
-        fn bodies(&self) -> Vec<Value> {
-            let lists = self.lists.borrow();
-            let applies = self.applies.borrow();
-            lists.iter().chain(applies.iter()).cloned().collect()
+        pub(in crate::map) fn bodies(&self) -> Vec<Value> {
+            let all = [&self.lists, &self.applies, &self.chooses];
+            all.iter().flat_map(|sent| sent.borrow().clone()).collect()
         }
     }
 
@@ -453,6 +469,12 @@ mod tests {
                 .apply_batch(revision, ops)
                 .or_else(|why| refused("INVALID_PARAMS", &why))
         }
+
+        /// It keeps the request. What a choice covers is the backend's to say.
+        async fn choose(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.chooses.borrow_mut().push(arguments);
+            Ok(json!({"choices": [], "more": false}))
+        }
     }
 
     /// Walks a tree that a test made, with no git configuration of the machine.
@@ -474,7 +496,7 @@ mod tests {
         run(backend, &walk, settings, REAL).await.unwrap()
     }
 
-    async fn map(backend: &InMemory, root: &Path) -> Summary {
+    pub(in crate::map) async fn map(backend: &InMemory, root: &Path) -> Summary {
         map_with(backend, root, &Settings::default()).await
     }
 
@@ -565,6 +587,9 @@ mod tests {
                     code: "ACCESS_DENIED".into(),
                     message: "this client holds no database".into(),
                 })
+            }
+            async fn choose(&self, _: Value) -> Result<Value, ToolError> {
+                unreachable!("a map run chooses nothing")
             }
             async fn apply(&self, _: Value) -> Result<Value, ToolError> {
                 unreachable!("nothing is sent after a refused read")

@@ -110,6 +110,20 @@ pub fn read_page(data: &Value) -> anyhow::Result<(u64, Vec<StoredRow>, Option<St
     Ok((page.revision, page.rows, page.next, page.limits.batch_ops))
 }
 
+/// The key of the present row at these names, walked down from the root (g13 step
+/// 2). No name at all is the home folder itself.
+pub(crate) fn key_at(stored: &Stored, names: &[String]) -> Option<String> {
+    let mut at = ROOT_KEY;
+    for name in names {
+        let row = stored
+            .rows
+            .iter()
+            .find(|row| row.present && row.parent == at && row.name == *name)?;
+        at = &row.key;
+    }
+    Some(at.to_owned())
+}
+
 /// What the walk saw of one entry. An absent value is left out, never `null`.
 fn node(entry: &Entry) -> Value {
     let mut node = Map::new();

@@ -42,7 +42,8 @@ enum Command {
     /// Serve the interactive viewer over loopback.
     Serve(ServeArgs),
     /// Map the home folder into the user's own database over MCP. It sends
-    /// names, sizes and times, and no file content.
+    /// names, sizes and times, and no file content. `map choose` names what is
+    /// to be read.
     Map(map::MapArgs),
 }
 
@@ -205,6 +206,52 @@ fn load_password(
         "password must not be empty"
     );
     Ok(password)
+}
+
+#[cfg(test)]
+mod map_tests {
+    use super::Cli;
+    use clap::error::ErrorKind;
+    use clap::{CommandFactory, Parser};
+
+    fn parse(line: &str) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(line.split(' '))
+    }
+
+    #[test]
+    fn the_map_flags_work_before_and_after_a_subcommand() {
+        Cli::command().debug_assert();
+        const FLAGS: &str = "--mcp-endpoint https://e/mcp --identity-dir id --root r --settings s";
+        for line in [
+            format!("hades-viewer map {FLAGS}"),
+            format!("hades-viewer map {FLAGS} --dry-run --allow-large-removal"),
+            format!("hades-viewer map {FLAGS} choose a b --pattern *.pdf --pattern *.md"),
+            format!("hades-viewer map choose {FLAGS} a --exclude"),
+            format!("hades-viewer map choose a {FLAGS}"),
+            format!("hades-viewer map choose {FLAGS}"),
+        ] {
+            let cli = parse(&line).unwrap_or_else(|error| panic!("{line}: {error}"));
+            let super::Command::Map(args) = cli.command else {
+                panic!("not a map command")
+            };
+            assert_eq!(args.named(), ["https://e/mcp", "id", "r", "s"], "{line}");
+        }
+    }
+
+    #[test]
+    fn remove_stands_alone() {
+        assert!(parse("hades-viewer map choose a --remove").is_ok());
+        for with in ["--exclude", "--pattern *.pdf"] {
+            let error = parse(&format!("hades-viewer map choose a --remove {with}")).err();
+            assert_eq!(error.map(|e| e.kind()), Some(ErrorKind::ArgumentConflict));
+        }
+        // Without a path it would list, and drop the option without a word.
+        for option in ["--remove", "--exclude", "--pattern *.pdf"] {
+            let error = parse(&format!("hades-viewer map choose {option}")).err();
+            let kind = error.map(|e| e.kind());
+            assert_eq!(kind, Some(ErrorKind::MissingRequiredArgument), "{option}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@
 //! file is opened for its content but the ignore files, the settings file and
 //! git's configuration files, because those decide what leaves the machine.
 
+mod choose;
 mod diff;
 #[cfg(test)]
 mod model;
@@ -23,37 +24,78 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
-use crate::mcp_client::{McpClient, check_folder, effective_user, load_identity};
+use crate::mcp_client::{Identity, McpClient, check_folder, effective_user, load_identity};
 use report::Source;
 use settings::{Settings, load_settings};
 
 /// The options of `hades-viewer map`. None of them takes a token or a key.
+///
+/// They are global, so that each stands before or after `choose` (g13 step 2).
+/// Clap takes no option that is global and required, so [`command`] asks for the
+/// two that are needed.
 #[derive(clap::Args)]
 pub struct MapArgs {
+    #[command(subcommand)]
+    task: Option<Task>,
     /// Address of the MCP endpoint, its path included.
     // Its value is not shown in the help: a credential can be pasted into it.
-    #[arg(long, env = "HADES_MCP_ENDPOINT", hide_env_values = true)]
-    mcp_endpoint: String,
+    #[arg(
+        long,
+        global = true,
+        env = "HADES_MCP_ENDPOINT",
+        hide_env_values = true
+    )]
+    mcp_endpoint: Option<String>,
     /// Folder that holds client.token and endpoint.crt.
-    #[arg(long, env = "HADES_IDENTITY_DIR", hide_env_values = true)]
-    identity_dir: PathBuf,
+    #[arg(
+        long,
+        global = true,
+        env = "HADES_IDENTITY_DIR",
+        hide_env_values = true
+    )]
+    identity_dir: Option<PathBuf>,
     /// Folder to map (defaults to the home folder).
-    #[arg(long)]
+    #[arg(long, global = true)]
     root: Option<PathBuf>,
     /// Settings file with the lists private, closed and open (defaults to
     /// ~/.config/hades/map.yaml, which may be absent).
-    #[arg(long)]
+    #[arg(long, global = true)]
     settings: Option<PathBuf>,
     /// Show what a run would send, and change nothing. It still reads the
     /// stored map.
-    #[arg(long)]
+    #[arg(long, global = true)]
     dry_run: bool,
     /// Go on when the run takes more than half of the stored map off it.
-    #[arg(long)]
+    #[arg(long, global = true)]
     allow_large_removal: bool,
 }
 
-/// Maps the home folder: one pass, and then it ends.
+/// What `map` does in place of one pass over the home folder.
+#[derive(clap::Subcommand)]
+enum Task {
+    /// Choose folders and files of the map to be read, or list the choices.
+    ///
+    /// It sends no file. A path goes to the endpoint as the key of its row, and
+    /// never as text.
+    Choose(ChooseArgs),
+}
+
+#[derive(clap::Args)]
+struct ChooseArgs {
+    /// Folders or files of the mapped folder. With none, the choices are listed.
+    paths: Vec<PathBuf>,
+    /// Take out what the paths cover, in place of choosing it.
+    #[arg(long, requires = "paths")]
+    exclude: bool,
+    /// Only file names that match, such as '*.pdf'. It can be given more than once.
+    #[arg(long = "pattern", value_name = "GLOB", requires = "paths")]
+    patterns: Vec<String>,
+    /// Take the choices off the paths.
+    #[arg(long, requires = "paths", conflicts_with_all = ["exclude", "patterns"])]
+    remove: bool,
+}
+
+/// Maps the home folder, or chooses in the map: one pass, and then it ends.
 ///
 /// The person is told what is in force and what the walk met before the first
 /// connection. The summary goes to stdout as one JSON object.
@@ -64,8 +106,77 @@ pub async fn command(args: MapArgs, home: Option<&OsStr>) -> anyhow::Result<()> 
     // On every way out below, because an error can name a file that lies in a
     // private folder, or a folder with a name that is made for a terminal.
     let safe = |text: &str| report::without_private(text, &[&root, &real], &settings);
-    let told = mapped(&args, &source, &settings, &root, &safe).await;
+    let told = match &args.task {
+        None => mapped(&args, &source, &settings, &root, &safe).await,
+        Some(Task::Choose(asked)) => chosen(&args, asked, &settings, &root).await,
+    };
     told.map_err(|error| anyhow::anyhow!(report::plain(&safe(&format!("{error:#}")))))
+}
+
+impl MapArgs {
+    /// The four options with a value, for the test of the command line.
+    #[cfg(test)]
+    pub fn named(&self) -> [&str; 4] {
+        fn path(path: &Option<PathBuf>) -> &str {
+            path.as_ref().unwrap().to_str().unwrap()
+        }
+        [
+            self.mcp_endpoint.as_ref().unwrap(),
+            path(&self.identity_dir),
+            path(&self.root),
+            path(&self.settings),
+        ]
+    }
+
+    /// The endpoint's address and the identity, or what is missing. Asked before
+    /// any work, so a missing token is told at once.
+    fn endpoint(&self) -> anyhow::Result<(&str, Identity)> {
+        let endpoint = self
+            .mcp_endpoint
+            .as_deref()
+            .context("the endpoint is not named. Give --mcp-endpoint or set HADES_MCP_ENDPOINT")?;
+        let folder = self.identity_dir.as_deref().context(
+            "the identity folder is not named. Give --identity-dir or set HADES_IDENTITY_DIR",
+        )?;
+        Ok((endpoint, load_identity(&absolute(folder)?)?))
+    }
+}
+
+/// `map choose`. The answer goes to stdout, with the paths that the map holds.
+async fn chosen(
+    args: &MapArgs,
+    asked: &ChooseArgs,
+    settings: &Settings,
+    root: &Path,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !args.dry_run && !args.allow_large_removal,
+        "`map choose` takes no --dry-run and no --allow-large-removal"
+    );
+    let (endpoint, identity) = args.endpoint()?;
+    // As for a walk: an entry in doubt may be the folder that is chosen here.
+    let real = root
+        .canonicalize()
+        .context("the mapped folder cannot be read")?;
+    settings.check_folders(&real)?;
+    let cwd = std::env::current_dir().context("the current folder cannot be read")?;
+    let paths = asked.paths.iter().zip(1..).map(|(path, number)| {
+        // The current folder is known by its real path, and a path can be typed
+        // with the name that the root has.
+        choose::names_below(root, &cwd, path)
+            .or_else(|_| choose::names_below(&real, &cwd, path))
+            .with_context(|| format!("path {number}"))
+    });
+    let paths = paths.collect::<anyhow::Result<Vec<_>>>()?;
+    let client = McpClient::connect(endpoint, identity).await?;
+    let asked = choose::Choosing {
+        exclude: asked.exclude,
+        patterns: asked.patterns.clone(),
+        remove: asked.remove,
+    };
+    let reply = choose::choose(&client, settings, &paths, &asked).await?;
+    println!("{}", serde_json::to_string(&reply)?);
+    Ok(())
 }
 
 async fn mapped(
@@ -75,8 +186,7 @@ async fn mapped(
     root: &Path,
     safe: &dyn Fn(&str) -> String,
 ) -> anyhow::Result<()> {
-    // Before the walk, so a missing token is told at once.
-    let identity = load_identity(&absolute(&args.identity_dir)?)?;
+    let (endpoint, identity) = args.endpoint()?;
     let walk = walk::walk(root, settings)?;
     for line in report::before_sending(source, settings, &walk) {
         eprintln!("{}", safe(&line));
@@ -87,7 +197,7 @@ async fn mapped(
             eprintln!("{line}");
         }
     }
-    let client = McpClient::connect(&args.mcp_endpoint, identity).await?;
+    let client = McpClient::connect(endpoint, identity).await?;
     eprintln!("Database: {}.", report::plain(client.database()));
     let asked = run::Asked {
         dry_run: args.dry_run,
