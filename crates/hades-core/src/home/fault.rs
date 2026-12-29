@@ -51,10 +51,12 @@ impl From<&ArangoError> for Fault {
 
 impl From<&EmbeddingError> for Fault {
     fn from(error: &EmbeddingError) -> Self {
-        if error.is_input_refusal() {
-            Self::File
-        } else {
-            Self::Outside
+        match error {
+            _ if error.refuses_this_input() => Self::File,
+            // A wrong address or a refused login says it of each file, and so can a
+            // backend that gives no code.
+            _ if error.is_input_refusal() => Self::Doubt,
+            _ => Self::Outside,
         }
     }
 }
@@ -165,7 +167,18 @@ mod tests {
             status,
             message: format!("{{\"error\": {{\"code\": \"{code}\"}}}}"),
         };
+        let bare = |status| EmbeddingError::Http {
+            status,
+            message: "Not Found".into(),
+        };
         for (error, fault) in [
+            (bare(413), Fault::File),
+            // A wrong address, a refused login: it says nothing of the file.
+            (bare(400), Fault::Doubt),
+            (bare(401), Fault::Doubt),
+            (bare(403), Fault::Doubt),
+            (bare(404), Fault::Doubt),
+            (http(400, "PE_INVALID_IMAGE"), Fault::File),
             (http(413, "PE_INPUT_TOO_LARGE"), Fault::File),
             (http(400, "PE_INVALID_TASK"), Fault::Outside),
             (http(503, "PE_BUSY"), Fault::Outside),
