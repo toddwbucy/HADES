@@ -26,6 +26,7 @@ use hades_core::chunking::{ChunkingStrategy, TokenChunking};
 use hades_core::db::ArangoPool;
 use hades_core::db::collections::CollectionProfile;
 use hades_core::db::keys;
+use hades_core::db::vector_index;
 use hades_core::persephone::embedding::EmbeddingClient;
 use hades_core::persephone::extraction::ExtractionClient;
 use hades_core::pipeline::{Pipeline, PipelineConfig};
@@ -322,6 +323,11 @@ pub async fn run_unified(
         .sum();
     let outcome = tree_outcome(success, document_setup_error.is_some(), stored);
 
+    // On every path that prints this envelope, whatever the phases returned, and
+    // on no other (s32). An early return above has nowhere to report the tail, and
+    // waiting on a build before an error exit would change the ingest.
+    let index_reports = index_tail(&db, config).await;
+
     let mut result_data = json!({
         "enrichment_degraded": failed_request_count > 0,
         "failed_request_count": failed_request_count,
@@ -341,6 +347,8 @@ pub async fn run_unified(
         "unrouted": found.unrouted,
         "document_phase_error": document_setup_error,
         "outcome": outcome,
+        "vector_index": index_reports,
+        // Covers the index tail: this is how long the command took.
         "duration_ms": cmd_start.elapsed().as_millis(),
     });
     if let Some(pin) = tree_pin {
@@ -375,6 +383,16 @@ pub async fn run_unified(
         return Err(anyhow::anyhow!(message));
     }
     Ok(())
+}
+
+/// One report per vector collection, for the envelope's `vector_index` (s32).
+///
+/// It has no error to return: a search still works by the scan without the index,
+/// so a build that fails must not turn a finished ingest into a failed one. The
+/// reports say what happened. Never forced: building below the bar stays with
+/// `hades db create-index --force`, an admin operation.
+async fn index_tail(db: &ArangoPool, config: &HadesConfig) -> Value {
+    json!(vector_index::ensure_all(db, &config.vector_index, false).await)
 }
 
 // Unified output owns one sample, not a copy of each analyzer's list (#185).
@@ -1003,6 +1021,10 @@ async fn existing_source_identity(
 /// skipped inside a run whose envelope says success. `--root` keys by the path
 /// relative to that directory instead, the way `codebase ingest` has always
 /// keyed files, so every file in a tree gets its own identity.
+///
+/// Both derivations end in [`keys::document_path_key`], which gives a legal key
+/// for any name (s38). `--id` does not: it is an identifier the caller chose,
+/// and an illegal one is refused by name rather than rewritten.
 fn derive_doc_key(path: &Path, custom_id: Option<&str>, root: Option<&Path>) -> String {
     if let Some(id) = custom_id {
         return keys::normalize_document_key(id);
@@ -1013,24 +1035,31 @@ fn derive_doc_key(path: &Path, custom_id: Option<&str>, root: Option<&Path>) -> 
         let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if let Ok(rel) = canonical_path.strip_prefix(&canonical_root) {
-            // Drop the extension, keep the directories: docs/a/spec.md becomes
-            // docs_a_spec. Two files differing only by extension in one
-            // directory would still collide, which is a narrower case than the
-            // one this fixes and is visible as a collision rather than silent.
-            let rel = rel.with_extension("");
-            return keys::normalize_document_key(&rel.to_string_lossy());
+            // The rule drops the extension and keeps the directories:
+            // docs/a/spec.md becomes docs_a_spec. Two files differing only by
+            // extension in one directory would still collide, which is a
+            // narrower case than the one this fixes and is visible as a
+            // collision rather than silent.
+            //
+            // Empty when the root is the file itself. That path names nothing,
+            // so every such file would share one key; the name below does (s38).
+            if !rel.as_os_str().is_empty() {
+                return keys::document_path_key(rel);
+            }
+        } else {
+            warn!(
+                path = %path.display(),
+                root = %root.display(),
+                "input is not under --root, keying by file stem instead"
+            );
         }
-        warn!(
-            path = %path.display(),
-            root = %root.display(),
-            "input is not under --root, keying by file stem instead"
-        );
     }
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("unknown");
-    keys::normalize_document_key(stem)
+    // The whole name goes to the rule, not the stem, so that a name it has to
+    // fix is told apart by extension as well (s38).
+    match path.file_name() {
+        Some(name) => keys::document_path_key(Path::new(name)),
+        None => "unknown".to_string(),
+    }
 }
 
 /// The embedding task for this ingest: the explicit `--task`, else the profile's.
@@ -1098,6 +1127,42 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()
+    }
+
+    /// A pool whose two sockets do not exist, and the config that made it.
+    fn dead_pool() -> (
+        tempfile::TempDir,
+        hades_core::db::ArangoPool,
+        hades_core::HadesConfig,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = hades_core::HadesConfig::with_database("x");
+        config.database.sockets.fallback = false;
+        config.database.sockets.readonly = Some(dir.path().join("ro.sock").display().to_string());
+        config.database.sockets.readwrite = Some(dir.path().join("rw.sock").display().to_string());
+        let pool = hades_core::db::ArangoPool::from_config(&config).unwrap();
+        (dir, pool, config)
+    }
+
+    /// The tail answers for every vector collection, in the order the profiles
+    /// name them, when the database answers nothing (s32).
+    #[tokio::test]
+    async fn a_dead_database_never_fails_the_ingest_tail() {
+        let (_dir, pool, config) = dead_pool();
+        let tail = super::index_tail(&pool, &config).await;
+        let reports = tail.as_array().unwrap();
+        let reported: Vec<_> = reports.iter().map(|r| r["collection"].as_str()).collect();
+        let expected: Vec<_> = hades_core::db::vector_index::vector_sources()
+            .iter()
+            .map(|source| Some(source.collection))
+            .collect();
+        assert_eq!(reported, expected, "{tail}");
+        assert!(
+            reports
+                .iter()
+                .all(|r| r["outcome"] == "failed" && r["reason"].is_string()),
+            "{tail}"
+        );
     }
 
     #[test]
@@ -1307,6 +1372,78 @@ mod tests {
         assert_eq!(
             derive_doc_key(&other.path().join("elsewhere.md"), None, Some(tmp.path())),
             "elsewhere"
+        );
+    }
+
+    /// s38: with a root, without one, and from outside it, the key is legal and
+    /// the same each time it is derived. `ingest_file` derives it once and uses
+    /// that value for the lookup, the store and the metadata update.
+    #[test]
+    fn a_name_that_is_no_legal_key_is_keyed_the_same_way_everywhere() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let other = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir(root.join("notes")).expect("mkdir");
+        for name in ["My File.pdf", "R&D.pdf", "M\u{fc}nchen.pdf", "v2.pdf"] {
+            let nested = root.join("notes").join(name);
+            let top = root.join(name);
+            for file in [&nested, &top] {
+                std::fs::write(file, "x").expect("write");
+            }
+            let rooted = derive_doc_key(&nested, None, Some(root));
+            assert_eq!(
+                rooted,
+                keys::document_path_key(&Path::new("notes").join(name)),
+                "{name}"
+            );
+            // Spelled another way, the same file has the same key.
+            let roundabout = root.join("notes/../notes").join(name);
+            assert_eq!(derive_doc_key(&roundabout, None, Some(root)), rooted);
+
+            // At the root, the path within the tree is the name alone, so a
+            // file named on its own and the same file in a tree share a key,
+            // as `paper.pdf` always has.
+            let named = derive_doc_key(&top, None, None);
+            assert_eq!(named, keys::document_path_key(Path::new(name)));
+            assert_eq!(derive_doc_key(&top, None, Some(root)), named);
+            assert_eq!(derive_doc_key(&top, None, Some(other.path())), named);
+
+            for key in [&rooted, &named] {
+                assert!(
+                    key.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                    "{key:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_root_that_is_the_file_itself_keys_by_name() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("paper.md");
+        std::fs::write(&file, "x").expect("write");
+        assert_eq!(derive_doc_key(&file, None, Some(&file)), "paper");
+    }
+
+    /// Every name that is not UTF-8 used to be keyed `unknown` without a root.
+    #[cfg(unix)]
+    #[test]
+    fn names_that_are_not_utf8_are_told_apart_without_a_root() {
+        use std::os::unix::ffi::OsStrExt;
+        let key =
+            |name: &[u8]| derive_doc_key(Path::new(std::ffi::OsStr::from_bytes(name)), None, None);
+        assert_ne!(key(b"a\xff.md"), key(b"a\xfe.md"));
+        assert_eq!(derive_doc_key(Path::new(".."), None, None), "unknown");
+    }
+
+    /// `--id` is an identifier the caller chose, not a path: it is not rewritten
+    /// into something else, and an illegal one is still refused by name (s37).
+    #[test]
+    fn a_custom_id_is_not_rewritten() {
+        assert_eq!(
+            derive_doc_key(Path::new("paper.md"), Some("my paper"), None),
+            "my paper"
         );
     }
 }

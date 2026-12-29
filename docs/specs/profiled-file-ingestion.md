@@ -44,6 +44,9 @@ An enabled code workload still requires the future verified
 code pipeline and is rejected before document writes rather than mislabeled as
 disabled. Direct code ingestion remains unavailable for managed databases.
 
+The tree result's `vector_index` holds one report per vector collection, and in a
+model-bound database each says `skipped` with the reason `managed_database` (s32).
+
 Empty trees or trees with only disabled/unrouted inputs return a successful no-op
 with explicit file lists. They validate the same document policy and storage
 collections as file ingestion, plus options including

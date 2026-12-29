@@ -4,14 +4,16 @@
 //! `vector` index type used for server-side ANN search via
 //! APPROX_NEAR_COSINE / APPROX_NEAR_L2 / APPROX_NEAR_INNER_PRODUCT.
 
-use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use tracing::{debug, instrument};
 
 use super::error::ArangoError;
 use super::pool::ArangoPool;
-use super::query;
 use super::segment::{collection_segment, index_id_path};
+use super::transport::ArangoClient;
 
 /// Distance metric for a vector index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,10 +47,39 @@ pub struct IndexInfo {
     #[serde(rename = "type")]
     pub index_type: String,
     /// Indexed field names.
+    #[serde(deserialize_with = "field_names")]
     pub fields: Vec<String>,
     /// Additional params (metric, dimension, nLists for vector indexes).
     #[serde(default)]
     pub params: Option<Value>,
+    /// State of a vector index's training, where the server reports one (s32).
+    #[serde(default, rename = "trainingState")]
+    pub training_state: Option<String>,
+    /// The server's reason when a vector index is not usable.
+    #[serde(default, rename = "errorMessage")]
+    pub error_message: Option<String>,
+    /// Set on a create response: false when a matching index already existed.
+    #[serde(default, rename = "isNewlyCreated")]
+    pub is_newly_created: Option<bool>,
+}
+
+/// Field names from an index listing.
+///
+/// Most kinds list a field as its name. An `inverted` index lists an object
+/// that holds the name beside the field's options. One such index must not make
+/// the whole list unreadable, because every search reads it (s32).
+fn field_names<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Field {
+        Name(String),
+        Options { name: String },
+    }
+    let fields = Vec::<Field>::deserialize(deserializer)?;
+    Ok(fields
+        .into_iter()
+        .map(|(Field::Name(name) | Field::Options { name })| name)
+        .collect())
 }
 
 /// List all indexes on a collection.
@@ -57,8 +88,40 @@ pub async fn list_indexes(
     pool: &ArangoPool,
     collection: &str,
 ) -> Result<Vec<IndexInfo>, ArangoError> {
+    list_indexes_via(pool.reader(), collection).await
+}
+
+/// [`list_indexes`] on a route the caller names.
+///
+/// Search passes the writer (s32). Every other request it makes takes that
+/// route, so a proxy-only deployment can lose its read-only proxy and still
+/// search. The list must not be the one request that ends that.
+pub(crate) async fn list_indexes_via(
+    client: &ArangoClient,
+    collection: &str,
+) -> Result<Vec<IndexInfo>, ArangoError> {
     let path = format!("index?collection={}", collection_segment(collection)?);
-    let resp = pool.reader().get(&path).await?;
+    read_indexes(client, &path).await
+}
+
+/// [`list_indexes`], with the indexes the server is still building.
+///
+/// Some releases leave a build in flight out of the plain list, so there a
+/// build that outlived its create call would look like no index at all and be
+/// started a second time. Release 3.12.11 hides nothing: it lists a vector
+/// index from the start, with its training state. This list holds the index on
+/// both, and `vector_index` tells a build from a finished index on both (s32).
+pub async fn list_indexes_with_building(
+    pool: &ArangoPool,
+    collection: &str,
+) -> Result<Vec<IndexInfo>, ArangoError> {
+    let segment = collection_segment(collection)?;
+    let path = format!("index?collection={segment}&withHidden=true");
+    read_indexes(pool.reader(), &path).await
+}
+
+async fn read_indexes(client: &ArangoClient, path: &str) -> Result<Vec<IndexInfo>, ArangoError> {
+    let resp = client.get(path).await?;
 
     let indexes = resp
         .get("indexes")
@@ -73,62 +136,66 @@ pub async fn list_indexes(
         result.push(info);
     }
 
-    debug!(collection, count = result.len(), "listed indexes");
+    debug!(path, count = result.len(), "listed indexes");
     Ok(result)
+}
+
+/// What to build a vector index from (s32).
+#[derive(Debug, Clone, Copy)]
+pub struct VectorIndexSpec<'a> {
+    /// `None` leaves the name to the server.
+    pub name: Option<&'a str>,
+    pub field: &'a str,
+    pub dimension: u32,
+    pub n_lists: u32,
+    pub default_n_probe: u32,
+    pub metric: VectorMetric,
+    /// Keep the collection writable while the index builds.
+    pub in_background: bool,
+    /// Longest wait for the create call. `None` keeps the client's own.
+    pub request_timeout: Option<Duration>,
 }
 
 /// Create a vector index on a collection (ArangoDB 3.12+).
 ///
-/// When `n_lists` is `None`, auto-calculates as `max(1, doc_count / 15)`
-/// matching the Python HADES behavior.
-#[instrument(skip(pool), fields(db = %pool.database()))]
+/// The caller decides every number. The rules HADES builds by are in
+/// [`super::vector_index`].
+#[instrument(skip(pool, spec), fields(db = %pool.database()))]
 pub async fn create_vector_index(
     pool: &ArangoPool,
     collection: &str,
-    field: &str,
-    dimension: u32,
-    n_lists: Option<u32>,
-    n_probe: u32,
-    metric: VectorMetric,
+    spec: &VectorIndexSpec<'_>,
 ) -> Result<IndexInfo, ArangoError> {
-    // First, so a refused name reaches neither the server nor the AQL below.
+    // First, so a refused name is answered before the admission check sends
+    // anything (s37).
     let path = format!("index?collection={}", collection_segment(collection)?);
     crate::embedding_profile::admission::require_legacy(pool, "legacy vector index creation")
         .await?;
-    let n_lists = match n_lists {
-        Some(n) => n,
-        None => {
-            // Auto-calculate from collection size
-            let aql = format!("RETURN LENGTH({collection})");
-            let result =
-                query::query_single(pool, &aql, None, query::ExecutionTarget::Reader).await?;
-            let doc_count = result.and_then(|v| v.as_u64()).unwrap_or(0);
-            (doc_count / 15).max(1) as u32
-        }
-    };
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "type": "vector",
-        "fields": [field],
+        "fields": [spec.field],
+        "inBackground": spec.in_background,
         "params": {
-            "metric": metric.as_str(),
-            "dimension": dimension,
-            "nLists": n_lists,
-            "defaultNProbe": n_probe,
+            "metric": spec.metric.as_str(),
+            "dimension": spec.dimension,
+            "nLists": spec.n_lists,
+            "defaultNProbe": spec.default_n_probe,
         },
     });
+    if let Some(name) = spec.name {
+        body["name"] = Value::from(name);
+    }
 
-    debug!(
-        collection,
-        field,
-        dimension,
-        n_lists,
-        n_probe,
-        metric = metric.as_str(),
-        "creating vector index"
-    );
+    debug!(collection, ?spec, "creating vector index");
 
-    let resp = pool.writer().post(&path, &body).await?;
+    let resp = match spec.request_timeout {
+        Some(timeout) => {
+            let client = pool.writer().clone().with_request_timeout(timeout);
+            client.post(&path, &body).await?
+        }
+        None => pool.writer().post(&path, &body).await?,
+    };
     let info: IndexInfo = serde_json::from_value(resp)?;
 
     debug!(id = %info.id, "vector index created");
@@ -241,16 +308,25 @@ mod tests {
     use super::*;
     use crate::db::segment::harness::{assert_refused, assert_sent, unreachable_pool};
 
-    /// s37: the collection is checked before any request, including the count
-    /// that sizes a vector index.
+    const SPEC: VectorIndexSpec<'_> = VectorIndexSpec {
+        name: None,
+        field: "f",
+        dimension: 1,
+        n_lists: 1,
+        default_n_probe: 1,
+        metric: VectorMetric::Cosine,
+        in_background: true,
+        request_timeout: None,
+    };
+
+    /// s37: the collection is checked before any request, including the ones
+    /// that ask whether the database is managed.
     #[tokio::test]
     async fn index_calls_check_the_collection() {
         let (_dir, pool) = unreachable_pool();
         for c in ["..", "a/b", "a\nb", ""] {
             assert_refused(list_indexes(&pool, c).await);
-            assert_refused(
-                create_vector_index(&pool, c, "f", 1, None, 1, VectorMetric::Cosine).await,
-            );
+            assert_refused(create_vector_index(&pool, c, &SPEC).await);
             assert_refused(ensure_lookup_index(&pool, c, "f").await);
             assert_refused(require_owner_index(pool.writer(), c, "f").await.map(|_| ()));
         }
@@ -261,6 +337,19 @@ mod tests {
                 .await
                 .map(|_| ()),
         );
+    }
+
+    /// The same for the calls the vector index search added (s32).
+    #[tokio::test]
+    async fn vector_index_calls_check_the_collection() {
+        let (_dir, pool) = unreachable_pool();
+        for c in ["../../_api/version", "..", "a/b", "a\nb", ""] {
+            assert_refused(list_indexes_via(pool.writer(), c).await);
+            assert_refused(list_indexes_with_building(&pool, c).await);
+        }
+        assert_sent(list_indexes_via(pool.writer(), "ok").await);
+        assert_sent(list_indexes_with_building(&pool, "ok").await);
+        assert_sent(create_vector_index(&pool, "ok", &SPEC).await);
     }
 
     #[tokio::test]

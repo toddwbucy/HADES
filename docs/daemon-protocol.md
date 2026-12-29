@@ -222,7 +222,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `DATABASE_UNAVAILABLE` | A pinned proxy socket is missing, refusing or cannot reach ArangoDB (`database.sockets.fallback: false`). Retry later. |
 | `PROXY_REFUSED`        | The ArangoDB proxy refused the request (403 with `X-Arango-Proxy: refused`). Never retry it.                           |
 | `READ_ONLY`            | Write attempted on read-only database                                                                                  |
-| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or a `home.apply` batch names a revision the map is not at, or the map kept changing while `home.list` or `home.put` read the folders above its files, or two walks for `home.list` with `below` were already running |
+| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or a `home.apply` batch names a revision the map is not at, or got no turn while two others were applied, or the map kept changing while `home.list` read its pages or `home.put` read the folders above a file, or two walks for `home.list` with `below` were already running |
 | `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
 | `UPLOAD_REFUSED`       | `home.put` did not take a part of a file. The message starts with the reason and `: `. The reasons are listed under `home.put`. |
 | `INTERNAL`             | Unexpected server-side error or request timeout                                                                        |
@@ -272,9 +272,26 @@ default where the database supports it).
 | `rerank`     | `bool`   | false   | **Not available.** Sending `true` returns `INVALID_PARAMS`; the cross-encoder does not ship with HADES. Use `hybrid` and/or `structural` |
 | `structural` | `bool`   | false   | Include structural embeddings     |
 | `figure_limit` | `int`  | 3       | Figures to list beside the passages, `0` to `10`. `0` turns the list off. Above 10 returns `INVALID_PARAMS` |
+| `ranking`    | `string` | `"auto"` | How the stored vectors are ranked (s32). `auto` goes through the collection's vector index where one is ready, and reads every stored vector otherwise. `exact` reads every stored vector, and is refused above 100,000. No other value is accepted, and none forces the index |
 
-`hybrid_applied` in the response says which ranking ran (s20). It is `true` only
-when keyword scoring ran. An empty result, or a query with no term of two or more
+The response names how the vectors were ranked (s32):
+
+| Field                    | Type     | Description |
+|--------------------------|----------|-------------|
+| `ranking`                | `string` | `index` or `exact`: which ranked the passages |
+| `ranking_reason`         | `string` | Why. `index_ready` with `index`. With `exact`, one of `requested`, `managed_database`, `no_index`, `index_mismatch`, `index_not_ready`, `index_failed`, `index_short` |
+| `figures_ranking`        | `string` | The same for the figures. Present only when `figures_state` is `ok` |
+| `figures_ranking_reason` | `string` | Why, with the same values. Present only when `figures_state` is `ok` |
+
+An `index` answer is approximate: it can miss a row that `exact` returns. The
+scores of the rows it does return are computed as on the scan. Over 100,000 vectors
+the scan of an unmanaged database fails with `QUERY_FAILED`, or for the figures with
+`figures_state` `failed`. If the scan was a fallback, the error also names why the
+index was not used. What each reason means is in
+[bounded retrieval](bounded-retrieval.md#which-path-a-search-takes).
+
+`hybrid_applied` in the response says whether keyword scoring ran (s20). It is
+`true` only when it did. An empty result, or a query with no term of two or more
 characters, is ranked by vector alone and reports `false`. The CLI sends
 `false` unless `--hybrid` is given, so `hades db query` stays plain by default.
 
@@ -291,7 +308,7 @@ change `results` only.
 
 `figures_state` takes one of five values:
 
-- `ok`: the figure scan ran. An empty list means no figure matched.
+- `ok`: the figures were ranked. An empty list means no figure matched.
 - `off`: the request set `figure_limit` to `0`.
 - `absent`: the database has no figure collections. A database ingested before
   s15 has none, and the `codebase` profile stores no figures.
@@ -595,13 +612,44 @@ Create a new collection.
 
 ### `db.create_index` (Admin)
 
-Create a vector similarity index.
+Build, rebuild, drop or keep the vector indexes by the size rule (s32). The rule
+is in [the deployment notes](../deploy/systemd/README.md#vector-index).
 
-| Param        | Type     | Default    | Description          |
-|--------------|----------|------------|----------------------|
-| `collection` | `string` | required   | Collection name      |
-| `dimension`  | `int`    | required   | Vector dimension     |
-| `metric`     | `string` | `"cosine"` | Distance metric      |
+| Param        | Type     | Default | Description |
+|--------------|----------|---------|-------------|
+| `collection` | `string` | null    | One vector collection: `embeddings`, `figure_embeddings` or `codebase_embeddings`. Every one of them when omitted. Another name returns `INVALID_PARAMS` |
+| `force`      | `bool`   | false   | Build now, also below the bar, and replace an index that is there |
+
+`dimension` and `metric` are no longer parameters, and a request that sends one is
+refused. The dimension is read from the stored rows and the metric is cosine.
+
+The response is `{indexes: [...]}`, one report per collection:
+`{collection, vectors, outcome, reason, index, n_lists, duration_ms}`.
+
+| `outcome` | `reason` | Meaning |
+|-----------|----------|---------|
+| `skipped` | `managed_database` | The database has a stored embedding profile. Search there always scans |
+| `skipped` | `absent` | The collection does not exist |
+| `none`    | `below_threshold` | No index of ours, and too few vectors for one. Also the answer for no vectors at all, with or without `force` |
+| `built`   | null | There was no index of ours, and now there is one |
+| `rebuilt` | null | A new index replaced the old one |
+| `kept`    | null | The index fits the collection, or a build this call waited for has finished |
+| `dropped` | `below_threshold` | The collection shrank to under the bar, or is empty, and its index is gone |
+| `pending` | `build_timed_out` | The wait ended before the build did. The server keeps building |
+| `failed`  | the cause | The call did not end with the index the rule calls for. `mixed_rows` when the rows do not all name one model and one usable dimension, `untrained` when the server never trained the index and gave no message, otherwise the text of the error |
+
+A `failed` report is still a successful response: the outcome is in the report.
+`hades db create-index` prints `success: false` and exits non-zero for it. A
+`pending` report does neither.
+
+**Through the daemon a long build answers with a timeout.** For each collection
+one call can take up to 110 seconds for a build it finds, up to 110 to read the model
+and dimension of every row, and up to 110 for its own build. The
+daemon ends a request at 60 seconds, so the caller then gets `INTERNAL`
+(`request timed out`) and not `pending`. A build whose create call was already sent
+goes on in the server, and the next call finds that index. Collections the call had not
+reached are not started, and neither is its own build if it was still waiting for an
+earlier one or still reading the rows. The CLI command and the tree ingest do not go through the daemon.
 
 ---
 
@@ -800,8 +848,10 @@ still counts there: a file that no choice covers gives an empty page.
 ```
 
 - `revision` and the rows of a page are read in one query, so they belong
-  together. `path` is made by later queries and is not stored: a folder moved
-  in between shows its new path beside the older revision. A row whose path
+  together. `path` is made by later queries and is not stored. All queries of
+  one call read the same revision: when a batch comes in between, the page is
+  read again, and after three tries the call gets `CONFLICT`, "the map changed
+  each time this page was read". The same call can succeed later. A row whose path
   would pass 4,096 bytes, or whose chain of folders does not end at the home
   folder, has no `path`: one is stated only when it was followed all the way to
   the home folder.
@@ -954,6 +1004,7 @@ checked:
 | Refused | Code | Message |
 |---------|------|---------|
 | The map is at another revision | `CONFLICT` | `the map is at revision {held} and this batch was made against revision {revision}. Nothing was applied` |
+| Two other batches are being applied | `CONFLICT` | `at most 2 batches are applied at once, and no turn came free within 5 seconds. Nothing was applied` |
 | Too many ops | `INVALID_PARAMS` | `invalid parameter 'ops': a batch holds at most 2000 ops and this one holds {count}. Nothing was applied` |
 | An op of another shape, for example with a field that is not listed | `INVALID_PARAMS` | `invalid parameter 'ops': op {i}: {what is wrong}. Nothing was applied` |
 | Too many folders on the ways up | `INVALID_PARAMS` | `invalid parameter 'ops': the ways from the parents of this batch to the home folder pass more than 524288 folders. Nothing was applied` |
@@ -978,6 +1029,25 @@ checked:
 | `move` | `a folder cannot move into itself` |
 | `change`, `back` | `key {key} is a folder` or `key {key} is a file`, when `node` is the other kind |
 | `gone`, and `change` that closes a folder | `folder {key} still holds present rows` |
+
+At most two batches are applied at once in the daemon, for all clients and all
+databases together. A call takes its turn once it has the locks of its database,
+so calls on one database use one turn between them. A third call, on another
+database, waits up to 5 seconds for a turn and is refused with `CONFLICT` when
+none comes free. It holds the locks of its own database while it waits. Another
+`home.apply` call on that database waits for them meanwhile, and gets
+`QUERY_FAILED` when it cannot get them within 5 seconds. `home.list` takes no
+locks and is not held up. The number of the ops and the shape of each are checked
+before any wait.
+
+A call holds at most 128 MiB of the daemon's memory for its batch while it has its
+turn, beside its request, so the two calls with a turn hold at most 256 MiB for
+their batches. Both numbers hold for a map whose rows are as `home.apply` stores
+them, and not for a document of another shape that an admin stored by hand. Every
+other call holds its request while it waits, and a request is at most 16 MiB as
+sent and takes more than that once it is read. A query that is still running when
+a batch reaches its time limit can hold up to 40 MiB more, for about 30 seconds at
+most.
 
 Of two batches made against one revision, only the first is applied. The second
 waits for the locks and then gets `CONFLICT`. A call that cannot get the locks
@@ -1465,7 +1535,8 @@ request-response socket model.
 | `db create-database`       | Infrastructure DDL (rare)            |
 | `db setup`                 | Managed-database setup ledger (#225) |
 | `db databases`             | Multi-database query (rare)          |
-| `db index-status`          | Index diagnostics (rare)             |
+| `db index-status`          | Vector index per collection, and what `db create-index` would do next (rare) |
+| `db index-verify`          | Compares the vector index of one collection with the scan (`embeddings` unless `-c` or `HADES_DEFAULT_COLLECTION` names another); one full scan per probe |
 | `db search`                | Use `db.query` via daemon instead    |
 | `embed service start/stop` | Service lifecycle management         |
 | `embed gpu status/list`    | Hardware query                       |
@@ -1579,6 +1650,34 @@ Every failure still emits a WARN, which a direct CLI caller can capture from
 stderr. Daemon jobs capture only a bounded stderr tail, and successful job
 records do not store that tail. The bounded-summary contract does not promise
 a complete diagnostic archive for daemon/MCP jobs.
+
+### The vector index step of a tree ingest (s32)
+
+The last step of `hades ingest <directory>`, and so of an `ingest.start` job over a
+directory, applies the vector index rule to each vector collection. The envelope
+carries the reports as `data.vector_index`: an array with one report per vector
+collection, in the shape and with the outcomes of [`db.create_index`](#dbcreate_index-admin).
+It is there also when nothing was built. An ingest of named files and
+`hades codebase ingest` have no such step.
+
+- `force` is never set in this step, also when the ingest itself ran with `force`.
+- The step changes neither `success`, `outcome` nor the exit code. A failed build is
+  an entry with `outcome: "failed"`.
+- `data.duration_ms` includes it, and each report has its own `duration_ms`. In the
+  worst case it adds about 330 seconds for each vector collection.
+- It runs on every path that prints the envelope, so also after a phase with failed
+  files and after a document phase that could not start. An ingest that ends in an
+  error before the envelope, such as a code phase that cannot start, skips it. The
+  next tree ingest or `hades db create-index` then applies the rule.
+
+A job stores the whole envelope, so `ingest.status` returns the reports at
+`result.data.vector_index`. The envelope is printed after this step. A job that is
+stopped during it, by the job time limit of six hours or a service shutdown, is
+recorded as `failed` with `result: null`, although its rows are stored. On a
+database that is not managed, running the ingest again skips the unchanged files and
+applies the rule. On a managed one a file that is already stored fails with
+`source already exists` unless the request sets `force`, which ingests it again, and the
+step answers `skipped` (`managed_database`).
 
 ### Ingest provenance handoff (#186)
 

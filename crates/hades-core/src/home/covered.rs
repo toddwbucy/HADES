@@ -150,6 +150,23 @@ pub(crate) async fn above(
     folders: &BTreeSet<String>,
     choices: &Choices,
 ) -> Result<HashMap<String, Above>, HandlerError> {
+    above_at(pool, folders, choices, None)
+        .await?
+        .ok_or_else(never_at_rest)
+}
+
+fn never_at_rest() -> HandlerError {
+    HandlerError::Conflict("the map changed each time the folders above a file were read".into())
+}
+
+/// [`above`] at the revision `at`, as the rows of a page were read. `None` when the
+/// map is at another one, or changed each time.
+async fn above_at(
+    pool: &ArangoPool,
+    folders: &BTreeSet<String>,
+    choices: &Choices,
+    at: Option<u64>,
+) -> Result<Option<HashMap<String, Above>>, HandlerError> {
     if folders.len() > CLIMBS_AT_ONCE {
         return Err(HandlerError::ServiceError(format!(
             "the ways up of {} folders were asked for at once, and one group holds \
@@ -159,7 +176,7 @@ pub(crate) async fn above(
     }
     let aql = &above_query();
     let nodes = nodes_of(choices);
-    above_with(folders, &nodes, |heads, climbs| {
+    above_with(folders, &nodes, at, |heads, climbs| {
         let nodes = nodes.clone();
         async move {
             let limits = FoldLimits {
@@ -177,22 +194,20 @@ pub(crate) async fn above(
     .await
 }
 
-/// [`above`] without the database, as [`climb_with`] is.
+/// [`above_at`] without the database, as [`climb_with`] is.
 async fn above_with<F, Fut>(
     folders: &BTreeSet<String>,
     nodes: &Nodes,
+    at: Option<u64>,
     fetch: F,
-) -> Result<HashMap<String, Above>, HandlerError>
+) -> Result<Option<HashMap<String, Above>>, HandlerError>
 where
     F: FnMut(BTreeSet<String>, Climbs<Above>) -> Fut,
     Fut: Future<Output = Result<Climbs<Above>, HandlerError>>,
 {
-    let ways = climb_with(folders, fetch).await.map_err(|e| match e {
-        HandlerError::Conflict(_) => HandlerError::Conflict(
-            "the map changed each time the folders above a file were read".into(),
-        ),
-        other => other,
-    })?;
+    let Some(ways) = climb_with(folders, at, fetch).await? else {
+        return Ok(None);
+    };
     let found = ways.into_iter().filter_map(|(folder, way)| {
         let mut above = way?;
         // Every way ends there, and a climb does not always read its row.
@@ -202,7 +217,7 @@ where
         }
         Some((folder, above))
     });
-    Ok(found.collect())
+    Ok(Some(found.collect()))
 }
 
 /// The key of each folder on the way, and whether it is a repository. `null`
@@ -283,17 +298,23 @@ pub(crate) fn upload_of(row: &Value, above: Option<&Above>, choices: &Choices) -
 /// `rows` is a page already, and what is added to a row can make it too long. So
 /// it is cut once more, and `more` tells whether a row that belongs in it was
 /// left out.
+///
+/// `revision` is that of the rows. `None` when the map is at another one: a file
+/// must not be decided by folders that stood above it at another moment.
 pub(super) async fn keep_chosen(
     pool: &ArangoPool,
     rows: Vec<Value>,
     limit: usize,
     choices: &Choices,
-) -> Result<Page, HandlerError> {
+    revision: u64,
+) -> Result<Option<Page>, HandlerError> {
     let mut page = Page::new(limit, LIST_PAGE_BYTES);
     let mut waiting = VecDeque::from(rows);
     while !waiting.is_empty() {
         let folders = folders_of(&waiting);
-        let above = above(pool, &folders, choices).await?;
+        let Some(above) = above_at(pool, &folders, choices, Some(revision)).await? else {
+            return Ok(None);
+        };
         while let Some(row) = waiting.pop_front_if(|row| folders.contains(parent_of(row))) {
             let upload = upload_of(&row, above.get(parent_of(&row)), choices);
             // The query asks for present rows, and a row found by its path came
@@ -303,7 +324,7 @@ pub(super) async fn keep_chosen(
             {
                 page.push(row);
                 if page.more {
-                    return Ok(page);
+                    return Ok(Some(page));
                 }
             }
             // One name against 8,000 patterns takes a while. Other calls run on
@@ -311,7 +332,7 @@ pub(super) async fn keep_chosen(
             tokio::task::yield_now().await;
         }
     }
-    Ok(page)
+    Ok(Some(page))
 }
 
 /// The row as a `chosen` page shows it, `None` when no choice covers it.
@@ -588,7 +609,7 @@ mod tests {
         let nodes = nodes_of(choices);
         let (mut queries, mut held) = (0, 0);
         let folders = folders.into_iter().collect();
-        let result = above_with(&folders, &nodes, |heads, mut climbs| {
+        let result = above_with(&folders, &nodes, None, |heads, mut climbs| {
             queries += 1;
             for head in heads {
                 let answer = answer(store, &head, queries.min(moves));
@@ -602,7 +623,8 @@ mod tests {
             );
             std::future::ready(Ok(climbs))
         })
-        .await;
+        .await
+        .and_then(|found| found.ok_or_else(never_at_rest));
         (result, queries, held)
     }
 
@@ -805,6 +827,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_page_whose_folders_are_from_another_revision_is_decided_again() {
+        // Folder 1 is chosen, and the file is in it at revision 7. A batch puts
+        // folder 1 elsewhere and the file into folder 2 before the ways up are
+        // read. The rows of 7 are not decided by the folders of 8.
+        let mut store = Store::new();
+        chain(&mut store, 1, 1);
+        chain(&mut store, 2, 1);
+        let page = |revision: u64, folder: usize| {
+            result(vec![
+                json!({"revision": revision, "known": true, "folders": 0}),
+                json!({
+                    "_key": key(11), "parent": key(folder), "name": "a.md", "ext": "md",
+                    "route": "document", "size": 5, "mtime": T1, "link": false, "present": true,
+                }),
+            ])
+        };
+        let chosen_folder = result(vec![json!({
+            "key": format!("{}-include", key(1)), "node": key(1), "rule": "include",
+            "patterns": [],
+        })]);
+        let mut mock = Mock::new(vec![
+            chosen_folder,
+            page(7, 1),
+            result(vec![answer(&store, &key(1), 8)]),
+            page(8, 2),
+            result(vec![answer(&store, &key(2), 8)]),
+        ])
+        .await;
+        let params = ListParams {
+            paths: Some(false),
+            ..chosen(10)
+        };
+        let reply = list(&mock.pool, params).await.unwrap();
+        assert_eq!(
+            (&reply["revision"], &reply["rows"]),
+            (&json!(8), &json!([]))
+        );
+        for _ in 0..5 {
+            mock.event("POST cursor").await;
+        }
+        assert!(mock.events.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn a_page_cut_by_its_paths_goes_on_after_its_last_row() {
         // The path of folder 1 is 3,839 bytes, so about 260 rows fill a page.
         // Every other row is chosen, and one row more was read than the limit.
@@ -925,11 +991,11 @@ mod tests {
         let row = |n| json!({"_key": key(n), "parent": ROOT_KEY, "name": "a", "present": true});
         let choices = include([ROOT_KEY.to_owned()]);
         let rows = vec![row(1), row(2)];
-        let mut page = std::pin::pin!(keep_chosen(&mock.pool, rows, 10, &choices));
+        let mut page = std::pin::pin!(keep_chosen(&mock.pool, rows, 10, &choices, 7));
         let paused =
             std::future::poll_fn(|cx| std::task::Poll::Ready(page.as_mut().poll(cx).is_pending()));
         assert!(paused.await, "the page was decided in one go");
-        assert_eq!(page.await.unwrap().rows.len(), 2);
+        assert_eq!(page.await.unwrap().unwrap().rows.len(), 2);
     }
 
     #[tokio::test]

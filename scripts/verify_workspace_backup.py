@@ -12,6 +12,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import signal
 import socket
@@ -175,7 +176,9 @@ def main():
                 "sockets": {"readonly": str(sock), "readwrite": str(sock)}}, "reading_chat": {"enabled": False},
                 "embedding": {"service": {"socket": str(root / "absent-embedder.sock")}},
                 "extraction": {"service": {"socket": str(root / "absent-extractor.sock")}}}))
-            cli_env = dict(env, HADES_CONFIG=str(config), ARANGO_USERNAME="root", ARANGO_PASSWORD="fixture-only",
+            # The private server checks no password, but the CLI wants one set. A random
+            # one keeps a literal out of the code and the operator's own out of this run.
+            cli_env = dict(env, HADES_CONFIG=str(config), ARANGO_USERNAME="root", ARANGO_PASSWORD=secrets.token_hex(16),
                            ARANGO_RO_SOCKET=str(sock), ARANGO_RW_SOCKET=str(sock))
             sessions = rows("hades_reading_sessions")
             for session in sessions:
