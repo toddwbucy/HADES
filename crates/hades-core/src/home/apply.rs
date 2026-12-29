@@ -18,7 +18,7 @@ use serde_json::{Map as Fields, Value, json};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::files::UserFiles;
-use super::links::{Leaving, TakenOut, take_out};
+use super::links::{Leaving, TakenOut, Tried, take_out};
 use super::model::{ApplyParams, Node, Op};
 use super::put::{SWEEP_BUDGET, sweep_within};
 use super::reconcile::ReconcileLater;
@@ -322,7 +322,16 @@ async fn remove_readings(
 ) -> TakenOut {
     let mut out = TakenOut::default();
     let marked = Leaving::Marked(keys);
-    let work = take_out(pool, files, None, marked, Some(budget), &mut out);
+    let mut tried = Tried::default();
+    let work = take_out(
+        pool,
+        files,
+        None,
+        marked,
+        Some(budget),
+        &mut out,
+        &mut tried,
+    );
     let why = match tokio::time::timeout(budget, work).await {
         Ok(Ok(())) => return out,
         Ok(Err(error)) => error.to_string(),

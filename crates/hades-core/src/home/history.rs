@@ -11,13 +11,16 @@
 //! transaction holds 32 MiB of changes and 60 seconds of work. A longer history keeps the
 //! names, and the person is told that they are still there.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 use super::list::read_error;
-use super::names::{HOLDS, Names, ROWS_AT_ONCE, page, rows_of, unchanged, write};
+use super::names::{
+    HOLDS, Held, Names, ROWS_AT_ONCE, Tried, page, rows_of, say_why, still_held, write,
+};
 use super::{Stop, in_transaction};
 use crate::db::{ArangoError, ArangoPool};
-use crate::dispatch::HandlerError;
 use crate::reading;
 use crate::workspace::{self, event_hash};
 
@@ -50,78 +53,108 @@ const LOGS: [Log; 2] = [
     },
 ];
 
-/// Take the names out of all logs and of the rows at their heads.
+/// Take the names out of all logs and of the rows at their heads, and give those that are
+/// still there. A log that is in `tried` is not tried again.
 pub(super) async fn clean(
     pool: &ArangoPool,
     exists: &(impl Fn(&str) -> bool + Sync),
     names: &mut Names,
-) -> Result<(), HandlerError> {
-    let mut first = Ok(());
+    tried: &mut Tried,
+) -> Held {
+    let mut held = HashSet::new();
     for log in &LOGS {
         if exists(log.events) && exists(log.heads) {
-            first = first.and(clean_logs(pool, log, names).await);
+            held.extend(clean_logs(pool, log, names, tried).await?);
         }
     }
-    first
+    Some(held)
 }
 
 async fn clean_logs(
     pool: &ArangoPool,
     log: &'static Log,
     names: &mut Names,
-) -> Result<(), HandlerError> {
+    tried: &mut Tried,
+) -> Held {
     let which = |rows: &str, of: &str| {
         format!("FOR d IN {rows} FILTER {HOLDS} AND d.{of} NOT IN @seen LIMIT 1 RETURN d.{of}")
     };
     let looks = [which(log.events, log.of), which(log.heads, "_key")];
     let mut seen: Vec<Value> = Vec::new();
-    let mut first = Ok(());
+    let mut held = HashSet::new();
     // A log that could not be written does not keep the others.
     loop {
         let mut found = None;
         for aql in &looks {
             let bind = json!({"names": names.pattern(), "seen": seen});
-            let rows = page(pool, aql, bind, 1).await.map_err(read_error)?;
-            found = found.or(rows.into_iter().next());
-        }
-        let Some(found) = found else {
-            if seen.is_empty() || first.is_err() {
-                return first;
-            }
-            // Once more over all of them: one that was rewritten must hold no name now.
-            for aql in &looks {
-                let bind = json!({"names": names.pattern(), "seen": []});
-                if !page(pool, aql, bind, 1)
-                    .await
-                    .map_err(read_error)?
-                    .is_empty()
-                {
-                    return Err(unchanged(log.events));
+            match page(pool, aql, bind, 1).await {
+                Ok(rows) => found = found.or(rows.into_iter().next()),
+                Err(error) => {
+                    say_why(read_error(error));
+                    return None;
                 }
             }
-            return first;
+        }
+        let Some(found) = found else {
+            // An event that was added meanwhile can name a file too.
+            if !seen.is_empty() {
+                for rows in [log.events, log.heads] {
+                    held.extend(
+                        still_held(pool, rows, None, &names.of_files(), &HashSet::new()).await?,
+                    );
+                }
+            }
+            return Some(held);
         };
         seen.push(found.clone());
         // An event that names no log cannot be sealed.
-        let Some(which) = found.as_str().map(String::from) else {
-            first = first.and(Err(unchanged(log.events)));
-            continue;
+        let sealed = match found.as_str() {
+            Some(which) => seal(pool, log, which, names, tried).await,
+            None => false,
         };
-        let mut new = names.clone();
-        let written = [log.events, log.heads];
-        let sealed = in_transaction(
-            pool,
-            &written,
-            &[],
-            "taking the name of a removed file out of a log",
-            move |db| async move {
-                seal_again(&db, log, &which, &mut new).await?;
-                Ok::<_, Stop>(new)
-            },
-        );
-        match sealed.await {
-            Ok(new) => *names = new,
-            Err(error) => first = first.and(Err(error)),
+        if !sealed {
+            for (rows, of) in [(log.events, log.of), (log.heads, "_key")] {
+                held.extend(
+                    still_held(pool, rows, Some((of, &found)), names, &HashSet::new()).await?,
+                );
+            }
+        }
+    }
+}
+
+/// Rewrite one log, and say whether that was done.
+async fn seal(
+    pool: &ArangoPool,
+    log: &'static Log,
+    which: &str,
+    names: &mut Names,
+    tried: &mut Tried,
+) -> bool {
+    let this = (log.events, which.to_owned());
+    if tried.0.contains(&this) {
+        return false;
+    }
+    let (mut new, which) = (names.clone(), which.to_owned());
+    let of = [log.events, log.heads];
+    let sealed = in_transaction(
+        pool,
+        &of,
+        &[],
+        "taking the name of a removed file out of a log",
+        move |db| async move {
+            seal_again(&db, log, &which, &mut new).await?;
+            Ok::<_, Stop>(new)
+        },
+    );
+    match sealed.await {
+        Ok(new) => {
+            *names = new;
+            true
+        }
+        Err(error) => {
+            say_why(error);
+            tried.0.insert(this);
+            false
         }
     }
 }
@@ -153,7 +186,7 @@ async fn seal_again(
         events.sort_by_key(|event| event["sequence"].as_u64());
         let mut changed = Vec::new();
         for event in events {
-            if let Some(new) = sealed(&event, last.as_deref(), names) {
+            if let Some(new) = sealed(log.events, &event, last.as_deref(), names) {
                 last = new["event_hash"].as_str().map(String::from);
                 changed.push((event["_key"].clone(), new));
             }
@@ -161,7 +194,7 @@ async fn seal_again(
         write(db, log.events, changed).await?;
     }
     for head in rows_of(db, log.heads, &[which.to_owned()]).await? {
-        let mut new = names.cleaned(&head);
+        let mut new = names.cleaned(log.heads, &head);
         if let Some(hash) = &last {
             let new = new.get_or_insert_with(|| plain(&head));
             if let Some(place) = new.pointer_mut(log.last) {
@@ -186,8 +219,8 @@ fn plain(row: &Value) -> Value {
 }
 
 /// The new form of an event that holds a name, or that comes after one that did.
-fn sealed(event: &Value, before: Option<&str>, names: &mut Names) -> Option<Value> {
-    let clean = names.cleaned(event);
+fn sealed(of: &str, event: &Value, before: Option<&str>, names: &mut Names) -> Option<Value> {
+    let clean = names.cleaned(of, event);
     if clean.is_none() && before.is_none() {
         return None;
     }
@@ -206,7 +239,49 @@ fn sealed(event: &Value, before: Option<&str>, names: &mut Names) -> Option<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor_mock::{Mock, Reply};
     use crate::home::names::tests::names_of;
+
+    /// A history that is too long would cost the same work for each group of files.
+    #[tokio::test]
+    async fn a_log_that_cannot_be_written_is_tried_once() {
+        let page = |rows: Value| Reply::page(json!({"result": rows, "hasMore": false}));
+        let (names, key) = names_of("salary.py");
+        let mut answers = Vec::new();
+        for first in [true, false] {
+            answers.extend([page(json!(["w"])), page(json!([]))]);
+            if first {
+                answers.push(Reply::page(
+                    json!({"result": {"id": "1", "status": "running"}}),
+                ));
+                answers.push(Reply {
+                    status: 500,
+                    body: json!({"error": true, "code": 500, "errorNum": 32,
+                        "errorMessage": "resource limit exceeded"}),
+                    gate: None,
+                });
+                answers.push(Reply::page(
+                    json!({"result": {"id": "1", "status": "aborted"}}),
+                ));
+            }
+            answers.extend([page(json!([key])), page(json!([]))]);
+            answers.extend([page(json!([])), page(json!([]))]);
+            answers.extend([page(json!([key])), page(json!([]))]);
+        }
+        let mut mock = Mock::new(answers).await;
+        let exists = |name: &str| name.starts_with("hades_ws_");
+        let mut tried = Tried::default();
+        for _ in 0..2 {
+            let held = clean(&mock.pool, &exists, &mut names.clone(), &mut tried).await;
+            assert_eq!(held, Some(HashSet::from([key.clone()])));
+        }
+        assert_eq!(tried.0.len(), 1);
+        let mut begun = 0;
+        while let Ok((what, _)) = mock.events.try_recv() {
+            begun += usize::from(what == "POST transaction/begin");
+        }
+        assert_eq!(begun, 1);
+    }
 
     #[test]
     fn a_log_checks_as_whole_after_a_name_went() {
@@ -228,7 +303,7 @@ mod tests {
         let mut last: Option<String> = None;
         let mut before = json!("");
         for (n, event) in events.iter().enumerate() {
-            let new = sealed(event, last.as_deref(), &mut names);
+            let new = sealed("hades_ws_events", event, last.as_deref(), &mut names);
             assert_eq!(new.is_some(), n > 0);
             let new = new.unwrap_or_else(|| event.clone());
             if n > 0 {

@@ -16,7 +16,7 @@ use super::covered::{Upload, above, upload_of};
 use super::links::{Purged, READINGS_AT_ONCE, links_to, purge_reading};
 use super::list::{SERVER_BYTES, folders_of, parent_of, read_error};
 use super::model::ForgetParams;
-use super::names::names_left;
+use super::names::{Tried, names_left};
 use super::put::paired;
 use super::rules::valid_key;
 use super::{CONTAINS, FILES, FOLDERS, MAX_NAME_BYTES, READING, ROOT_KEY, in_transaction};
@@ -85,7 +85,7 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
     }
 
     let (mut removed, mut kept_for_links) = (0_u64, 0_u64);
-    let mut some_names_left = false;
+    let (mut some_names_left, mut tried) = (false, Tried::default());
     let mut readings = Vec::with_capacity(loose.len());
     let mut forgotten = Vec::new();
     let mut last = after;
@@ -117,9 +117,11 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
         let done = !params.dry_run && !kept;
         if done {
             // The edge is all that knows the old names, so it stays until they are out.
-            if removed_names(pool, &one.key, out_of_graph).await {
+            let out_of_graph = [(one.key.clone(), out_of_graph)];
+            if names_left(pool, &out_of_graph, &mut tried).await.is_empty() {
                 let_go(pool, &one.key).await?;
             } else {
+                only_names(pool, &one.key).await?;
                 some_names_left = true;
             }
             removed += 1;
@@ -147,11 +149,37 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
     Ok(reply)
 }
 
-/// Take the names of a file's removed readings out of other rows, and say whether that
-/// was done.
-async fn removed_names(pool: &ArangoPool, file: &str, ids: Vec<String>) -> bool {
-    let removed = [(file.to_owned(), ids)];
-    names_left(pool, &removed).await.is_empty()
+/// Say on the edge of a file whose reading is out that no text is there. It keeps the ids
+/// as old ones, for the names that are still to go: `links::purge_old` tries them again.
+async fn only_names(pool: &ArangoPool, file: &str) -> Result<(), HandlerError> {
+    let file = file.to_owned();
+    in_transaction(
+        pool,
+        &[FILES, READING],
+        &[],
+        "keeping the names of a forgotten file",
+        move |db| async move {
+            let edge = format!(
+                "FOR e IN {READING} FILTER e._key == @key \
+                   LET ids = UNION_DISTINCT(NOT_NULL(e.old, []), [e._to, e.next]) \
+                   UPDATE e WITH {{hash: null, next: null, failed: null, lost: null, trying: null, \
+                     old: REMOVE_VALUE(ids, null)}} \
+                   IN {READING}"
+            );
+            statement(&db, &edge, json!({"key": file})).await?;
+            statement(&db, &no_text(), json!({"key": file})).await?;
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// A present file whose reading is out is only mapped again.
+fn no_text() -> String {
+    format!(
+        "FOR d IN {FILES} FILTER d._key == @key AND d.present == true \
+           UPDATE d WITH {{state: \"mapped\"}} IN {FILES}"
+    )
 }
 
 /// The first [`FORGET_PAGE`] files after the key `after`, and where to go on.
@@ -254,11 +282,7 @@ async fn let_go(pool: &ArangoPool, file: &str) -> Result<(), HandlerError> {
             let key = json!({"key": file});
             let edge = format!("REMOVE @key IN {READING} OPTIONS {{ignoreErrors: true}}");
             statement(&db, &edge, key.clone()).await?;
-            let mapped = format!(
-                "FOR d IN {FILES} FILTER d._key == @key AND d.present == true \
-                   UPDATE d WITH {{state: \"mapped\"}} IN {FILES}"
-            );
-            statement(&db, &mapped, key.clone()).await?;
+            statement(&db, &no_text(), key.clone()).await?;
             let remove = |rows: &str, more: &str| {
                 format!(
                     "FOR d IN {rows} FILTER d._key == @key AND d.present != true {more} \

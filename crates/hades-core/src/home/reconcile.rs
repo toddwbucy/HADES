@@ -18,7 +18,7 @@ use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
 use super::files::UserFiles;
-use super::links::{Leaving, TakenOut, take_out};
+use super::links::{Leaving, TakenOut, Tried, take_out};
 use super::put::{clear_lost_stamps, sweep_within};
 use super::{COLLECTION_NOT_FOUND, revision};
 use crate::db::{ArangoError, ArangoPool};
@@ -219,7 +219,9 @@ pub async fn reconcile(pool: &ArangoPool, files: &UserFiles) -> Result<(), Handl
     }
     // What the user's settings took back, and could not be removed at once.
     let mut out = TakenOut::default();
-    let taken = take_out(pool, Some(files), None, Leaving::AllMarked, None, &mut out).await;
+    let mut tried = Tried::default();
+    let all = Leaving::AllMarked;
+    let taken = take_out(pool, Some(files), None, all, None, &mut out, &mut tried).await;
     if out.readings > 0 {
         tracing::info!(
             out.readings,
@@ -237,6 +239,7 @@ pub async fn reconcile(pool: &ArangoPool, files: &UserFiles) -> Result<(), Handl
         Leaving::Unrecorded,
         None,
         &mut lost,
+        &mut tried,
     )
     .await;
     if lost.readings > 0 {

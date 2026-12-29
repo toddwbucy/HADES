@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use super::choose::statement;
 use super::files::UserFiles;
 use super::list::{SERVER_BYTES, read_error};
+pub use super::names::Tried;
 use super::names::names_left;
 use super::reading::{DOCUMENTS, document_id};
 use super::rules::valid_key;
@@ -234,6 +235,7 @@ pub struct OldLeft {
 pub async fn purge_old(
     pool: &ArangoPool,
     only: Option<&[String]>,
+    tried: &mut Tried,
 ) -> Result<OldLeft, HandlerError> {
     let mut out = OldLeft::default();
     let mut after = String::new();
@@ -272,7 +274,7 @@ pub async fn purge_old(
             removed.push((file.into(), gone));
             anothers.push(not_ours);
         }
-        let left = names_left(pool, &removed).await;
+        let left = names_left(pool, &removed, tried).await;
         out.names_left |= !left.is_empty();
         for ((file, gone), not_ours) in removed.iter().zip(anothers) {
             let mut gone: Vec<&str> = gone.iter().map(String::as_str).collect();
@@ -339,6 +341,7 @@ pub async fn take_out(
     which: Leaving<'_>,
     budget: Option<Duration>,
     out: &mut TakenOut,
+    tried: &mut Tried,
 ) -> Result<(), HandlerError> {
     let start = Instant::now();
     (out.finished, out.names_left) = (false, false);
@@ -401,7 +404,7 @@ pub async fn take_out(
             }
             if with_names {
                 quiet_all &= quiet;
-                let left = names_left(pool, &removed).await;
+                let left = names_left(pool, &removed, tried).await;
                 out.names_left |= !left.is_empty();
                 let mut done: Vec<&str> = removed.iter().map(|(file, _)| file.as_str()).collect();
                 done.retain(|file| !left.contains(file));

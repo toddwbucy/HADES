@@ -22,7 +22,7 @@ use hades_core::db::query::{self, FoldLimits};
 use hades_core::db::{ArangoError, ArangoPool, collections::CODEBASE};
 use hades_core::home::fault::{Fault, fixed_text};
 use hades_core::home::files::MapKey;
-use hades_core::home::links::{self, Leaving, TakenOut};
+use hades_core::home::links::{self, Leaving, TakenOut, Tried};
 use hades_core::home::reading::{
     self, CodeRoot, MAX_DETAIL, MAX_FAILED, NotRead, Reading, Recorded, ToRead, Unreadable,
 };
@@ -242,9 +242,11 @@ async fn read_chosen(config: &HadesConfig, read: &HomeRead, report: &mut Report)
     if only.is_none() {
         report.copies_removed = home::sweep(pool, &read.files, None, None).await?;
     }
-    take_back(pool, read, &lock, report).await?;
+    // A history that cannot be rewritten is tried once in a read.
+    let mut tried = Tried::default();
+    take_back(pool, read, &lock, report, &mut tried).await?;
     reading::settle(pool, only).await?;
-    report.names_left |= links::purge_old(pool, only).await?.names_left;
+    report.names_left |= links::purge_old(pool, only, &mut tried).await?.names_left;
 
     let plan = reading::plan(pool, &read.which, None).await?;
     report.needs_bytes = plan.counts.needs_bytes;
@@ -277,8 +279,8 @@ async fn read_chosen(config: &HadesConfig, read: &HomeRead, report: &mut Report)
     }
 
     // What left the map meanwhile, and the old places of what moved.
-    take_back(pool, read, &lock, report).await?;
-    let old = links::purge_old(pool, only).await?;
+    take_back(pool, read, &lock, report, &mut tried).await?;
+    let old = links::purge_old(pool, only, &mut tried).await?;
     report.kept_for_links = old.kept_for_links;
     report.names_left |= old.names_left;
     links::drop_empty(pool).await?;
@@ -292,6 +294,7 @@ async fn take_back(
     read: &HomeRead,
     lock: &ReadLock,
     report: &mut Report,
+    tried: &mut Tried,
 ) -> Result<()> {
     let out = &mut report.withheld;
     links::take_out(
@@ -301,6 +304,7 @@ async fn take_back(
         Leaving::AllMarked,
         None,
         out,
+        tried,
     )
     .await?;
     let names_left = out.names_left;
@@ -312,6 +316,7 @@ async fn take_back(
         Leaving::Unrecorded,
         None,
         &mut unrecorded,
+        tried,
     )
     .await?;
     report.names_left |= names_left || unrecorded.names_left;

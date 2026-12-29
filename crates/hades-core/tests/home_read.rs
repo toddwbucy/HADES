@@ -15,7 +15,7 @@ use hades_core::home::{
     choice::{Choice, Rule},
     fault::Fault,
     files::{FileLimits, UserFiles},
-    links,
+    links::{self, Tried},
     model::{ApplyParams, ChooseParams, ForgetParams, IngestParams, PutParams, Unchoose},
     reading::{self, NotRead, ReadPlan, Reading, Recorded, ToRead, Which},
 };
@@ -1157,11 +1157,15 @@ async fn an_old_place_leaves_no_name_when_its_row_goes() {
 
         rooted(&pool).await;
         // While the name is somewhere, the edge knows it.
-        let left = links::purge_old(&pool, None).await.unwrap();
+        let left = links::purge_old(&pool, None, &mut Tried::default())
+            .await
+            .unwrap();
         assert!(left.names_left && left.kept_for_links == 0);
         assert_eq!(get(&pool, READING, &key(10)).await["old"], json!([old.to]));
         rows(&pool, "REMOVE \"stuck\" IN hades_ws_events", json!({})).await;
-        let left = links::purge_old(&pool, None).await.unwrap();
+        let left = links::purge_old(&pool, None, &mut Tried::default())
+            .await
+            .unwrap();
         assert!(!left.names_left);
         assert_eq!(get(&pool, READING, &key(10)).await["old"], json!([]));
         assert_no_name(&pool, &[]).await;
@@ -1186,6 +1190,196 @@ async fn a_forgotten_file_that_is_not_chosen_leaves_no_name_in_links() {
         assert_eq!(cites.len(), 3);
         assert!(!json!(cites).to_string().contains("main_py"), "{cites:?}");
         assert_eq!(state(&pool, 10).await, "mapped");
+    })
+    .await;
+}
+
+/// Its text is out, so its state says so, also while a name of it is still somewhere. The
+/// next reads take that out, and then nothing is left.
+#[tokio::test]
+async fn a_forgotten_file_whose_name_is_left_is_only_mapped() {
+    with_home("forget_name_left", |pool| async move {
+        let code_id = read_with_parts(&pool).await;
+        rooted(&pool).await;
+        stuck_event(&pool, &code_id).await;
+        let (_dir, files) = user_files(&pool);
+        assert_eq!(state(&pool, 10).await, "current");
+        unchoose(&pool, &key(1)).await;
+        let told = forget(&pool, &files, json!({"with_links": true})).await;
+        assert_eq!(told["names_left"], true, "{told}");
+        assert_eq!(state(&pool, 10).await, "mapped");
+        reading::settle(&pool, None).await.unwrap();
+        assert_eq!(state(&pool, 10).await, "mapped");
+        let edge = get(&pool, READING, &key(10)).await;
+        assert_eq!(
+            (&edge["hash"], &edge["old"]),
+            (&Value::Null, &json!([code_id]))
+        );
+
+        let purge = async || {
+            let left = links::purge_old(&pool, None, &mut Tried::default()).await;
+            links::drop_empty(&pool).await.unwrap();
+            left.unwrap().names_left
+        };
+        assert!(purge().await);
+        assert_eq!(get(&pool, READING, &key(10)).await["old"], json!([code_id]));
+        rows(&pool, "REMOVE \"stuck\" IN hades_ws_events", json!({})).await;
+        assert!(!purge().await);
+        assert_eq!(get(&pool, READING, &key(10)).await, Value::Null);
+        assert_eq!(state(&pool, 10).await, "mapped");
+    })
+    .await;
+}
+
+/// Another project has a file at the same place, and somebody's links are named after the
+/// place. Not one byte of what is about the other file changes. And a run that stopped
+/// before the links is finished by the next one, with the key that it had noted.
+#[tokio::test]
+async fn what_is_of_the_same_place_in_another_project_stays_as_it_is() {
+    with_home("read_same_place", |pool| async move {
+        let code_id = read_with_parts(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        let code_key = code_id.split_once('/').unwrap().1;
+        let other = format!("{}{}", &code_key[..code_key.len() - 64], "ab".repeat(32));
+        let symbol = db_keys::symbol_key(&other, "main", 1);
+        let place = "f2_main_py";
+        assert!(other.starts_with(place));
+        let other_link = db_keys::compliance_edge_key("codebase_files", &other, "CS_01");
+        let noted = format!("noted-removed_{}", "0c".repeat(16));
+        let about_other = [
+            format!("codebase_files/{other}"),
+            format!("codebase_symbols/{symbol}"),
+            format!("compliance_edges/{other_link}"),
+            // Ids that only look like the one of the link that changes.
+            format!("cites/paper-{place}_2"),
+            format!("my_cites/paper-{place}"),
+        ];
+        let mut others: Vec<(&str, u32, Value)> = vec![
+            (
+                "codebase_files",
+                2,
+                json!({"_key": other, "path": "src/main.py"}),
+            ),
+            (
+                "codebase_symbols",
+                2,
+                json!({"_key": symbol, "file_key": other}),
+            ),
+            (
+                "codebase_calls_edges",
+                3,
+                json!({"_key": "of_other",
+                "_from": format!("codebase_symbols/{symbol}"),
+                "_to": format!("codebase_symbols/{symbol}")}),
+            ),
+            (
+                "compliance_edges",
+                3,
+                json!({"_key": other_link,
+                "_from": format!("codebase_files/{other}"), "_to": "smell_specs/CS_01"}),
+            ),
+            (
+                "cites",
+                3,
+                json!({"_key": format!("of_other-{place}"),
+                "_from": "documents/paper", "_to": format!("codebase_files/{other}")}),
+            ),
+            (
+                "hades_reading_sessions",
+                2,
+                json!({"_key": "of_other",
+                "state": {"last_event_hash": "h", "at": about_other}}),
+            ),
+            (
+                "hades_reading_events",
+                2,
+                json!({"_key": "of_other", "session": "of_other",
+                "sequence": 1, "request": {"at": about_other}, "event_hash": "h"}),
+            ),
+            (
+                "hades_ws_workspaces",
+                2,
+                json!({"_key": "of_other", "last_event_hash": "h"}),
+            ),
+            (
+                "hades_ws_events",
+                2,
+                json!({"_key": "of_other", "workspace": "of_other",
+                "sequence": 1, "request": {"at": about_other}, "event_hash": "h"}),
+            ),
+        ];
+        for (n, target) in about_other.iter().enumerate() {
+            let entry = json!({"_key": format!("of_other_{n}"), "target": target, target: n});
+            others.push(("hades_ws_entries", 2, entry));
+        }
+        let ours = [
+            (
+                "cites",
+                3,
+                json!({"_key": format!("paper-{place}"), "_from": "documents/paper",
+                "_to": code_id}),
+            ),
+            (
+                "cites",
+                3,
+                json!({"_key": format!("noted-{place}"), "_from": "documents/paper",
+                "_to": code_id, "hades_new_key": noted}),
+            ),
+            (
+                "hades_ws_entries",
+                2,
+                json!({"_key": "ours",
+                "target": format!("cites/paper-{place}")}),
+            ),
+            (
+                "hades_ws_entries",
+                2,
+                json!({"_key": "done", "target": format!("cites/{noted}")}),
+            ),
+        ];
+        for (collection, kind, row) in others.iter().chain(&ours) {
+            drop(crud::create_collection(&pool, collection, Some(*kind)).await);
+            crud::insert_document(&pool, collection, row).await.unwrap();
+        }
+        let all_of_other = async || {
+            let mut found = Vec::new();
+            for (collection, _, row) in &others {
+                let row = get(&pool, collection, row["_key"].as_str().unwrap()).await;
+                assert!(row.is_object(), "{collection}: {row}");
+                found.push(row);
+            }
+            found
+        };
+        let before = all_of_other().await;
+
+        let reply = sent(&pool, &files, vec![taken_back(10)]).await;
+        assert!(reply.get("names_left").is_none(), "{reply}");
+        // With `_rev`, so none was written.
+        assert_eq!(all_of_other().await, before);
+
+        let removed = "FOR d IN cites FILTER d._to LIKE \"codebase_files/removed_%\" \
+                       SORT d._key RETURN d";
+        let links = rows(&pool, removed, json!({})).await;
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert_eq!(links[0]["_key"], json!(noted));
+        assert!(
+            links[1]["_key"]
+                .as_str()
+                .unwrap()
+                .starts_with("paper-removed_")
+        );
+        assert!(
+            links.iter().all(|link| link["hades_new_key"].is_null()),
+            "{links:?}"
+        );
+        assert_eq!(
+            get(&pool, "hades_ws_entries", "ours").await["target"],
+            links[1]["_id"]
+        );
+        assert_eq!(
+            get(&pool, "hades_ws_entries", "done").await["target"],
+            links[0]["_id"]
+        );
     })
     .await;
 }
