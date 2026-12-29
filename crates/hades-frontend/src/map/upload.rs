@@ -41,7 +41,19 @@ const QUICK: Duration = Duration::from_secs(3);
 /// How often one file is started while the connection fails, before the run stops.
 const MAX_TRIES: u32 = 4;
 
-/// The most files that the person is told by name.
+/// The waits before each new try of a call that met a busy backend.
+const BUSY_WAITS: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+];
+
+/// How many files the backend may fail to take in a row before the run stops. A
+/// cause that lies in one file does not come so often.
+const MAX_FAILED: u32 = 5;
+
+/// The most files that the person is told by name, for each reason.
 const MAX_NOTES: usize = 20;
 
 /// What a run did, in numbers. It is the command's output on stdout, and holds no
@@ -67,15 +79,33 @@ pub struct UploadSummary {
     pub unreadable: u64,
     /// The settings came to keep them on this machine while the run went on.
     pub withheld: u64,
+    /// The backend did not take them, for a reason of its own.
+    pub failed: u64,
     /// Every byte of a file that was sent, also of one that was then not finished.
     pub content_bytes_sent: u64,
     /// Only in a dry run: what a real one would have sent at the most.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub would_send: Option<WouldSend>,
     pub dry_run: bool,
-    /// The paths of files that were not sent, for the person's screen.
+    /// The files that were not sent, for the person's screen.
     #[serde(skip)]
-    pub notes: Vec<(NotOpened, String)>,
+    pub notes: Vec<Note>,
+}
+
+/// A file that was not sent, by its path.
+#[derive(Debug, PartialEq)]
+pub struct Note {
+    pub(super) entry: usize,
+    pub path: String,
+    pub why: NotSent,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum NotSent {
+    Changed,
+    Unreadable,
+    /// With the backend's own words.
+    Failed(String),
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -94,23 +124,43 @@ pub struct WouldSend {
 }
 
 impl UploadSummary {
+    /// Of an upload that follows this map pass and has not begun.
+    pub fn after(map: Summary) -> Self {
+        Self {
+            dry_run: map.dry_run,
+            map,
+            ..Self::default()
+        }
+    }
+
     /// How many wanted files a finished run did not bring over.
     pub fn left(&self) -> u64 {
         match self.dry_run {
             true => 0,
-            false => self.changed + self.not_here + self.unreadable + self.withheld,
+            false => self.changed + self.not_here + self.unreadable + self.withheld + self.failed,
         }
     }
 
     fn not_opened(&mut self, why: NotOpened, walk: &Walk, entry: usize) {
+        match why {
+            NotOpened::Changed => self.not_sent(NotSent::Changed, walk, entry),
+            NotOpened::Unreadable => self.not_sent(NotSent::Unreadable, walk, entry),
+            // Its name can be private now.
+            NotOpened::Withheld => self.withheld += 1,
+        }
+    }
+
+    fn not_sent(&mut self, why: NotSent, walk: &Walk, entry: usize) {
         *match why {
-            NotOpened::Changed => &mut self.changed,
-            NotOpened::Unreadable => &mut self.unreadable,
-            NotOpened::Withheld => &mut self.withheld,
+            NotSent::Changed => &mut self.changed,
+            NotSent::Unreadable => &mut self.unreadable,
+            NotSent::Failed(_) => &mut self.failed,
         } += 1;
-        // The name of one that is withheld can be private now.
-        if why != NotOpened::Withheld && self.notes.len() < MAX_NOTES {
-            self.notes.push((why, path_of(walk, entry)));
+        let kind = std::mem::discriminant(&why);
+        let same = |note: &&Note| std::mem::discriminant(&note.why) == kind;
+        if self.notes.iter().filter(same).count() < MAX_NOTES {
+            let path = path_of(walk, entry);
+            self.notes.push(Note { entry, path, why });
         }
     }
 }
@@ -132,12 +182,18 @@ enum State {
     NotTaken,
 }
 
-/// Every chosen file, to the last page.
-async fn read_chosen<B: MapBackend>(backend: &B) -> anyhow::Result<Vec<Chosen>> {
+/// Every chosen file, to the last page, and the largest one that the endpoint takes.
+async fn read_chosen<B: MapBackend>(backend: &B) -> anyhow::Result<(Vec<Chosen>, u64)> {
     #[derive(Deserialize)]
     struct Page {
         rows: Vec<Chosen>,
         next: Option<String>,
+        limits: Limits,
+    }
+    #[derive(Deserialize)]
+    struct Limits {
+        /// Not there when the endpoint keeps no files, which `home_put` then says.
+        max_file: Option<u64>,
     }
     let mut chosen = Vec::new();
     let mut cursor: Option<String> = None;
@@ -150,7 +206,7 @@ async fn read_chosen<B: MapBackend>(backend: &B) -> anyhow::Result<Vec<Chosen>> 
         // A page can be empty while more follow.
         chosen.extend(page.rows);
         if page.next.is_none() {
-            return Ok(chosen);
+            return Ok((chosen, page.limits.max_file.unwrap_or(u64::MAX)));
         }
         anyhow::ensure!(page.next != cursor, "home_list gave the same page twice");
         cursor = page.next;
@@ -159,26 +215,40 @@ async fn read_chosen<B: MapBackend>(backend: &B) -> anyhow::Result<Vec<Chosen>> 
 
 /// Sends the chosen files whose copy the endpoint does not hold, one at a time.
 ///
-/// `walk` is the one that the map pass just used, and `map` is what that pass did.
-/// `settings` reads the settings file again. In a dry run no file is opened.
+/// `walk` is the one that the map pass just used, and `summary` begins with what that
+/// pass did. `settings` reads the settings file again. In a dry run no file is opened.
+///
+/// A file that the backend fails to take is counted and named, and the run goes on
+/// with the next one. An error is what concerns every file. `summary` then holds what
+/// was done until there.
 pub async fn upload<B: MapBackend>(
     backend: &B,
     root: &Path,
     walk: &Walk,
     settings: &dyn Fn() -> anyhow::Result<Settings>,
-    map: Summary,
-) -> anyhow::Result<UploadSummary> {
-    let mut summary = UploadSummary {
-        dry_run: map.dry_run,
-        map,
-        ..UploadSummary::default()
-    };
+    summary: &mut UploadSummary,
+) -> anyhow::Result<()> {
     let stored = read_whole_map(backend).await?;
     let entries: HashMap<String, usize> = entries_by_key(walk, &stored);
     drop(stored);
     let gate = Gate::new(root, walk, settings)?;
+    let told = send_wanted(backend, &gate, walk, &entries, summary).await;
+    // A file can have been noted before its folder became private.
+    summary.notes.retain(|note| gate.may_be_named(note.entry));
+    told
+}
+
+async fn send_wanted<B: MapBackend>(
+    backend: &B,
+    gate: &Gate<'_>,
+    walk: &Walk,
+    entries: &HashMap<String, usize>,
+    summary: &mut UploadSummary,
+) -> anyhow::Result<()> {
     let mut would_send = WouldSend::default();
-    for row in read_chosen(backend).await? {
+    let mut failed = 0;
+    let (chosen, max_file) = read_chosen(backend).await?;
+    for row in chosen {
         summary.chosen += 1;
         match row.upload {
             State::Kept => summary.kept_before += 1,
@@ -188,25 +258,48 @@ pub async fn upload<B: MapBackend>(
                     summary.not_here += 1;
                     continue;
                 };
+                let size = match walk.entries[entry].kind {
+                    Kind::File { size, .. } => size,
+                    Kind::Folder { .. } => 0,
+                };
+                // It would be read to its end for its hash, and then refused.
+                if size > max_file {
+                    summary.not_taken += 1;
+                    continue;
+                }
                 if summary.dry_run {
                     would_send.files += 1;
-                    if let Kind::File { size, .. } = walk.entries[entry].kind {
-                        would_send.bytes += size;
-                    }
+                    would_send.bytes += size;
                     continue;
                 }
                 let sending = Sending {
                     backend,
-                    gate: &gate,
+                    gate,
                     row: &row,
                     entry,
                 };
-                match sending.send(walk, &mut summary).await? {
+                match sending.send(walk, summary).await? {
                     Outcome::Sent(size) => {
                         summary.sent.files += 1;
                         summary.sent.bytes += size;
+                        failed = 0;
                     }
-                    Outcome::Held => summary.taken_without_bytes += 1,
+                    Outcome::Held => {
+                        summary.taken_without_bytes += 1;
+                        failed = 0;
+                    }
+                    Outcome::Failed(why) => {
+                        failed += 1;
+                        let stops = failed == MAX_FAILED;
+                        let last = stops.then(|| why.clone());
+                        summary.not_sent(NotSent::Failed(why), walk, entry);
+                        if let Some(last) = last {
+                            anyhow::bail!(
+                                "the backend failed to take {MAX_FAILED} files in a row, the last \
+                                 one with: {last}"
+                            );
+                        }
+                    }
                     Outcome::NotTaken => summary.not_taken += 1,
                     Outcome::NotOpened(why) => summary.not_opened(why, walk, entry),
                 }
@@ -214,7 +307,7 @@ pub async fn upload<B: MapBackend>(
         }
     }
     summary.would_send = summary.dry_run.then_some(would_send);
-    Ok(summary)
+    Ok(())
 }
 
 enum Outcome {
@@ -222,6 +315,8 @@ enum Outcome {
     Held,
     NotTaken,
     NotOpened(NotOpened),
+    /// The backend failed on this file, and the next one can go well.
+    Failed(String),
 }
 
 /// Why one try at a file ended early.
@@ -231,6 +326,8 @@ enum Ended {
     /// The connection failed, and the file is started again.
     Transport(ToolError),
     OutOfOrder(ToolError),
+    /// The backend has no time for the call now, and the same call can go well later.
+    Busy(ToolError),
     /// The run stops.
     Run(anyhow::Error),
 }
@@ -249,11 +346,12 @@ impl From<NotOpened> for Ended {
 
 /// What a refused `home_put` means for the run.
 fn ended(error: ToolError) -> Ended {
-    if error.code == TRANSPORT {
-        return Ended::Transport(error);
-    }
     let reason = match error.code.as_str() {
+        TRANSPORT => return Ended::Transport(error),
+        // `CONFLICT`: the map changed each time the folders above the file were read.
+        "MCP_BUSY" | "CONFLICT" | DATABASE_UNAVAILABLE => return Ended::Busy(error),
         "UPLOAD_REFUSED" => error.message.split(':').next().unwrap_or_default(),
+        "ACCESS_DENIED" | "MCP_SHUTTING_DOWN" | "PROXY_REFUSED" => return stops(error),
         _ => "",
     };
     match reason {
@@ -262,8 +360,18 @@ fn ended(error: ToolError) -> Ended {
         }
         "too_large" | "not_taken" => Ended::File(Outcome::NotTaken),
         "out_of_order" => Ended::OutOfOrder(error),
-        _ => Ended::Run(anyhow::Error::new(error).context("home_put")),
+        "busy" => Ended::Busy(error),
+        "quota" | "no_space" | "off" => stops(error),
+        _ => Ended::File(Outcome::Failed(error.to_string())),
     }
+}
+
+/// What the endpoint answers when it reaches no database.
+const DATABASE_UNAVAILABLE: &str = "DATABASE_UNAVAILABLE";
+
+/// The end of the run for a refusal that every other file would meet too.
+fn stops(error: ToolError) -> Ended {
+    Ended::Run(anyhow::Error::new(error).context("home_put"))
 }
 
 /// What `home_put` answers.
@@ -316,15 +424,30 @@ impl<B: MapBackend> Sending<'_, B> {
                 Err(Ended::Run(error)) => return Err(error),
                 Err(Ended::OutOfOrder(error)) => {
                     if std::mem::replace(&mut out_of_order, true) {
-                        return Err(anyhow::Error::new(error).context(
-                            "home_put, twice for one file. Another run may be sending it too",
-                        ));
+                        return Ok(Outcome::Failed(format!(
+                            "Another run may be sending it too: {error}"
+                        )));
                     }
+                }
+                Err(Ended::Busy(error)) if error.code == DATABASE_UNAVAILABLE => {
+                    return Err(anyhow::Error::new(error).context("home_put"));
+                }
+                Err(Ended::Busy(error)) => {
+                    let tries = BUSY_WAITS.len() + 1;
+                    return Ok(Outcome::Failed(format!("{tries} tries: {error}")));
                 }
                 Err(Ended::Transport(error)) => {
                     if tries == MAX_TRIES {
-                        return Err(anyhow::Error::new(error)
-                            .context(format!("home_put failed {MAX_TRIES} times for one file")));
+                        let what = format!("home_put failed {MAX_TRIES} times for one file");
+                        // Whether the way is cut, or only this file does not get
+                        // through.
+                        let page = json!({"limit": 1, "paths": false});
+                        return match self.backend.list(page).await {
+                            Err(lost) if lost.code == TRANSPORT => {
+                                Err(anyhow::Error::new(error).context(what))
+                            }
+                            _ => Ok(Outcome::Failed(format!("{what}: {error}"))),
+                        };
                     }
                     tries += 1;
                     first_part = (first_part / 2).max(SMALLEST_PART);
@@ -380,9 +503,26 @@ impl<B: MapBackend> Sending<'_, B> {
         Err(other_shape().into())
     }
 
+    /// One `home_put`, and the same one again after a wait while the backend is busy.
+    async fn put(
+        &self,
+        named: &Named,
+        part: Option<(u64, &[u8])>,
+        summary: &mut UploadSummary,
+    ) -> Result<Answer, Ended> {
+        // A call that was refused for that has written nothing.
+        for wait in BUSY_WAITS {
+            match self.put_once(named, part, summary).await {
+                Err(Ended::Busy(_)) => tokio::time::sleep(wait).await,
+                done => return done,
+            }
+        }
+        self.put_once(named, part, summary).await
+    }
+
     /// One `home_put`, after the gate has let the file pass once more. The file can
     /// have become private since the last call, or have changed under the read.
-    async fn put(
+    async fn put_once(
         &self,
         named: &Named,
         part: Option<(u64, &[u8])>,
@@ -461,7 +601,21 @@ mod tests {
         let start = Settings::default();
         let map = map_with(backend, root, &start).await;
         let walk = walk_for_tests(root, &start).unwrap();
-        upload(backend, root, &walk, now, map).await
+        let (summary, told) = go(backend, root, &walk, now, map).await;
+        told.map(|()| summary)
+    }
+
+    /// The upload alone, with what it did until it stopped.
+    async fn go(
+        backend: &InMemory,
+        root: &Path,
+        walk: &Walk,
+        now: &dyn Fn() -> anyhow::Result<Settings>,
+        map: Summary,
+    ) -> (UploadSummary, anyhow::Result<()>) {
+        let mut summary = UploadSummary::after(map);
+        let told = upload(backend, root, walk, now, &mut summary).await;
+        (summary, told)
     }
 
     async fn run(backend: &InMemory, root: &Path) -> UploadSummary {
@@ -555,9 +709,8 @@ mod tests {
         let private = settings(&["Diary"]);
         let walk = walk_for_tests(dir.path(), &private).unwrap();
         let now = || Ok(settings(&["Diary"]));
-        let summary = upload(&backend, dir.path(), &walk, &now, Summary::default())
-            .await
-            .unwrap();
+        let (summary, told) = go(&backend, dir.path(), &walk, &now, Summary::default()).await;
+        told.unwrap();
         assert_eq!((summary.chosen, summary.not_here), (1, 1));
         assert!(backend.puts.borrow().is_empty());
         assert!(summary.notes.is_empty());
@@ -685,14 +838,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_fourth_failure_stops_the_run() {
+    async fn a_lost_connection_stops_the_run_and_a_file_that_cannot_pass_does_not() {
         let dir = tempfile::tempdir().unwrap();
         put(dir.path(), "a.md", "a");
         put(dir.path(), "b.md", "b");
         let backend = chosen(dir.path(), &[("a.md", "wanted"), ("b.md", "wanted")]).await;
         let lost = || Some(refused(TRANSPORT, "cut off"));
         backend.answers.borrow_mut().extend((0..4).map(|_| lost()));
-        let now = || Ok(Settings::default());
+        // Only this file does not get through: the endpoint answers a small call.
+        let summary = run(&backend, dir.path()).await;
+        assert_eq!((summary.failed, summary.sent.files), (1, 1));
+        assert_eq!(summary.left(), 1);
+        assert!(matches!(&summary.notes[0].why, NotSent::Failed(why) if why.contains("4 times")));
+
+        let backend = chosen(dir.path(), &[("a.md", "wanted"), ("b.md", "wanted")]).await;
+        backend.answers.borrow_mut().extend((0..4).map(|_| lost()));
+        let now = || {
+            // From the first file on.
+            backend.lists_fail.replace(true);
+            Ok(Settings::default())
+        };
         let error = try_run(&backend, dir.path(), &now).await.unwrap_err();
         let error = format!("{error:#}");
         assert!(
@@ -707,15 +872,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         put(dir.path(), "a.md", "a");
         let out = || Some(refused("UPLOAD_REFUSED", "out_of_order: 5 bytes are there"));
-        for (times, works) in [(1, true), (2, false)] {
+        for (times, failed) in [(1, 0), (2, 1)] {
             let backend = chosen(dir.path(), &[("a.md", "wanted")]).await;
             backend
                 .answers
                 .borrow_mut()
                 .extend((0..times).map(|_| out()));
-            let now = || Ok(Settings::default());
-            let told = try_run(&backend, dir.path(), &now).await;
-            assert_eq!(told.is_ok(), works);
+            assert_eq!(run(&backend, dir.path()).await.failed, failed);
             assert_eq!(backend.puts.borrow().len(), 2);
         }
     }
@@ -737,7 +900,11 @@ mod tests {
         });
         let summary = run(&backend, dir.path()).await;
         assert_eq!((summary.changed, summary.sent.files), (1, 1));
-        assert_eq!(summary.notes, [(NotOpened::Changed, "a.md".to_owned())]);
+        assert_eq!(summary.notes.len(), 1);
+        assert_eq!(
+            (&*summary.notes[0].path, &summary.notes[0].why),
+            ("a.md", &NotSent::Changed)
+        );
         let last = backend.puts.borrow().clone();
         let parts = last.iter().filter(|call| call["size"] == json!(3 * MIB));
         assert_eq!(parts.count(), 2, "the question and one part");
@@ -767,11 +934,29 @@ mod tests {
             assert_eq!((summary.changed, summary.not_taken), (changed, not_taken));
             assert_eq!(summary.sent.files, 1, "{reason}");
         }
-        let stops = ["quota", "no_space", "off", "busy", "unavailable", "new"]
+        // The backend's own trouble with one file.
+        for (code, message) in [
+            ("UPLOAD_REFUSED", "unavailable: a text"),
+            ("UPLOAD_REFUSED", "new: a text"),
+            ("INTERNAL", "request timed out"),
+            ("INVALID_PARAMS", "a text"),
+        ] {
+            let backend = chosen(dir.path(), &states).await;
+            backend
+                .answers
+                .borrow_mut()
+                .push_back(Some(refused(code, message)));
+            let summary = run(&backend, dir.path()).await;
+            assert_eq!((summary.failed, summary.sent.files), (1, 1), "{message}");
+            let why = NotSent::Failed(format!("{code}: {message}"));
+            assert_eq!(summary.notes[0].why, why);
+            assert_eq!(summary.left(), 1);
+        }
+        let stops = ["quota", "no_space", "off"]
             .map(|reason| refused("UPLOAD_REFUSED", &format!("{reason}: a text")));
         let others = [
             refused("ACCESS_DENIED", "changed: no"),
-            refused("CONFLICT", ""),
+            refused("MCP_SHUTTING_DOWN", ""),
         ];
         for error in stops.into_iter().chain(others) {
             let backend = chosen(dir.path(), &states).await;
@@ -782,6 +967,114 @@ mod tests {
             assert_eq!(format!("{told:#}"), text);
             assert_eq!(backend.puts.borrow().len(), 1);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_backend_is_asked_again_and_then_the_next_file_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.md", "b.md"] {
+            put(dir.path(), name, name);
+        }
+        let states = [("a.md", "wanted"), ("b.md", "wanted")];
+        let busy = [
+            refused("UPLOAD_REFUSED", "busy: a text"),
+            refused("MCP_BUSY", "a text"),
+            refused("CONFLICT", "a text"),
+        ];
+        for error in busy {
+            let again = || {
+                let (code, message) = (&error.code, &error.message);
+                Some(refused(code, message))
+            };
+            for (times, sent, failed) in [(4, 2, 0), (5, 1, 1)] {
+                let backend = chosen(dir.path(), &states).await;
+                let answers = (0..times).map(|_| again());
+                backend.answers.borrow_mut().extend(answers);
+                let began = tokio::time::Instant::now();
+                let summary = run(&backend, dir.path()).await;
+                assert_eq!((summary.sent.files, summary.failed), (sent, failed));
+                assert_eq!(began.elapsed().as_secs(), 37);
+            }
+        }
+
+        // A database that stays away concerns every file.
+        let backend = chosen(dir.path(), &states).await;
+        let away = (0..5).map(|_| Some(refused("DATABASE_UNAVAILABLE", "a text")));
+        backend.answers.borrow_mut().extend(away);
+        let now = || Ok(Settings::default());
+        assert!(try_run(&backend, dir.path(), &now).await.is_err());
+        assert_eq!(backend.puts.borrow().len(), 5);
+    }
+
+    /// Each of a thousand files would be hashed and refused.
+    #[tokio::test]
+    async fn five_failed_files_in_a_row_stop_the_run_and_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..8).map(|n| format!("{n}.md")).collect();
+        for name in &names {
+            put(dir.path(), name, name);
+        }
+        let states: Vec<_> = names.iter().map(|name| (name.as_str(), "wanted")).collect();
+        let fails = || Some(refused("INTERNAL", "a text"));
+        // One that goes well in between begins the count again.
+        for (well, failed, sent, stopped) in [(4, 7, 1, false), (8, 5, 0, true)] {
+            let backend = chosen(dir.path(), &states).await;
+            let answers = (0..8).map(|n| fails().filter(|_| n != well));
+            backend.answers.borrow_mut().extend(answers);
+            let walk = walk_for_tests(dir.path(), &Settings::default()).unwrap();
+            let now = || Ok(Settings::default());
+            let (summary, told) = go(&backend, dir.path(), &walk, &now, Summary::default()).await;
+            assert_eq!(told.is_err(), stopped);
+            assert_eq!((summary.sent.files, summary.failed), (sent, failed));
+            assert_eq!(summary.notes.len() as u64, failed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_over_the_limit_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "large.md", "123456");
+        put(dir.path(), "fits.md", "12345");
+        let states = [("large.md", "wanted"), ("fits.md", "wanted")];
+        let mut backend = chosen(dir.path(), &states).await;
+        backend.max_file = Some(5);
+        let _locked = Locked::new(dir.path().join("large.md"));
+        let summary = run(&backend, dir.path()).await;
+        assert_eq!((summary.not_taken, summary.unreadable), (1, 0));
+        assert_eq!((summary.sent.files, summary.left()), (1, 0));
+    }
+
+    /// The names at the end are held to the last settings, not to those of the
+    /// moment at which a file was noted.
+    #[tokio::test]
+    async fn a_noted_file_whose_folder_became_private_is_not_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["Diary/x.md", "Letters/x.md", "Notes/x.md"];
+        for path in paths {
+            put(dir.path(), path, path);
+        }
+        let backend = chosen(dir.path(), &paths.map(|path| (path, "wanted"))).await;
+        let keys = paths.map(|path| backend.model.borrow().key(path));
+        let fails = || Some(refused("INTERNAL", "a text"));
+        backend.answers.borrow_mut().extend((0..3).map(|_| fails()));
+        // The keys are random, so any of the three can come first. The folder of that
+        // one becomes private once its file has failed.
+        let first = || {
+            let sent = backend.puts.borrow();
+            let call = sent.first()?;
+            keys.iter().position(|key| call["key"] == *key)
+        };
+        let now = || {
+            Ok(match first() {
+                Some(at) => settings(&[paths[at].split('/').next().unwrap()]),
+                None => Settings::default(),
+            })
+        };
+        let summary = try_run(&backend, dir.path(), &now).await.unwrap();
+        assert_eq!(summary.failed, 3);
+        let named: Vec<&str> = summary.notes.iter().map(|note| &*note.path).collect();
+        assert_eq!(named.len(), 2, "{named:?}");
+        assert!(!named.contains(&paths[first().unwrap()]), "{named:?}");
     }
 
     #[tokio::test]
@@ -801,9 +1094,8 @@ mod tests {
             ..Summary::default()
         };
         let now = || panic!("no file is opened, so nothing is asked");
-        let summary = upload(&backend, dir.path(), &walk, &now, map)
-            .await
-            .unwrap();
+        let (summary, told) = go(&backend, dir.path(), &walk, &now, map).await;
+        told.unwrap();
         let would = WouldSend {
             files: 2,
             bytes: 10,

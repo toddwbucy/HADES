@@ -4,6 +4,7 @@
 //! again before each part of it is sent: by the settings as they are then, and by
 //! what the walk recorded.
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -126,6 +127,9 @@ pub(crate) struct Gate<'a> {
     walk: &'a Walk,
     /// Reads the settings file again.
     settings: &'a dyn Fn() -> anyhow::Result<Settings>,
+    /// What the last reading gave, `None` before the first one and when they were in
+    /// doubt.
+    last: RefCell<Option<(Settings, Marked)>>,
 }
 
 impl<'a> Gate<'a> {
@@ -144,6 +148,7 @@ impl<'a> Gate<'a> {
             folder,
             walk,
             settings,
+            last: RefCell::new(None),
         })
     }
 
@@ -152,13 +157,24 @@ impl<'a> Gate<'a> {
     ///
     /// Settings in doubt are an error, and the run stops.
     pub(crate) fn open(&self, entry: usize) -> anyhow::Result<Result<File, NotOpened>> {
+        // An error on the way leaves the settings in doubt.
+        self.last.replace(None);
         let changed = "the settings, which are read again before a file is sent";
         let settings = (self.settings)().context(changed)?;
         let marked = settings.check_folders(&self.root).context(changed)?;
-        if !may_leave(self.walk, entry, &settings, &marked) {
+        self.last.replace(Some((settings, marked)));
+        if !self.may_be_named(entry) {
             return Ok(Err(NotOpened::Withheld));
         }
         Ok(open_entry(&self.folder, self.walk, entry))
+    }
+
+    /// Whether the settings as they were last read let this entry leave the machine.
+    /// Only then is its name written anywhere.
+    pub(crate) fn may_be_named(&self, entry: usize) -> bool {
+        let last = self.last.borrow();
+        let settings = last.as_ref();
+        settings.is_some_and(|(settings, marked)| may_leave(self.walk, entry, settings, marked))
     }
 }
 

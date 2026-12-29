@@ -41,6 +41,8 @@ sha2.workspace = true
 [dev-dependencies]
 tower.workspace = true
 tempfile.workspace = true
+# A clock that a test can turn, for the waits of an upload.
+tokio = { workspace = true, features = ["test-util"] }
 # The loopback TLS listener of the MCP client's tests.
 rcgen.workspace = true
 tokio-rustls.workspace = true

@@ -114,6 +114,9 @@ pub struct Summary {
     /// screen and not to stdout.
     #[serde(skip)]
     pub kept_in: Vec<Kept>,
+    /// Whether the backend may still hold copies of files that this run took off the
+    /// map. It goes on removing them by itself.
+    pub copies_left: bool,
     /// Bytes of file content. The map pass opens no file for its content, so
     /// nothing adds to it. An upload has a count of its own.
     pub content_bytes_sent: u64,
@@ -240,6 +243,26 @@ pub async fn run<B: MapBackend>(
         dry_run: asked.dry_run,
         ..Summary::default()
     };
+    match passes(backend, walk, settings, asked, &mut summary).await {
+        // Told also when the run stops after it.
+        Err(error) if summary.copies_left => Err(error.context(COPIES_LEFT)),
+        Err(error) => Err(error),
+        Ok(()) => Ok(summary),
+    }
+}
+
+/// What the person is told when copies may be left.
+pub(crate) const COPIES_LEFT: &str = "the backend could not remove all its copies of files that \
+     left the map. It tries again by itself, and at its next start";
+
+/// The work of [`run`]: again from the start whenever another run was faster.
+async fn passes<B: MapBackend>(
+    backend: &B,
+    walk: &Walk,
+    settings: &Settings,
+    asked: Asked,
+    summary: &mut Summary,
+) -> anyhow::Result<()> {
     let mut conflicts = 0;
     loop {
         let Some(stored) = read_map(backend).await? else {
@@ -265,14 +288,14 @@ pub async fn run<B: MapBackend>(
             summary.would_send = Some(ops);
             summary.stored = present;
             summary.revision = stored.revision;
-            return Ok(summary);
+            return Ok(());
         }
         anyhow::ensure!(
             !stops,
             "this run stopped before it sent these changes, because it would {stop_text}. Add \
              --dry-run to look first"
         );
-        match send(backend, &stored, &plan.ops, present, &mut summary.sent).await? {
+        match send(backend, &stored, &plan.ops, present, summary).await? {
             Outcome::Applied { revision, present } => {
                 summary.revision = revision;
                 summary.stored = present;
@@ -283,7 +306,7 @@ pub async fn run<B: MapBackend>(
                     "the stored map holds {present} entries, and {} were expected",
                     plan.present_after
                 );
-                return Ok(summary);
+                return Ok(());
             }
             // The map is at another revision, or no turn came free at the
             // backend. To read it again is right for both.
@@ -355,9 +378,10 @@ async fn send<B: MapBackend>(
     stored: &Stored,
     ops: &[Value],
     mut present: u64,
-    sent: &mut Sent,
+    summary: &mut Summary,
 ) -> anyhow::Result<Outcome> {
     let mut revision = stored.revision;
+    let sent = &mut summary.sent;
     for batch in ops.chunks(stored.batch_ops) {
         let arguments = json!({"revision": revision, "ops": batch});
         sent.bytes += arguments.to_string().len() as u64;
@@ -368,6 +392,7 @@ async fn send<B: MapBackend>(
         };
         sent.batches += 1;
         sent.ops.count(batch);
+        summary.copies_left |= reply["copies_left"] == true;
         let applied = |op: &str| reply["applied"][op].as_u64();
         let counts = (applied("add"), applied("back"), applied("gone"));
         let (Some(next), (Some(add), Some(back), Some(gone))) =
@@ -418,8 +443,15 @@ pub(super) mod tests {
         unfinished: RefCell<HashMap<String, Vec<u8>>>,
         /// How many of the next batches find that another run was faster.
         conflicts: RefCell<u32>,
+        /// The same, from the first batch that is applied on.
+        later_conflicts: RefCell<u32>,
         /// Whether the map changes between any two pages.
         restless: bool,
+        /// The backend cannot be reached for anything but `chosen` and `home_put`.
+        pub(in crate::map) lists_fail: RefCell<bool>,
+        /// Whether the answer to a batch says that copies are left.
+        pub(in crate::map) copies_left: bool,
+        pub(in crate::map) max_file: Option<u64>,
         pub(in crate::map) page_rows: usize,
     }
 
@@ -523,6 +555,12 @@ pub(super) mod tests {
     impl MapBackend for InMemory {
         async fn list(&self, arguments: Value) -> Result<Value, ToolError> {
             self.lists.borrow_mut().push(arguments.clone());
+            if *self.lists_fail.borrow() {
+                return Err(ToolError {
+                    code: crate::mcp_client::TRANSPORT.into(),
+                    message: "no route".into(),
+                });
+            }
             let mut model = self.model.borrow_mut();
             let from = arguments["cursor"].as_str().map_or(0, |cursor| {
                 cursor.strip_prefix("row:").unwrap().parse().unwrap()
@@ -579,6 +617,13 @@ pub(super) mod tests {
             model
                 .apply_batch(revision, ops)
                 .or_else(|why| refused("INVALID_PARAMS", &why))
+                .map(|mut reply| {
+                    *self.conflicts.borrow_mut() += self.later_conflicts.take();
+                    if self.copies_left {
+                        reply["copies_left"] = json!(true);
+                    }
+                    reply
+                })
         }
 
         /// It keeps the request. What a choice covers is the backend's to say.
@@ -602,7 +647,8 @@ pub(super) mod tests {
             let next = (after < stored.rows.len()).then(|| after.to_string());
             Ok(
                 json!({"revision": stored.revision, "rows": rows.collect::<Vec<_>>(),
-                      "next": next, "limits": {"batch_ops": BATCH_OPS, "list_limit": 2000}}),
+                      "next": next, "limits": {"batch_ops": BATCH_OPS, "list_limit": 2000,
+                                               "max_file": self.max_file}}),
             )
         }
 
@@ -934,6 +980,32 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn copies_that_the_backend_could_not_remove_are_told() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..=BATCH_OPS {
+            put(dir.path(), &format!("{n}.md"), "");
+        }
+        let settings = Settings::default();
+        let walk = walk(dir.path(), &settings);
+        for (copies_left, later_conflicts) in [(false, 0), (true, 0), (true, 9)] {
+            let backend = InMemory {
+                copies_left,
+                later_conflicts: RefCell::new(later_conflicts),
+                ..InMemory::new()
+            };
+            let told = run(&backend, &walk, &settings, REAL).await;
+            if later_conflicts == 0 {
+                assert_eq!(told.unwrap().copies_left, copies_left);
+            } else {
+                // The first batch was stored, and the run stopped after it.
+                let error = format!("{:#}", told.unwrap_err());
+                assert!(error.starts_with(COPIES_LEFT), "{error}");
+                assert!(error.contains("CONFLICT"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn the_summary_counts_what_was_walked_and_sent() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -950,7 +1022,7 @@ pub(super) mod tests {
             "walked": {"folders": 4, "files": 2, "links": 1, "closed": 2},
             "skipped": {"not_utf8": 0, "special": 1, "vanished": 0, "name_too_long": 0},
             "rules": {"left_out": 1, "notices": 1},
-            "stored": 6, "kept": 0,
+            "stored": 6, "kept": 0, "copies_left": false,
             "sent": {"add": 6, "move": 0, "change": 0, "gone": 0, "back": 0,
                      "batches": 1, "bytes": bytes},
             "content_bytes_sent": 0, "revision": 1, "dry_run": false,

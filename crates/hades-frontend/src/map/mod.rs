@@ -225,11 +225,13 @@ async fn mapped(
         println!("{}", serde_json::to_string(&summary)?);
         return Ok(());
     }
-    let now = || settings_now(args.settings.as_deref(), home, source);
-    let summary = upload::upload(&client, root, &walk, &now, summary).await?;
+    let settings = (args.settings.as_deref(), home, source);
+    let (summary, told) = uploaded(&client, root, &walk, settings, summary).await;
+    // Also when the run stopped: what it left until then is named nowhere else.
     for line in report::uploaded(&summary) {
         eprintln!("{}", safe(&line));
     }
+    told?;
     println!("{}", serde_json::to_string(&summary)?);
     anyhow::ensure!(
         summary.left() == 0,
@@ -237,6 +239,21 @@ async fn mapped(
         summary.left()
     );
     Ok(())
+}
+
+/// The upload after a map pass. `settings` is the flag, the home folder and where the
+/// settings of the start came from: they are read again as the run goes on.
+async fn uploaded<B: run::MapBackend>(
+    backend: &B,
+    root: &Path,
+    walk: &walk::Walk,
+    (flag, home, began): (Option<&Path>, Option<&OsStr>, &Source),
+    map: run::Summary,
+) -> (upload::UploadSummary, anyhow::Result<()>) {
+    let now = || settings_now(flag, home, began);
+    let mut summary = upload::UploadSummary::after(map);
+    let told = upload::upload(backend, root, walk, &now, &mut summary).await;
+    (summary, told)
 }
 
 /// The settings as they are now, for a run that began with those from `began`.
@@ -552,6 +569,38 @@ mod tests {
         assert!(settings_now(None, home, &read).is_err());
         std::fs::remove_file(dir.path().join(".config/hades/map.yaml")).unwrap();
         assert!(settings_now(None, home, &read).is_err());
+    }
+
+    /// The file on the disk is what counts, read again as the run goes on.
+    #[tokio::test]
+    async fn a_settings_file_that_changes_during_an_upload_is_obeyed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        testing::put(&root, "Diary/x.md", "a secret");
+        testing::put(&root, "Diary/y.md", "a secret");
+        let file = "settings/map.yaml";
+        testing::put(dir.path(), file, "private: []\n");
+        let flag = dir.path().join(file);
+        let (began, settings) = find_settings(Some(&flag), None).unwrap();
+        for (written, ends) in [(Some("private: [Diary]\n"), true), (None, false)] {
+            testing::put(dir.path(), file, "private: []\n");
+            let backend = run::tests::InMemory::new();
+            let map = run::tests::map_with(&backend, &root, &settings).await;
+            backend.set_upload("Diary/x.md", "wanted");
+            backend.set_upload("Diary/y.md", "wanted");
+            let place = flag.clone();
+            backend.on_put(move |_| match written {
+                Some(text) => std::fs::write(&place, text).unwrap(),
+                None => std::fs::remove_file(&place).unwrap(),
+            });
+            let walk = walk::walk_for_tests(&root, &settings).unwrap();
+            let from = (Some(flag.as_path()), None, &began);
+            let (summary, told) = uploaded(&backend, &root, &walk, from, map).await;
+            assert_eq!(told.is_ok(), ends, "{told:?}");
+            // One was sent before the file on the disk changed, and then none.
+            assert_eq!((summary.sent.files, summary.withheld), (1, u64::from(ends)));
+            assert_eq!(backend.puts.borrow().len(), 1);
+        }
     }
 
     /// Whoever can write the folder can take the settings file away, and "no file"

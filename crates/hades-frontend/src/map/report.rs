@@ -9,10 +9,9 @@
 use std::path::{Path, PathBuf};
 
 use super::diff::Kept;
-use super::open::NotOpened;
-use super::run::{Summary, Walked};
+use super::run::{self, Summary, Walked};
 use super::settings::Settings;
-use super::upload::UploadSummary;
+use super::upload::{NotSent, UploadSummary};
 use super::walk::{Kind, Notice, NoticeKind, Walk, Why};
 
 /// Where the settings came from.
@@ -213,7 +212,8 @@ pub fn folders(settings: &Settings, walk: &Walk, terminal: bool) -> Vec<String> 
     lines
 }
 
-/// The folders that keep their rows, because this run could not read them.
+/// The folders that keep their rows, because this run could not read them, and
+/// whether copies are left on the backend.
 pub fn kept(summary: &Summary) -> Vec<String> {
     let line = |kept: &Kept| {
         format!(
@@ -223,7 +223,12 @@ pub fn kept(summary: &Summary) -> Vec<String> {
             count(kept.rows, "entry")
         )
     };
-    summary.kept_in.iter().map(line).collect()
+    let copies = summary.copies_left.then(|| {
+        let mut text = run::COPIES_LEFT.to_owned();
+        text.replace_range(..1, "T");
+        format!("{text}.")
+    });
+    summary.kept_in.iter().map(line).chain(copies).collect()
 }
 
 /// What a dry run found when it compared the walk with the stored map.
@@ -273,17 +278,20 @@ pub fn uploaded(summary: &UploadSummary) -> Vec<String> {
         ));
         return lines;
     }
-    for (why, path) in &summary.notes {
-        let why = match why {
-            NotOpened::Changed => "it changed while the run went on, and the next run sends it",
-            NotOpened::Unreadable => "it cannot be read",
-            NotOpened::Withheld => continue,
+    for note in &summary.notes {
+        let why = match &note.why {
+            NotSent::Changed => "it changed while the run went on, and the next run sends it",
+            NotSent::Unreadable => "it cannot be read",
+            NotSent::Failed(why) => &format!("the backend did not take it. {}", plain(why)),
         };
-        lines.push(format!("Not sent: {}: {why}.", plain(path)));
+        lines.push(format!("Not sent: {}: {why}.", plain(&note.path)));
     }
-    let more = (summary.changed + summary.unreadable).saturating_sub(summary.notes.len() as u64);
+    let all = summary.changed + summary.unreadable + summary.failed;
+    let more = all.saturating_sub(summary.notes.len() as u64);
     if more > 0 {
-        lines.push(format!("Not sent for the same reasons: {more} more."));
+        lines.push(format!(
+            "Not sent, because they changed, cannot be read or were not taken: {more} more."
+        ));
     }
     if summary.not_here > 0 {
         lines.push(format!(
@@ -359,7 +367,11 @@ mod tests {
             changed: 2,
             not_here: 1,
             withheld: 1,
-            notes: vec![(NotOpened::Changed, "a/x\u{1b}[2J.md".into())],
+            notes: vec![Note {
+                entry: 1,
+                path: "a/x\u{1b}[2J.md".into(),
+                why: NotSent::Changed,
+            }],
             ..UploadSummary::default()
         };
         let lines = uploaded(&summary);
@@ -369,12 +381,21 @@ mod tests {
         assert!(lines[2].contains("1 chosen file that this run did not find"));
         assert!(lines[3].contains("your settings"));
         assert!(uploaded(&UploadSummary::default()).is_empty());
+        summary.failed = 1;
+        summary.notes[0].why = NotSent::Failed("INTERNAL: a text".into());
+        let lines = uploaded(&summary);
+        assert!(
+            lines[0].ends_with("did not take it. INTERNAL: a text."),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains("2 more"), "{lines:?}");
         summary.would_send = Some(super::super::upload::WouldSend { files: 2, bytes: 9 });
         assert!(uploaded(&summary)[0].contains("at most 2 chosen files (9 bytes)"));
     }
 
     use super::super::run::Ops;
     use super::super::testing::put;
+    use super::super::upload::Note;
     use super::super::walk::walk_for_tests;
     use super::*;
 
@@ -399,6 +420,20 @@ mod tests {
         put(root, ".cache/x", "");
         put(root, "notes.txt", "");
         dir
+    }
+
+    #[test]
+    fn copies_that_are_left_are_told() {
+        let mut summary = Summary::default();
+        assert!(kept(&summary).is_empty());
+        summary.copies_left = true;
+        let lines = kept(&summary);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].starts_with("The backend could not remove"),
+            "{lines:?}"
+        );
+        assert!(lines[0].ends_with("at its next start."), "{lines:?}");
     }
 
     #[test]
