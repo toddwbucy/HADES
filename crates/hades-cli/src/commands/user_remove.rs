@@ -12,7 +12,7 @@
 use anyhow::{Context, Result, bail, ensure};
 
 use super::mcp_clients::{ClientsDoc, valid_name};
-use super::user::{Admin, may_be_a_users_account};
+use super::user::{Admin, acts_on_a_user, may_be_a_users_account};
 use super::user_add::refusal;
 use super::user_arango::{
     Grant, Mark, Reach, UserBackend, mark_is_invalid, mark_is_known_unwritten,
@@ -41,6 +41,8 @@ pub(crate) struct RemoveOutcome {
     /// What this command will not touch. The operator checks these by hand.
     pub left_for_the_operator: Vec<Left>,
     pub clients_left: usize,
+    /// The agents of the user, whose entries went with its own (g8).
+    pub agents_removed: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -66,13 +68,10 @@ pub(crate) async fn remove<B: UserBackend>(
     name: &str,
 ) -> Result<RemoveOutcome> {
     let mut removal = Removal::check(admin, name).map_err(|e| refusal(format!("{e:#}")))?;
-    removal.run().await.with_context(|| {
-        format!(
-            "the removal of user '{name}' stopped. Run the same `hades user remove` again to \
-             finish it"
-        )
-    })?;
-    Ok(removal.outcome)
+    match removal.run().await {
+        Ok(()) => Ok(removal.outcome),
+        Err(e) => Err(e.context(removal.stopped())),
+    }
 }
 
 /// One run of `remove`.
@@ -94,6 +93,9 @@ impl<'a, B: UserBackend> Removal<'a, B> {
         let doc = ClientsDoc::load_or_new(&admin.clients_file)?;
         let entry = match doc.entry(name) {
             Some(entry) => {
+                if let Some(why) = acts_on_a_user(entry) {
+                    bail!("{why}. `hades user agent remove {name}` removes the agent");
+                }
                 let account = entry.arango_user.clone().with_context(|| {
                     format!(
                         "client '{name}' has no arango_user, so it is not a user this command \
@@ -139,6 +141,36 @@ impl<'a, B: UserBackend> Removal<'a, B> {
         Ok(())
     }
 
+    /// What to do after an error. A save can fail after its rename, and then a
+    /// second run may find no user. No report follows, so this says what is left.
+    fn stopped(&self) -> String {
+        let (admin, name) = (self.admin, self.name);
+        let gone = ClientsDoc::load_or_new(&admin.clients_file)
+            .is_ok_and(|doc| doc.entry(name).is_none())
+            && matches!(admin.users.record(name), Ok(None));
+        if !gone {
+            return format!(
+                "the removal of user '{name}' stopped. Run the same `hades user remove` again to \
+                 finish it"
+            );
+        }
+        let mut what = format!(
+            "user '{name}' is removed. Restart the daemon: until then it still knows this client"
+        );
+        let outcome = &self.outcome;
+        if !outcome.agents_removed.is_empty() {
+            let agents = outcome.agents_removed.join("', '");
+            what += &format!(". The agents of '{name}' are removed too: '{agents}'");
+        }
+        if let Some(database) = &outcome.database_left {
+            what += &format!(". Database '{database}' stays, without an owner");
+        }
+        for left in outcome.left() {
+            what += &format!(". Left as it is, check it by hand: {left}");
+        }
+        what
+    }
+
     async fn remove_client(&mut self, account: &str, database: Option<&str>) -> Result<()> {
         let admin = self.admin;
         self.outcome.account_deleted = admin.arango.delete_account(account).await?;
@@ -164,8 +196,17 @@ impl<'a, B: UserBackend> Removal<'a, B> {
         admin.users.remove_password(account)?;
         // Before the entry: without it a second run finds no user (g9).
         admin.users.remove_rotation_record(self.name)?;
+        // In the same save as their user: the daemon does not start on an agent
+        // without one, and their tokens must not outlive it (g8).
+        let agents = self.doc.agent_names(self.name);
+        for agent in &agents {
+            admin.users.remove_rotation_record(agent)?;
+            self.doc.remove(agent)?;
+        }
         self.doc.remove(self.name)?;
-        self.doc.save(admin.users.gid())
+        self.outcome.agents_removed = agents;
+        self.doc.save(admin.users.gid())?;
+        Ok(())
     }
 
     async fn clear_setup(&mut self, record: &SetupRecord) -> Result<()> {

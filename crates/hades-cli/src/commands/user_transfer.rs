@@ -9,7 +9,7 @@
 use anyhow::{Context, Result, bail, ensure};
 
 use super::mcp_clients::ClientsDoc;
-use super::user::{Admin, may_be_a_users_account};
+use super::user::{Admin, acts_on_a_user, may_be_a_users_account};
 use super::user_add::{AddRequest, Delivered, add, refusal};
 use super::user_arango::{
     Grant, Mark, SYSTEM, UserBackend, gives_access, grant_differences, mark_is_invalid,
@@ -35,6 +35,11 @@ pub(crate) struct TransferOutcome {
     pub entry_kept: bool,
     /// False when everything already said `to`.
     pub changed: bool,
+    /// The agents of the old owner. They stay its agents, and hold no
+    /// database, as it holds none (g8).
+    pub agents_without_database: Vec<String>,
+    /// The agents of the new owner, whose calls run in the database now (g8).
+    pub agents_with_access: Vec<String>,
 }
 
 /// What the checks found, for the steps.
@@ -49,6 +54,8 @@ struct Plan {
     /// `to` is still to be made, or its setup to be finished.
     make: bool,
     done: bool,
+    agents_of_from: Vec<String>,
+    agents_of_to: Vec<String>,
 }
 
 /// Give the database to `to`, or finish a transfer to it that stopped.
@@ -70,7 +77,8 @@ pub(crate) async fn transfer<B: UserBackend>(
         steps(admin, request, &plan).await.with_context(|| {
             format!(
                 "the transfer of database '{database}' to user '{to}' stopped. Run the same \
-                 `hades user transfer` again to finish it"
+                 `hades user transfer` again to finish it{}",
+                agents_left_behind(admin, request, &plan)
             )
         })?;
     }
@@ -81,7 +89,8 @@ pub(crate) async fn transfer<B: UserBackend>(
     removed.with_context(|| {
         format!(
             "database '{database}' belongs to user '{to}' now, and only the record that it had no \
-             owner is left. Run the same `hades user transfer` again to remove it"
+             owner is left. Run the same `hades user transfer` again to remove it{}",
+            agents_left_behind(admin, request, &plan)
         )
     })?;
     Ok(TransferOutcome {
@@ -89,7 +98,31 @@ pub(crate) async fn transfer<B: UserBackend>(
         made_user: plan.make,
         entry_kept,
         changed: !plan.done,
+        agents_without_database: plan.agents_of_from,
+        agents_with_access: plan.agents_of_to,
     })
+}
+
+/// The agents of the old owner, for the error of a run that stopped after the
+/// clients file gave the database to the new one. The next run finds no old
+/// owner there, so it cannot name them (g8).
+fn agents_left_behind<B: UserBackend>(
+    admin: &Admin<'_, B>,
+    request: &TransferRequest,
+    plan: &Plan,
+) -> String {
+    let moved = ClientsDoc::load(&admin.clients_file).is_ok_and(|doc| {
+        let owner = doc.owner_of(&request.database);
+        owner.is_some_and(|owner| owner.name == request.to)
+    });
+    match &plan.from {
+        Some(from) if moved && !plan.agents_of_from.is_empty() => format!(
+            ". The agents of '{from}' keep their entries and tokens, and hold no database now: \
+             '{}'. `hades user agent remove <agent>` ends one",
+            plan.agents_of_from.join("', '")
+        ),
+        _ => String::new(),
+    }
 }
 
 /// The rules for `--db` and `--to`. A value that breaks one is not repeated: a
@@ -139,6 +172,9 @@ async fn check<B: UserBackend>(admin: &Admin<'_, B>, request: &TransferRequest) 
     let entry = doc.entry(to);
     let to_account = match entry {
         Some(entry) => {
+            if let Some(why) = acts_on_a_user(entry) {
+                bail!(why);
+            }
             if let Some(other) = entry.default_db.as_ref().filter(|db| *db != database) {
                 bail!("user '{to}' already holds database '{other}'");
             }
@@ -255,6 +291,8 @@ async fn check<B: UserBackend>(admin: &Admin<'_, B>, request: &TransferRequest) 
         mark,
         make,
         done,
+        agents_of_from: from.map_or_else(Vec::new, |h| doc.agent_names(&h.name)),
+        agents_of_to: doc.agent_names(to),
     })
 }
 
@@ -1368,6 +1406,7 @@ mod tests {
             token_sha256: "a".repeat(64),
             default_db: None,
             arango_user: Some(account.into()),
+            agent_of: None,
             cert_sha256: None,
             cert_not_after: None,
         };

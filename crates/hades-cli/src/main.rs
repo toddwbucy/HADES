@@ -247,8 +247,8 @@ enum Commands {
         #[arg(long, env = "HADES_MCP_USERS_DIR", requires = "mcp_bind")]
         mcp_users_dir: Option<std::path::PathBuf>,
 
-        /// Refuse to start while any client in the clients file has no
-        /// `arango_user`.
+        /// Refuse to start while any client in the clients file has neither an
+        /// `arango_user` nor an `agent_of`.
         // s34: BoolishValueParser so the environment form is declared: y, yes,
         // t, true, on, 1 or n, no, f, false, off, 0, in any case, and anything
         // else stops startup.
@@ -2028,6 +2028,44 @@ mod user_parse_tests {
                 (password, token, identity)
             );
         }
+    }
+
+    #[test]
+    fn user_agent_add_and_remove_parse() {
+        use clap::error::ErrorKind;
+        use commands::user_agent::AgentCmd;
+        let add = ["agent", "add", "reader", "--of", "laptop"];
+        for (flags, token, identity) in [
+            (["--token-file", "/t"], true, false),
+            (["--identity-dir", "/d"], false, true),
+        ] {
+            let cli = parse_user(&[&add[..], &flags[..]].concat()).unwrap();
+            let Commands::User(UserCmd::Agent(AgentCmd::Add(args))) = cli.command else {
+                panic!("expected user agent add");
+            };
+            assert_eq!((args.name.as_str(), args.of.as_str()), ("reader", "laptop"));
+            assert_eq!(
+                (args.token_file.is_some(), args.identity_dir.is_some()),
+                (token, identity)
+            );
+        }
+        let both = ["--token-file", "/t", "--identity-dir", "/d"];
+        for (more, kind) in [
+            (&[][..], ErrorKind::MissingRequiredArgument),
+            (&both[..], ErrorKind::ArgumentConflict),
+        ] {
+            let refused = parse_user(&[&add[..], more].concat()).err().unwrap();
+            assert_eq!(refused.kind(), kind);
+        }
+        let without_user = parse_user(&["agent", "add", "reader", "--token-file", "/t"]);
+        let kind = without_user.err().unwrap().kind();
+        assert_eq!(kind, ErrorKind::MissingRequiredArgument);
+
+        let cli = parse_user(&["agent", "remove", "reader"]).unwrap();
+        let Commands::User(UserCmd::Agent(AgentCmd::Remove(args))) = cli.command else {
+            panic!("expected user agent remove");
+        };
+        assert_eq!(args.name, "reader");
     }
 
     #[test]

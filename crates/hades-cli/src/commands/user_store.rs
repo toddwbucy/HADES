@@ -754,7 +754,7 @@ fn check_mode(kept: u32, want: u32, path: &Path) -> std::io::Result<()> {
 
 /// Remove the unfinished file `path` after `error`. When that fails too, the
 /// error names the file, because it may hold a secret.
-fn discard(path: &Path, error: anyhow::Error) -> anyhow::Error {
+pub(crate) fn discard(path: &Path, error: anyhow::Error) -> anyhow::Error {
     match std::fs::remove_file(path) {
         Ok(()) => error,
         Err(e) => error.context(format!(
