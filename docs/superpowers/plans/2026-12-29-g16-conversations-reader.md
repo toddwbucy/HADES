@@ -4,7 +4,7 @@
 
 **Goal:** `hades-viewer conversations` puts the talk of Claude Code sessions into the user's own database, without the secrets it recognizes, linked to files and pull requests.
 
-**Architecture:** `hades-frontend` gets a module `conversations`. It reads the `.jsonl` files, keeps the talk, takes out private paths and secrets, cuts the talk into parts, and sends the parts that changed. `hades-core` gets a module `conversations` with two operations. `conversation_put` stores one part as a row in `documents` with chunks and vectors, and its links. `conversation_forget` removes a conversation, or named parts of it. `db_query` gets a filter.
+**Architecture:** `hades-frontend` gets a module `conversations`. It reads the `.jsonl` files, keeps the talk, takes out private paths and secrets, cuts the talk into parts, and sends the parts that changed. `hades-core` gets a module `conversations` with two operations. `conversation_put` stores one part as a row in `documents` with chunks and vectors, and its links. `conversation_forget` removes a conversation, or named parts of it. `db_query` gets a filter on any field that the schema declares.
 
 **Tech Stack:** Rust 1.98.1, edition 2024. ArangoDB 3.12. `regex` (already in the workspace) becomes a dependency of `hades-frontend`. Nothing else is new.
 
@@ -20,12 +20,15 @@
 | --- | --- | --- |
 | A part marked `speaker: helper` can be left out of a search. | Each report of a helper agent is a part of its own, in a second series of numbers. | A mark on a part works only if the part holds nothing else. It also keeps the parts of the talk free of long reports. |
 | An exchange is never cut. | An exchange over 100,000 characters is cut between two messages, and a single message over that at a line end. | One request has 60 seconds, and a part must be embedded in that time. The longest exchange of the session I measured has 63,521 characters of talk, so a cut is rare. |
+| `db_query` gets a filter for the kind. | A filter on any field that the database's schema declares, for conversations and for every other row. | The owner asked for it on 2026-12-29. One project's conversations could not be searched alone otherwise. |
 | `conversation_forget` removes one conversation. | It also takes `parts`, a list of part keys. | When a file becomes private later, single parts have to go, also when the session's file is no longer on the disk. |
 | The settings file names secret files and the sessions folder. | Two new entries in the map's `map.yaml`: `secrets` (a list) and `conversations` (one folder). | One settings file is the promise. A second file could disagree with it. |
 
 ## Decided by the owner
 
 The final reports of helper agents go in, marked as helper reports (hub c-my8t8sbd, 2026-12-29). The approved design still calls this open.
+
+A search can filter by any declared field. The approved design has only the kind.
 
 ## What a session's file holds
 
@@ -120,11 +123,11 @@ pub struct PartBody {
 pub struct ForgetParams { pub conversation: String, pub parts: Option<Vec<String>>, pub dry_run: bool }
 ```
 
-`DaemonCommand::ConversationPut(PutParams)` is `conversation.put` and `ConversationForget(ForgetParams)` is `conversation.forget`. `project` is the folder below the home folder, never an absolute path. `body` has no path at all.
+`DaemonCommand::ConversationPut(PutParams)` is `conversation.put` and `ConversationForget(ForgetParams)` is `conversation.forget`. `project` is the name of the folder that the session was started in, such as `HADES`, and never a path. `body` has no path at all. Two folders of the same name are one project in a filter.
 
 - [ ] **Step 1: Tests first.** `a_put_with_an_unknown_field_is_refused`, `a_part_key_has_one_shape` (accepts `t0001`, `h123456`, refuses `t1`, `x0001`, `t0001/`), `the_debug_form_of_a_put_holds_no_text`, `the_fixtures_parse_as_the_calls`, `both_operations_are_provisioning_and_other`, and in `schema_apply.rs` `home_schema_holds_the_conversation_collections` (five collections, three edge definitions, all three in `home_map`, none in `relation_order`).
 - [ ] **Step 2:** Run `cargo test -p hades-core --lib conversations`. Expected: does not compile, the module is missing.
-- [ ] **Step 3:** Write the schema as in section 4 of the design, the types, and a `check(&PutParams) -> Result<(), HandlerError>` that bounds sizes before any query. Texts of a refusal name the field and repeat no value. Write `Debug` by hand for `PartBody`: sizes only. `fallback_payload` in `service.rs` returns `None` for a put, as for `home.put`. `is_authored` returns false for the three new edge collections.
+- [ ] **Step 3:** Write the schema as in section 4 of the design. In `home.yaml`, `documents` also gets `lookup_fields: [kind, source, project, speaker, branch, started_at]`. The test that compares the code layer with `codebase.yaml` then allows `documents` to declare more there. Write the types, and a `check(&PutParams) -> Result<(), HandlerError>` that bounds sizes before any query. Texts of a refusal name the field and repeat no value. Write `Debug` by hand for `PartBody`: sizes only. `fallback_payload` in `service.rs` returns `None` for a put, as for `home.put`. `is_authored` returns false for the three new edge collections.
 - [ ] **Step 4:** Run the same command and `cargo test -p hades-core --lib schema_apply`. Expected: PASS.
 - [ ] **Step 5:** Commit `feat: shape of the conversation operations`.
 
@@ -210,23 +213,67 @@ pub async fn put(pool: &ArangoPool, config: &HadesConfig, params: PutParams) -> 
 pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, HandlerError>;
 ```
 
-A part's document key is `cv_<conversation>_<part>`. The reply of a put is `{"held": bool, "stored": bool, "chunks": n, "links": n, "not_on_map": n}`. The reply of a forget is `{"conversation", "parts": n, "links": {<collection>: n}, "removed": bool}`. The three fields `kind`, `speaker` and `conversation` stand on the document row and on each chunk row.
+A part's document key is `cv_<conversation>_<part>`. The reply of a put is `{"held": bool, "stored": bool, "chunks": n, "links": n, "not_on_map": n}`. The reply of a forget is `{"conversation", "parts": n, "links": {<collection>: n}, "removed": bool}`. The document row carries `kind`, `source`, `project`, `speaker`, `branch`, `started_at`, `ended_at`, `title`, `conversation` and `part`. A chunk row is reached through its `parent_key` and carries none of them.
 
 - [ ] **Step 1: Tests first** (they run in CI): `a_part_is_a_document_with_chunks_and_links`, `the_same_hash_again_writes_nothing` (compares `_rev` of every row), `a_changed_part_replaces_its_own_rows` (chunks, vectors, edges of the old text are gone), `a_link_to_a_file_that_is_not_mapped_is_counted_and_not_made`, `a_failed_embedding_leaves_the_old_part`, `forget_leaves_no_row` (reads every collection for the conversation key), `forget_of_named_parts_keeps_the_others`, `a_dry_run_changes_nothing`, `an_authored_link_to_a_part_is_counted`, `a_pull_request_without_parts_goes`, `a_file_that_becomes_private_loses_its_conversation_links` (through `home_apply`), `a_home_read_and_home_forget_leave_conversations_alone`.
 - [ ] **Step 2:** Run `cargo test -p hades-core --features test-support --test conversations --no-run`. Expected: does not compile.
 - [ ] **Step 3:** Implement. The embedding comes first and outside the transaction. One transaction then writes the document, chunks, vectors, conversation row and edges, and removes what the old part had. The hash on the document row is written in it, so a killed request leaves either the old part or the new one. `process_text` shares `embed_text` and `store` with `process_inner`, by giving them an `ExtractResult` that holds only text. Two puts to one part at once: the later one gets the database's conflict and the client tries again.
 - [ ] **Step 4:** Same command compiles, and `cargo test --workspace --lib --bins` passes. Commit `feat: store and remove a conversation part`.
 
-### Task 6: MCP tools and the filter of a search
+### Task 6: Filter a search by any declared field
 
-**Files:** Modify `crates/hades-cli/src/commands/mcp_server.rs`, `mcp_protocol_tests.rs`, `crates/hades-core/src/dispatch.rs` (`db_query`), the CLI's `db query` arguments, `docs/daemon-protocol.md`, `docs/model-operation-vocabulary.md`.
+It stands alone: it needs no conversation, and it could be merged first.
 
-**Interfaces, produced:** tools `conversation_put` and `conversation_forget`. `db_query` takes `kind: Option<KindFilter>` with `conversation` and `file`, and `helpers: Option<bool>` (default true). A hit from a conversation carries `kind`, `speaker`, `title`, `conversation`, `part`, `started_at`, `ended_at`.
+**Files:** Modify `crates/hades-core/src/schema_apply.rs`, `crates/hades-core/src/dispatch.rs` (`db_query`, `db_lookup`), `crates/hades-core/src/db/vector_rank.rs`, `crates/hades-cli/src/commands/mcp_server.rs`, the CLI's `db query` arguments, `docs/declarative-schema.md`, `docs/daemon-protocol.md`, `docs/model-operation-vocabulary.md`. Test: `crates/hades-core/tests/search_filter.rs`.
 
-- [ ] **Step 1: Tests first.** In `mcp_protocol_tests.rs`: both tools in the tool list, unknown fields refused, dispatched frames equal to the fixtures. In CI: `a_filter_gives_only_its_kind` (with 200 parts that rank above one file, `kind: file` still gives the file), `without_a_filter_both_come_by_rank`, `helpers_false_leaves_reports_out`, `a_filter_on_the_code_profile_is_refused`, `without_a_filter_the_answer_is_the_same_as_before` (byte for byte on a database without conversations).
+**What a declared field is.** The rule that `db_lookup` has today: the collection has a persistent index that begins with the field, and `lookup_fields` in the schema file makes it. So a new filter needs a line in the schema file and `hades schema apply`, and no new code. A field that holds a list, such as tags, is declared as `tags[*]`. `schema_apply.rs` accepts that one form of array index from now on.
+
+**Interfaces, produced:**
+
+```rust
+pub const MAX_FILTERS: usize = 8;
+pub const MAX_FILTER_VALUES: usize = 50;
+/// `db_query` takes `filter: Option<BTreeMap<String, FilterValue>>`. All of them must hold.
+#[serde(untagged)]
+pub enum FilterValue {
+    Is(Scalar),                                        // "project": "HADES"
+    AnyOf(Vec<Scalar>),                                // "project": ["HADES", "WeaverTools"]
+    Not { not: Scalar },                               // "speaker": {"not": "helper"}
+    Range { from: Option<Scalar>, to: Option<Scalar> } // "started_at": {"from": "2026-12-01"}
+}
+pub enum Scalar { Text(String), Number(serde_json::Number), Flag(bool) }
+/// On the metadata collection of the profile: `documents`, or `codebase_files`.
+pub async fn declared_fields(pool: &ArangoPool, collection: &str) -> Result<Vec<String>, HandlerError>;
+```
+
+`from` is included and `to` is not. A row that lacks the field matches only a `not`. A declared list field matches when the list holds the value.
+
+- [ ] **Step 1: Tests first.** In CI, on rows written by hand:
+  - `one_project_alone`: 200 parts of project A rank above one part of project B, and `project: B` gives that one
+  - `two_filters_must_both_hold`, `any_of_two_values`, `a_not_also_gives_rows_without_the_field`, `a_range_of_dates`, `a_declared_list_field_matches_one_of_its_values`
+  - `a_field_that_a_schema_declares_later_can_be_used_at_once` (a made-up field `mood`, no code names it)
+  - `an_undeclared_field_is_refused_and_the_declared_ones_are_named`
+  - `a_filter_on_the_code_profile_uses_the_fields_of_codebase_files`
+  - `figures_follow_the_filter`
+  - `a_filter_that_matches_nothing_gives_no_result_and_no_error`
+  - `without_a_filter_the_request_and_the_answer_are_as_before`
+
+  Without a database: `a_field_name_is_bound_and_never_written_into_the_query` (a name with a quote, a space, `[*]` or a leading `_` is refused before any query), `limits_of_a_filter`.
+- [ ] **Step 2:** Run `cargo test -p hades-core --features test-support --test search_filter --no-run`. Expected: does not compile.
+- [ ] **Step 3:** Implement. The filter comes first and the ranking after it, never the other way: the rows of the metadata collection that match are found through the declared index, then their vectors through the index on `parent_key` or `file_key`, and those are ranked exactly. The bounds of today's scan hold for them. `ranking_reason` is `filter`. A request with `ranking: index` and a filter is refused with a reason. A database that is bound to a model profile refuses a filter, as it refuses `hybrid`. The reply repeats the filter that was applied in `filter`.
+- [ ] **Step 4:** The description of the tool's argument: "Conditions on declared fields of the collection, such as `{\"project\": \"HADES\"}`. A field is declared by an index in the database's schema, and a refusal names the declared ones." On the command line: `hades db query "..." --filter project=HADES`, repeatable, and `--filter-json` for the other forms. `orient` lists the declared fields of each profile, so a client can see them before it searches.
+- [ ] **Step 5:** Same command compiles, `cargo test --workspace --lib --bins` passes. Commit `feat: filter a search by any declared field`.
+
+### Task 6b: The two MCP tools and what a hit shows
+
+**Files:** Modify `crates/hades-cli/src/commands/mcp_server.rs`, `mcp_protocol_tests.rs`, `crates/hades-core/src/dispatch.rs`, `docs/daemon-protocol.md`, `docs/model-operation-vocabulary.md`.
+
+**Interfaces, produced:** tools `conversation_put` and `conversation_forget`. A hit from a conversation carries `kind`, `speaker`, `project`, `title`, `conversation`, `part`, `started_at`, `ended_at`.
+
+- [ ] **Step 1: Tests first.** Both tools in the tool list, unknown fields refused, dispatched frames equal to the fixtures. In CI: `without_a_filter_both_come_by_rank`, `a_hit_of_a_conversation_shows_its_date`, `only_files_with_a_not` (`kind: {"not": "conversation"}`).
 - [ ] **Step 2:** Run `cargo test -p hades-cli --bins mcp_protocol`. Expected: FAIL, the tools are missing.
-- [ ] **Step 3:** Implement. A filter is applied to the candidates in the query itself, never to a finished list. With a filter the exact scan ranks, because the vector index cannot take a condition on a joined row. `ranking_reason` is then `kind_filter`. The description of `db_query` says: "A hit with `kind: conversation` is a record of what was said on its date." Descriptions of the two tools follow `home_put` and `home_forget`, and say that removal is final.
-- [ ] **Step 4:** Same command. Expected: PASS. Commit `feat: conversation tools and a kind filter in search`.
+- [ ] **Step 3:** Implement. The description of `db_query` says: "A hit with `kind: conversation` is a record of what was said on its date." Descriptions of the two tools follow `home_put` and `home_forget`, and say that removal is final.
+- [ ] **Step 4:** Same command. Expected: PASS. Commit `feat: conversation tools`.
 
 ### Task 7: The command
 
@@ -262,7 +309,7 @@ The commands are those of section 6 of the design. `forget` lists, and removes w
   - a second run sends no body, and no `_rev` changed
   - one more exchange changes one part
   - the part links to the file that was changed, also after the file was renamed and mapped again
-  - `db_query` with `kind: conversation` gives the passage with its date
+  - `db_query` with the filter `project` gives the passage with its date, and the filter for another project does not
   - the second user finds nothing, and the agent's put and forget are refused with `ACCESS_DENIED`
   - `forget --yes` leaves no row, chunk, vector or edge
 - [ ] **Step 2:** Run `cargo test -p hades-cli --no-run`. Expected: it compiles. It runs in CI.
@@ -273,4 +320,5 @@ The commands are those of section 6 of the design. `forget` lists, and removes w
 
 - The time to embed one part of 100,000 characters on the backend's card within the 60 seconds of a request. The first run after the deploy (s50) measures it. If it is too slow, `EXCHANGE_CHARS` goes down. A part that times out is told as failed and is sent again by the next run.
 - Session files of versions other than the three counted. The dry run at the deploy shows how many are refused, before anything is sent.
-- Whether a search with a filter is fast enough by scan on a large database. The evaluation set is run before and after.
+- How fast a filtered search is when the filter matches very many rows. It then ranks them all, as the scan does today. The evaluation set is run before and after.
+- Files have no `project` of their own in this step. A search with `project` gives conversations only. Giving files and code a project needs a rule for a renamed project folder, and that is a step of its own.
