@@ -3092,7 +3092,9 @@ async fn each_missing_or_new_copy_says_why() {
             assert!(home.beside().is_empty());
         };
 
-        let new = image_bytes(image::ImageFormat::Png, 10);
+        // Another size: the map tells an edit by size and time, and two shades of the
+        // test picture have the same number of bytes.
+        let new = [png.as_slice(), b"edited"].concat();
         home.map(vec![
             json!({"op": "change", "key": map_key(10), "node": Home::node(10, &new)}),
         ])
