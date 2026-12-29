@@ -467,6 +467,10 @@ pub struct ToolError {
     pub message: String,
 }
 
+/// The request and the opening of the session have the same limit, and either
+/// can end first. A person reads one sentence for both.
+const NO_ANSWER_IN_TIME: &str = "The endpoint did not answer in time.";
+
 impl ToolError {
     fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
@@ -484,7 +488,7 @@ impl ToolError {
     /// in it could.
     fn http(error: reqwest::Error) -> Self {
         if error.is_timeout() {
-            return Self::transport("The endpoint did not answer in time.");
+            return Self::transport(NO_ANSWER_IN_TIME);
         }
         Self::transport(format!("{:#}", anyhow::Error::new(error.without_url())))
     }
@@ -570,7 +574,7 @@ impl McpClient {
         };
         client.database = tokio::time::timeout(limit, client.open_session())
             .await
-            .map_err(|_| ToolError::transport("the session did not open in time"))??;
+            .map_err(|_| ToolError::transport(NO_ANSWER_IN_TIME))??;
         Ok(client)
     }
 
