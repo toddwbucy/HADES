@@ -1,12 +1,16 @@
 //! One run of the mapper against the backend (g13 step 1): read the stored map,
 //! compare it with the walk, and send the difference in batches.
 
+use std::collections::HashMap;
+
 use anyhow::Context;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::diff::{Kept, diff};
+use super::diff::{Kept, diff, hash_candidates};
+use super::open::{open_entry, open_root};
 use super::settings::Settings;
+use super::upload::hash;
 use super::walk::{Kind, Skipped, Walk};
 use super::wire::{Stored, read_page};
 use crate::mcp_client::{McpClient, ToolError};
@@ -114,6 +118,9 @@ pub struct Summary {
     /// screen and not to stdout.
     #[serde(skip)]
     pub kept_in: Vec<Kept>,
+    /// The files that were read on this computer, to know a file again that is at a
+    /// new place.
+    pub hashed: Hashed,
     /// Whether the backend may still hold copies of files that this run took off the
     /// map. It goes on removing them by itself.
     pub copies_left: bool,
@@ -122,11 +129,19 @@ pub struct Summary {
     /// Whether it may still hold something that it read from such a file. It goes on
     /// removing it by itself.
     pub readings_left: bool,
-    /// Bytes of file content. The map pass opens no file for its content, so
-    /// nothing adds to it. An upload has a count of its own.
+    /// Bytes of file content. The map pass sends none, so nothing adds to it. An
+    /// upload has a count of its own.
     pub content_bytes_sent: u64,
     pub revision: u64,
     pub dry_run: bool,
+}
+
+/// What a run hashed. The hashes stay on this computer.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Hashed {
+    /// In a dry run, which opens no file, how many a real one would open.
+    pub files: u64,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -290,13 +305,20 @@ async fn passes<B: MapBackend>(
     summary: &mut Summary,
 ) -> anyhow::Result<()> {
     let mut conflicts = 0;
+    let mut hashes = HashMap::new();
     loop {
         let Some(stored) = read_map(backend).await? else {
             conflicts += 1;
             anyhow::ensure!(conflicts < MAX_CONFLICTS, NEVER_AT_REST);
             continue;
         };
-        let plan = diff(walk, settings, &stored, &mut new_key)?;
+        let mut plan = diff(walk, settings, &stored, &hashes, &mut new_key)?;
+        let candidates = hash_candidates(walk, &plan, &stored);
+        if asked.dry_run {
+            summary.hashed.files = candidates.len() as u64;
+        } else if hash_all(walk, &candidates, &mut hashes, &mut summary.hashed)? {
+            plan = diff(walk, settings, &stored, &hashes, &mut new_key)?;
+        }
         let present = stored.rows.iter().filter(|row| row.present).count() as u64;
         let mut ops = Ops::default();
         ops.count(&plan.ops);
@@ -350,6 +372,40 @@ async fn passes<B: MapBackend>(
             }
         }
     }
+}
+
+/// Hashes the files that may be known again by their bytes, and says whether there is
+/// a new hash. It reads them on this computer and sends nothing.
+///
+/// One that cannot be opened, or that is not what the walk recorded any more, gets no
+/// hash. It is a new file then.
+fn hash_all(
+    walk: &Walk,
+    candidates: &[usize],
+    hashes: &mut HashMap<usize, String>,
+    hashed: &mut Hashed,
+) -> anyhow::Result<bool> {
+    let left = candidates.iter().filter(|at| !hashes.contains_key(at));
+    let left: Vec<usize> = left.copied().collect();
+    if left.is_empty() {
+        return Ok(false);
+    }
+    let root = open_root(&walk.root)?;
+    let before = hashes.len();
+    for at in left {
+        let Kind::File { size, .. } = walk.entries[at].kind else {
+            continue;
+        };
+        let Ok(mut file) = open_entry(&root, walk, at) else {
+            continue;
+        };
+        if let Ok(Some(hash)) = hash(&mut file, size) {
+            hashes.insert(at, hash);
+            hashed.files += 1;
+            hashed.bytes += size;
+        }
+    }
+    Ok(hashes.len() > before)
 }
 
 const NEVER_AT_REST: &str =
@@ -448,7 +504,7 @@ pub fn new_key() -> String {
 #[cfg(test)]
 pub(super) mod tests {
     use std::cell::RefCell;
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::VecDeque;
     use std::path::Path;
 
     use super::super::model::{BATCH_OPS, Model};
@@ -618,7 +674,8 @@ pub(super) mod tests {
                         "parent": row.parent, "name": row.name, "present": row.present,
                         "dev": row.dev, "ino": row.ino, "btime": row.btime,
                         "closed": row.closed, "repo": row.repo, "size": row.size,
-                        "mtime": row.mtime, "link": row.link,
+                        "mtime": row.mtime, "link": row.link, "state": row.state,
+                        "content_hash": row.content_hash,
                         "first_seen": "2026-12-24T10:11:12.000000000Z",
                     })
                 })
@@ -869,6 +926,135 @@ pub(super) mod tests {
         assert!(summary.dry_run);
     }
 
+    fn sha(text: &str) -> String {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(text);
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// Three files of one size are missing or new, and one of them was read.
+    fn read_and_copied(root: &Path, backend: &InMemory) {
+        let mut model = backend.model.borrow_mut();
+        model.set_read_of("a/paper.md", &sha("the text"));
+        drop(model);
+        std::fs::remove_dir_all(root.join("a")).unwrap();
+        put(root, "b/copy.md", "the text");
+        put(root, "b/other.md", "not this");
+    }
+
+    #[tokio::test]
+    async fn only_candidates_are_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "a/paper.md", "the text");
+        put(root, "long.md", "a longer text");
+        put(root, "same size.md", "8 bytes.");
+        let backend = InMemory::new();
+        map(&backend, root).await;
+        read_and_copied(root, &backend);
+        put(root, "b/new and long.md", "another longer text");
+        let key = backend.model.borrow().key("a/paper.md");
+        // What is opened of these stops nothing, so the count is what tells.
+        let shut = ["long.md", "same size.md", "b/new and long.md"];
+        let _locked = shut.map(|path| Locked::new(root.join(path)));
+
+        let settings = Settings::default();
+        let dry = run(&backend, &walk(root, &settings), &settings, DRY).await;
+        assert_eq!(dry.unwrap().hashed, Hashed { files: 2, bytes: 0 });
+        // Two are of the right size, and one of them has the bytes.
+        let summary = map(&backend, root).await;
+        assert_eq!(
+            summary.hashed,
+            Hashed {
+                files: 2,
+                bytes: 16
+            }
+        );
+        assert_eq!(backend.model.borrow().key("b/copy.md"), key);
+        let ops = summary.sent.ops;
+        assert_eq!((ops.moves, ops.change, ops.back), (1, 1, 0));
+        assert_eq!(map(&backend, root).await.hashed, Hashed::default());
+    }
+
+    #[tokio::test]
+    async fn a_candidate_that_cannot_be_read_is_a_new_file() {
+        if is_superuser() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "a/paper.md", "the text");
+        put(root, "x", "");
+        let backend = InMemory::new();
+        map(&backend, root).await;
+        read_and_copied(root, &backend);
+        let _locked = Locked::new(root.join("b/copy.md"));
+        let summary = map(&backend, root).await;
+        assert_eq!(summary.hashed, Hashed { files: 1, bytes: 8 });
+        assert_eq!((summary.sent.ops.add, summary.sent.ops.moves), (3, 0));
+    }
+
+    #[tokio::test]
+    async fn no_request_holds_the_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "a/paper.md", "the text");
+        let backend = InMemory::new();
+        map(&backend, root).await;
+        read_and_copied(root, &backend);
+        let summary = map(&backend, root).await;
+        assert_eq!(summary.hashed.files, 2);
+        let summary = serde_json::to_value(&summary).unwrap();
+        for body in backend.bodies().iter().chain([&summary]) {
+            let text = body.to_string();
+            for hash in [sha("the text"), sha("not this")] {
+                assert!(!text.contains(&hash), "{text}");
+            }
+        }
+    }
+
+    /// The home folder was copied to another machine, and one file was moved there.
+    #[tokio::test]
+    async fn a_new_machine_keeps_every_key() {
+        let old = tempfile::tempdir().unwrap();
+        let files = [
+            ("Papers/a.md", "one"),
+            ("Papers/old/b.md", "two two"),
+            ("app/main.py", "three"),
+            ("moved.md", "the text"),
+        ];
+        for (path, text) in files {
+            put(old.path(), path, text);
+        }
+        let backend = InMemory::new();
+        map(&backend, old.path()).await;
+        let mut keys = Vec::new();
+        for (path, text) in files {
+            backend.model.borrow_mut().set_read_of(path, &sha(text));
+            keys.push(backend.model.borrow().key(path));
+        }
+        let new = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            put(new.path(), &path.replace("moved", "app/moved"), text);
+        }
+        let settings = Settings::default();
+        let mut walk = walk(new.path(), &settings);
+        for entry in &mut walk.entries {
+            // Only on the way to a file that is hashed has the disk to agree.
+            if entry.name != "app" && entry.name != "moved.md" && entry.parent.is_some() {
+                entry.dev += 1;
+            }
+        }
+        let summary = run(&backend, &walk, &settings, REAL).await.unwrap();
+        let ops = &summary.sent.ops;
+        assert_eq!((ops.add, ops.gone, ops.moves), (0, 0, 1));
+        assert_eq!(summary.hashed.files, 1);
+        for ((path, _), key) in files.iter().zip(keys) {
+            let path = path.replace("moved", "app/moved");
+            assert_eq!(backend.model.borrow().key(&path), key, "{path}");
+        }
+    }
+
     /// The whole of what leaves the machine, field by field.
     #[tokio::test]
     async fn every_request_holds_only_listed_fields() {
@@ -1081,7 +1267,7 @@ pub(super) mod tests {
             "walked": {"folders": 4, "files": 2, "links": 1, "closed": 2},
             "skipped": {"not_utf8": 0, "special": 1, "vanished": 0, "name_too_long": 0},
             "rules": {"left_out": 1, "notices": 1},
-            "stored": 6, "kept": 0, "copies_left": false,
+            "stored": 6, "kept": 0, "hashed": {"files": 0, "bytes": 0}, "copies_left": false,
             "taken_back": {"readings": 0, "links_cut": 0}, "readings_left": false,
             "sent": {"add": 6, "move": 0, "change": 0, "gone": 0, "back": 0,
                      "batches": 1, "bytes": bytes},

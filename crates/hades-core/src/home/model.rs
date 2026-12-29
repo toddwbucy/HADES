@@ -75,8 +75,14 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<Withheld>,
     },
+    /// `parent` and `name` are for a row that comes back at another place, and
+    /// both or neither are there. Without them it returns to its last place.
     Back {
         key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         node: Node,
     },
 }
@@ -271,7 +277,7 @@ mod tests {
             });
         }
         kinds.sort_unstable();
-        assert_eq!(kinds, ["add", "back", "change", "gone", "move"]);
+        assert_eq!(kinds, ["add", "back", "back", "change", "gone", "move"]);
 
         let add = ops.iter().find(|op| op["op"] == "add").unwrap();
         let mut extra = add.clone();

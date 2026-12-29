@@ -382,11 +382,29 @@ The map needs names and metadata only. The command opens these files for their
 content, and no other file of the tree. `map upload` also opens the chosen files that
 the backend does not hold:
 
+- a new file that has the size of a file that the backend has read and that is missing
+  now, as [below](#a-file-at-a-new-place),
 - the settings file and the files of the identity folder,
 - `.hadesignore`, `.ignore` and, in a repository, `.gitignore`, in each open folder,
 - `.git/info/exclude`, which is one file inside a hidden folder,
 - git's configuration and git's global ignore file, also when their folder is private,
   closed or hidden in the map.
+
+### A file at a new place
+
+A file keeps its row, and with it what was read from it and every link to it, when it is
+found again at another place. The run knows a file by its place first, then by the
+numbers that the disk gives it. Those change on a new computer, and when a file was
+copied and the old one deleted. So a run then compares bytes: it opens each new file
+that has exactly the size of a missing one that the backend has read, and makes its
+SHA-256 on this computer. With the same hash it is the same file. Its row moves, and
+nothing is read again.
+
+The hash is not sent. `hashed` in the summary counts these files and their bytes. A dry
+run opens none of them, and counts how many a run would open. An empty file is never
+matched this way, and neither is a file that your settings make private or closed now:
+what was read of it goes, also when there is a copy of it somewhere else. When several
+files have the same bytes, those with the same name belong together first.
 
 ### What you are told
 

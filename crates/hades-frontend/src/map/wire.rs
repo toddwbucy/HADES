@@ -54,9 +54,18 @@ pub struct StoredRow {
     pub mtime: Option<String>,
     #[serde(default)]
     pub link: bool,
+    /// Of a file: `mapped` as long as nothing was read from it.
+    pub state: Option<String>,
+    /// The SHA-256 of the bytes that the endpoint last had of a file.
+    pub content_hash: Option<String>,
 }
 
 impl StoredRow {
+    /// Whether the endpoint has read the content of this file.
+    pub fn is_read(&self) -> bool {
+        self.kind == RowKind::File && self.state.as_deref().is_some_and(|state| state != "mapped")
+    }
+
     /// Whether the row holds what the walk saw of `entry`.
     pub fn is_as(&self, entry: &Entry) -> bool {
         let same = self.dev == entry.dev.to_string()
@@ -204,8 +213,15 @@ pub fn gone_op(key: &str, reason: Option<&str>) -> Value {
     }
 }
 
-pub fn back_op(key: &str, entry: &Entry) -> Value {
-    json!({"op": "back", "key": key, "node": node(entry)})
+/// `place` is the folder's key and the name, for a row that comes back at another
+/// place than its last one (g13 step 3).
+pub fn back_op(key: &str, place: Option<(&str, &str)>, entry: &Entry) -> Value {
+    match place {
+        Some((parent, name)) => {
+            json!({"op": "back", "key": key, "parent": parent, "name": name, "node": node(entry)})
+        }
+        None => json!({"op": "back", "key": key, "node": node(entry)}),
+    }
 }
 
 #[cfg(test)]
@@ -261,6 +277,17 @@ mod tests {
                 link: true,
             },
         );
+        let returned = entry(
+            "report.md",
+            1835120,
+            None,
+            Kind::File {
+                size: 4096,
+                mtime: "2026-12-24T10:11:12.123456789Z".into(),
+                link: false,
+            },
+        );
+        let place = ("3f8a1c5e9b2d4760a1c3e5f7092b4d68", "report.md");
         let ops = json!([
             add_op("3f8a1c5e9b2d4760a1c3e5f7092b4d68", ROOT_KEY, &folder),
             move_op(
@@ -270,7 +297,8 @@ mod tests {
             ),
             change_op("5c0e7a21d9f64b8a93c1e4d6a8b02f75", &edited),
             gone_op("e91b4d7a06c352f8b4a9d1c70e8f2a36", None),
-            back_op("0a6f3b8c2e1d49f5a7c4b9e8d2f10563", &link),
+            back_op("0a6f3b8c2e1d49f5a7c4b9e8d2f10563", None, &link),
+            back_op("d4c81f60a7e24b39856f1b0c3ea9d752", Some(place), &returned),
         ]);
         assert_eq!(ops, call["ops"]);
     }

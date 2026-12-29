@@ -630,7 +630,7 @@ async fn home_apply_reaches_the_dispatcher_with_the_fixture_ops() {
         "../../../hades-core/testdata/home/apply_call.json"
     ))
     .unwrap();
-    assert_eq!(batch["ops"].as_array().unwrap().len(), 5);
+    assert_eq!(batch["ops"].as_array().unwrap().len(), 6);
     let expected = json!({"command": "home.apply", "params": batch});
     assert_eq!(
         dispatched_frame("home_apply", batch.clone()).await,

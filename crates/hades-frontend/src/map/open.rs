@@ -47,6 +47,14 @@ fn open_flags() -> OFlags {
     OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
+const ROOT_UNREAD: &str = "the mapped folder cannot be read";
+
+/// The mapped folder, for [`open_entry`]. `root` is its real path.
+pub(crate) fn open_root(root: &Path) -> anyhow::Result<OwnedFd> {
+    let flags = open_flags() | OFlags::DIRECTORY;
+    openat(CWD, root, flags, Mode::empty()).context(ROOT_UNREAD)
+}
+
 /// Open the file that the walk recorded, and no other.
 ///
 /// It goes down from the open root one name at a time and takes no link, so
@@ -138,11 +146,9 @@ impl<'a> Gate<'a> {
         walk: &'a Walk,
         settings: &'a dyn Fn() -> anyhow::Result<Settings>,
     ) -> anyhow::Result<Self> {
-        let unread = "the mapped folder cannot be read";
         // As in the walk: a link at the root itself is followed.
-        let root = root.canonicalize().context(unread)?;
-        let flags = open_flags() | OFlags::DIRECTORY;
-        let folder = openat(CWD, &root, flags, Mode::empty()).context(unread)?;
+        let root = root.canonicalize().context(ROOT_UNREAD)?;
+        let folder = open_root(&root)?;
         Ok(Self {
             root,
             folder,

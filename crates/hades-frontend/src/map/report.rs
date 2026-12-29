@@ -267,6 +267,13 @@ pub fn compared(summary: &Summary) -> Vec<String> {
     ] {
         lines.push(format!("  {number:>7} {word:<8}  {what}"));
     }
+    if summary.hashed.files > 0 {
+        lines.push(format!(
+            "A run would first open {} here, new and of the size of a missing one that the \
+             backend has read. One with the same bytes is moved or returned, and not new and gone.",
+            count(summary.hashed.files, "file")
+        ));
+    }
     if summary.would_stop == Some(true) {
         lines.push(format!(
             "A real run would stop here and send nothing, because it would {}.",

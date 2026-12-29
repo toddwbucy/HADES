@@ -881,14 +881,22 @@ impl Map {
                 });
                 self.put(key, row);
             }
-            Op::Back { node, .. } => {
+            Op::Back {
+                parent, name, node, ..
+            } => {
+                let place = back_place(parent.as_deref(), name.as_deref())?;
                 check_node(node)?;
                 let old = self.row(key)?;
                 check_kind(key, old, node)?;
                 if old.present() {
-                    return Ok(false);
+                    return match place {
+                        Some((parent, name)) if !old.is_at(parent, name) => {
+                            Err(format!("key {key} is present at another place"))
+                        }
+                        _ => Ok(false),
+                    };
                 }
-                let (parent, name) = (old.text("parent"), old.text("name"));
+                let (parent, name) = place.unwrap_or((old.text("parent"), old.text("name")));
                 self.check_new_place(key, parent, name)?;
                 let mut row = old.clone();
                 row.set_place(parent, name);
@@ -921,6 +929,21 @@ fn check_name(name: &str) -> Result<(), String> {
     name_refusal(name).map_or(Ok(()), |text| Err(text.into()))
 }
 
+/// The place that a `back` names, if it names one.
+fn back_place<'a>(
+    parent: Option<&'a str>,
+    name: Option<&'a str>,
+) -> Result<Option<(&'a str, &'a str)>, String> {
+    match (parent, name) {
+        (Some(parent), Some(name)) => {
+            check_name(name)?;
+            Ok(Some((parent, name)))
+        }
+        (None, None) => Ok(None),
+        _ => Err("a back holds both parent and name, or neither".into()),
+    }
+}
+
 fn check_kind(key: &str, row: &Row, node: &Node) -> Result<(), String> {
     if row.kind == Kind::of(node) {
         Ok(())
@@ -949,6 +972,15 @@ fn node_texts(node: &Node) -> ([&String; 2], [Option<&String>; 2], Option<&Strin
     }
 }
 
+/// The parent and the name that an op names itself.
+fn place_texts(op: &Op) -> (Option<&str>, Option<&str>) {
+    match op {
+        Op::Add { parent, name, .. } | Op::Move { parent, name, .. } => (Some(parent), Some(name)),
+        Op::Back { parent, name, .. } => (parent.as_deref(), name.as_deref()),
+        Op::Change { .. } | Op::Gone { .. } => (None, None),
+    }
+}
+
 /// Refuse a text that is longer than any value a row can hold.
 ///
 /// The rules of an op are checked in [`Map::step`], after the reads. By then the
@@ -959,16 +991,15 @@ fn check_lengths(op: &Op) -> Result<(), String> {
     if op_key(op).len() > KEY_BYTES {
         return Err(KEY_TEXT.into());
     }
-    if let Op::Add { parent, name, .. } | Op::Move { parent, name, .. } = op {
-        // Not the refusal of an unknown parent, which names it.
-        if parent.len() > KEY_BYTES {
-            return Err(format!(
-                "the key of a parent holds at most {KEY_BYTES} bytes"
-            ));
-        }
-        if name.len() > MAX_NAME_BYTES {
-            check_name(name)?;
-        }
+    let (parent, name) = place_texts(op);
+    // Not the refusal of an unknown parent, which names it.
+    if parent.is_some_and(|parent| parent.len() > KEY_BYTES) {
+        return Err(format!(
+            "the key of a parent holds at most {KEY_BYTES} bytes"
+        ));
+    }
+    if let Some(name) = name.filter(|name| name.len() > MAX_NAME_BYTES) {
+        check_name(name)?;
     }
     let (Op::Add { node, .. } | Op::Change { node, .. } | Op::Back { node, .. }) = op else {
         return Ok(());
@@ -1067,9 +1098,7 @@ fn named_keys(ops: &[Op]) -> BTreeSet<String> {
     let mut keys = BTreeSet::from([ROOT_KEY]);
     for op in ops {
         keys.insert(op_key(op));
-        if let Op::Add { parent, .. } | Op::Move { parent, .. } = op {
-            keys.insert(parent);
-        }
+        keys.extend(place_texts(op).0);
     }
     // Text that is no key names no row. Its op is refused in its turn.
     keys.retain(|key| *key == ROOT_KEY || valid_key(key));
@@ -1078,12 +1107,12 @@ fn named_keys(ops: &[Op]) -> BTreeSet<String> {
 
 /// The keys of the second read: the parents that only a stored row names.
 ///
-/// A `back` names no parent. It returns the row to its last place, so the folder
+/// A `back` that names no parent returns the row to its last place, so the folder
 /// there is checked like any other parent, and [`Map::check_place`] takes a row
 /// that was not read for one that is not in the map.
 fn unread_parents(ops: &[Op], stored: &HashMap<String, Row>) -> BTreeSet<String> {
     ops.iter()
-        .filter(|op| matches!(op, Op::Back { .. }))
+        .filter(|op| matches!(op, Op::Back { parent: None, .. }))
         .filter_map(|op| stored.get(op_key(op))?.parent())
         .filter(|parent| !stored.contains_key(*parent))
         .map(String::from)
@@ -1127,10 +1156,12 @@ async fn read_around(
     let mut places = BTreeSet::new();
     let mut closing = BTreeSet::new();
     for op in ops {
+        if let (Some(parent), Some(name)) = place_texts(op) {
+            places.insert(entry_of(parent, name));
+            continue;
+        }
         match op {
-            Op::Add { parent, name, .. } | Op::Move { parent, name, .. } => {
-                places.insert(entry_of(parent, name));
-            }
+            Op::Add { .. } | Op::Move { .. } => {}
             Op::Change { key, node } => {
                 if is_folder(key) && matches!(node, Node::Folder { closed, .. } if closed.is_some())
                 {
@@ -1478,6 +1509,16 @@ mod tests {
         }
     }
 
+    /// A `back`, at its last place when none is given.
+    fn back_to(n: u32, place: Option<(&str, &str)>, node: Node) -> Op {
+        Op::Back {
+            key: key(n),
+            parent: place.map(|(parent, _)| parent.into()),
+            name: place.map(|(_, name)| name.into()),
+            node,
+        }
+    }
+
     fn withheld(n: u32) -> Op {
         Op::Gone {
             key: key(n),
@@ -1659,10 +1700,7 @@ mod tests {
 
         let read = |n| change(n, folder(None));
         let into = |n, parent: u32| move_to(n, &key(parent), "x");
-        let back = Op::Back {
-            key: key(500),
-            node: folder(None),
-        };
+        let back = back_to(500, None, folder(None));
         let itself = || Some(Err("a folder cannot move into itself".to_string()));
         for (ops, refusal) in [
             (vec![into(1, 1)], itself()),
@@ -1751,10 +1789,13 @@ mod tests {
                 5 => change(30_000 + n, file(2)),
                 6 => gone(30_000 + n),
                 7 => gone(self.below(3) * 10_000 + n),
-                _ => Op::Back {
-                    key: key(40_000 + self.below(2) * 10_000 + n),
-                    node: file(3),
-                },
+                _ => {
+                    let row = 40_000 + self.below(2) * 10_000 + n;
+                    let elsewhere = self.below(2) == 0;
+                    let parent = elsewhere.then(|| folder_at(self));
+                    let place = parent.as_deref().map(|parent| (parent, name.as_str()));
+                    back_to(row, place, file(3))
+                }
             }
         }
     }
@@ -1767,7 +1808,7 @@ mod tests {
         let mut mixed = Mixed(2_026);
         let (mut applied, mut rings, mut too_deep) = (0, 0, 0);
         // The second tree has parents on both sides of the bound.
-        for (depth, batches, size) in [(70, 1_500, 12), (4_096, 5, 60)] {
+        for (depth, batches, size) in [(70, 1_500, 12), (4_096, 10, 60)] {
             let store = sound_tree(depth);
             for batch in 0..batches {
                 let ops: Vec<Op> = (0..size).map(|i| mixed.op(depth, 90_000 + i)).collect();
@@ -1843,7 +1884,7 @@ mod tests {
     #[test]
     fn a_back_alone_in_a_batch_finds_the_folder_it_returns_to() {
         let store = deep_store();
-        let back = |n, node| Op::Back { key: key(n), node };
+        let back = |n, node| back_to(n, None, node);
         assert_eq!(
             step_on_what_is_read(&store, &[back(3, file(1))]),
             [Ok(true)]
@@ -1860,6 +1901,63 @@ mod tests {
                 key(5)
             ))]
         );
+    }
+
+    /// A file with a reading that the front end knows again at a new place, by the hash
+    /// of its bytes (g13 step 3).
+    #[test]
+    fn back_to_another_place_checks_that_place() {
+        let store = deep_store();
+        let (sub, old) = (key(2), key(5));
+        let back = |parent: &str, name: &str| back_to(3, Some((parent, name)), file(1));
+        for (op, refusal) in [
+            (back(&sub, "b.md"), "is already in folder"),
+            (back(&old, "read.md"), "is not an open folder in the map"),
+            (
+                back(&key(77), "read.md"),
+                "is not an open folder in the map",
+            ),
+            (back(&sub, "a/b"), "name"),
+        ] {
+            let mut whole = Map::default();
+            for (key, row) in &store.rows {
+                whole.put(key, Some(row.clone()));
+            }
+            let told = whole.step(&op, LATER).unwrap_err();
+            assert!(told.contains(refusal), "{op:?}: {told}");
+        }
+        // The folder at its last place is not asked for.
+        let elsewhere = back_to(6, Some((ROOT_KEY, "new.md")), file(1));
+        assert_eq!(step_on_what_is_read(&store, &[elsewhere]), [Ok(true)]);
+
+        let mut store = store;
+        assert_eq!(store.step(&back(ROOT_KEY, "new.md"), NOW), Ok(true));
+        let row = &store.rows[&key(3)];
+        assert!(row.is_at(ROOT_KEY, "new.md") && row.present());
+        assert_eq!(row.text("entry"), entry_of(ROOT_KEY, "new.md"));
+        // The same op again has nothing to do, and one for another place is no move.
+        assert_eq!(store.step(&back(ROOT_KEY, "new.md"), NOW), Ok(false));
+        let other = store.step(&back(ROOT_KEY, "other.md"), NOW).unwrap_err();
+        assert!(other.contains("present at another place"), "{other}");
+    }
+
+    #[test]
+    fn back_with_only_a_name_is_refused() {
+        let mut store = deep_store();
+        for (parent, name) in [(None, Some("x.md")), (Some(key(2)), None)] {
+            let op = Op::Back {
+                key: key(3),
+                parent,
+                name: name.map(String::from),
+                node: file(1),
+            };
+            let told = store.step(&op, NOW).unwrap_err();
+            assert_eq!(told, "a back holds both parent and name, or neither");
+        }
+        let long = back_to(3, Some((ROOT_KEY, &"x".repeat(256))), file(1));
+        assert!(check_lengths(&long).is_err());
+        let long = back_to(3, Some((&"a".repeat(33), "x")), file(1));
+        assert!(check_lengths(&long).is_err());
     }
 
     #[test]
@@ -1924,10 +2022,7 @@ mod tests {
             row.set("parent", json!(key(parent)));
             row.fields.remove("entry");
         }
-        let back = |n| Op::Back {
-            key: key(n),
-            node: file(1),
-        };
+        let back = |n| back_to(n, None, file(1));
         put_folder(&mut store, 6_000, ROOT_KEY);
         for op in [
             add(9_000, &key(4_096), "x", folder(None)),
@@ -2619,7 +2714,7 @@ mod tests {
         assert_eq!(row.text("gone_at"), LATER);
         assert!(!row.fields.contains_key("entry"));
         // The file cannot be back before the folder it is in.
-        let back = |n, node| Op::Back { key: key(n), node };
+        let back = |n, node| back_to(n, None, node);
         assert_eq!(
             map.step(&back(2, file(1)), LATER),
             Err(format!(

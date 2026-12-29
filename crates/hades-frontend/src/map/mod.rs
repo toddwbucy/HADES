@@ -2,10 +2,10 @@
 //! user's home folder into map entries, and sends the files that the person chose
 //! (g13 step 2).
 //!
-//! A map pass sends names, sizes, times, device and inode numbers. It opens no
-//! file for its content but the ignore files, the settings file and git's
-//! configuration files, because those decide what leaves the machine. Only
-//! `upload.rs` sends what is in a file, and only through the gate of `open.rs`.
+//! A map pass sends names, sizes, times, device and inode numbers. For its content it
+//! opens the ignore files, the settings file and git's configuration files, because
+//! those decide what leaves the machine, and a new file of the size of one that was
+//! read and is missing, to compare their hashes here (g13 step 3). Only `upload.rs` sends what is in a file, and only through the gate of `open.rs`.
 
 mod choose;
 mod diff;

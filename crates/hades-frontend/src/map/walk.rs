@@ -80,6 +80,9 @@ impl Skipped {
 
 #[derive(Debug)]
 pub struct Walk {
+    /// The walked folder. It stays on this machine: a file of the walk is found
+    /// again from here, and no request holds a path.
+    pub(super) root: PathBuf,
     /// The root is first, and a parent comes before what it holds. The entries
     /// of one folder are in the order of their names' bytes.
     pub entries: Vec<Entry>,
@@ -367,6 +370,7 @@ fn walk_through(
          made. Start it again"
     );
     Ok(Walk {
+        root: walker.root,
         entries,
         skipped,
         rules_left_out: told.rules_left_out,

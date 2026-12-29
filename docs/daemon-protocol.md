@@ -1198,7 +1198,7 @@ A `caller` in `params` is a field that is not listed, so it is refused.
 | `move`   | `key`, `parent`, `name` | Gives a present row another folder, another name or both. The key stays, and what is below a folder moves with it. The place it already has changes nothing |
 | `change` | `key`, `node` | Replaces what was seen of a present row. The values it already has change nothing |
 | `gone`   | `key`, `reason` | Takes a row off the map or marks it gone, as below. An unknown key, and a row that is gone already, change nothing. `reason` can be left out. It is `private` or `closed` when the user's own settings take the row off, and then the row and all that was read from it go |
-| `back`   | `key`, `node` | Returns a gone row to its last place. A present row changes nothing |
+| `back`   | `key`, `node`, `parent`, `name` | Returns a gone row to the place that `parent` and `name` give. Both can be left out, and then it returns to its last place. The key stays, and with it what was read from the file. A present row at that place changes nothing |
 
 `key` is 32 characters of `0-9` and `a-f`, chosen by the client. `parent` is a
 folder's key, or `root` for the home folder.
@@ -1305,16 +1305,18 @@ checked:
 | Ops | `{reason}` |
 |-----|------------|
 | all | `the key is not 32 lowercase hex characters` |
-| `add`, `move` | `a name is 1 to 255 bytes, is not '.' or '..', and holds no slash and no null byte` |
+| `add`, `move`, `back` | `a name is 1 to 255 bytes, is not '.' or '..', and holds no slash and no null byte` |
 | `add`, `change`, `back` | `dev and ino are 1 to 20 digits` |
 | `add`, `change`, `back` | `a time has the shape 2026-12-24T10:11:12.123456789Z` |
 | `add`, `change`, `back` | `closed is one of hidden, skip_dir, ignored, other_filesystem, unreadable, settings` |
 | `add` | `key {key} is already in the map at another place`, also for a key held there as the other kind |
-| `add`, `move` | `the key of a parent holds at most 32 bytes` |
+| `add`, `move`, `back` | `the key of a parent holds at most 32 bytes` |
 | `add`, `move`, `back` | `parent {parent} is not an open folder in the map` |
 | `add`, `move`, `back` | `parent {parent} does not reach the home folder within 4096 folders` |
 | `add`, `move`, `back` | `'{name}' is already in folder {parent} as {other}` |
 | `move`, `change`, `back` | `key {key} is not in the map` |
+| `back` | `a back holds both parent and name, or neither` |
+| `back` | `key {key} is present at another place` |
 | `move`, `change` | `key {key} is gone from the home folder` |
 | `move` | `a folder cannot move into itself` |
 | `change`, `back` | `key {key} is a folder` or `key {key} is a file`, when `node` is the other kind |

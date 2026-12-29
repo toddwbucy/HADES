@@ -32,6 +32,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   them with `dry_run`. The second removes what was read from files that are gone or not
   chosen, 50 at a time, and first says what hangs on them. Both need the user's own
   login: an agent of the user is refused, a dry run too.
+- `hades-viewer map` knows a file again by its bytes (g13 step 3). A new file of the size
+  of a missing one that the backend has read is hashed on the user's machine. With the
+  same hash it keeps its row, its reading and its links, on a new computer too. The hash
+  is not sent, and the summary counts such files in `hashed`. `back` in `home.apply` has
+  the optional fields `parent` and `name`, for a file that returns at another place.
 - A search hit and a figure that were read from the home map say where their file is
   now: `home_file` and `source_rel`, with `places_state` for the whole reply (g13 step
   3). `db_figure` makes such a picture from the kept copy in the user's own folder.

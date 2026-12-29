@@ -26,6 +26,11 @@ pub struct Plan {
     /// How many of the rows that go are listed as private in the settings now,
     /// or are inside a folder that is private or closed there.
     pub by_settings: u64,
+    /// The files of the walk that got a new key.
+    new_files: Vec<usize>,
+    /// The rows of files that were read and that nothing in the walk is, as far as
+    /// place and identity tell. Another file may be one of them by its bytes.
+    missing: Vec<usize>,
     /// How many ops take off a row that was gone already: a file that was read keeps
     /// its row, and the settings make its place private or closed now (g13 step 3).
     pub gone_before: u64,
@@ -87,9 +92,9 @@ fn stored_identity(row: &StoredRow) -> Option<Identity<'_>> {
 enum Match {
     /// The row at the same place.
     Same(usize),
-    /// A gone row whose last place this is.
+    /// A gone row: its last place is this one, or it has the same bytes.
     Back(usize),
-    /// A row from another place.
+    /// A present row from another place.
     Moved(usize),
     New,
 }
@@ -242,12 +247,82 @@ impl<'a> Rows<'a> {
     }
 }
 
-/// The ops that take `stored` to `walk`. The same two always give the same
+/// The files that are worth hashing before the comparison is made again: a walked
+/// file that has no row yet, of the size of a missing file that was read. A file of
+/// any other size cannot have its bytes, so it is not opened (g13 step 3).
+pub(crate) fn hash_candidates(walk: &Walk, plan: &Plan, stored: &Stored) -> Vec<usize> {
+    let sizes: HashSet<u64> = plan
+        .missing
+        .iter()
+        .filter_map(|row| stored.rows[*row].size)
+        .collect();
+    let of_size = |at: &usize| match walk.entries[*at].kind {
+        // Empty files are all alike, and a link is not followed.
+        Kind::File { size, link, .. } => size > 0 && !link && sizes.contains(&size),
+        Kind::Folder { .. } => false,
+    };
+    plan.new_files.iter().copied().filter(of_size).collect()
+}
+
+/// Gives a missing file that was read to a walked file without a row that has the
+/// same bytes: rule 3 of the design, after place and identity. That is how a file
+/// keeps its key on a new machine, or when it was copied and the old one deleted.
+///
+/// Of several with one hash those of the same name belong together first. The rest
+/// follow in the byte order of key and of name.
+fn match_by_hash(
+    entries: &[Entry],
+    hashes: &HashMap<usize, String>,
+    rows: &mut Rows<'_>,
+    missing: &[usize],
+    matches: &mut [Match],
+) -> bool {
+    let mut held: HashMap<&str, Vec<usize>> = HashMap::new();
+    for &row in missing {
+        if let Some(hash) = &rows.rows[row].content_hash {
+            held.entry(hash).or_default().push(row);
+        }
+    }
+    for held in held.values_mut() {
+        held.sort_unstable_by(|a, b| rows.rows[*a].key.cmp(&rows.rows[*b].key));
+    }
+    let mut files: Vec<(usize, &str)> = hashes
+        .iter()
+        .filter(|(at, _)| matches[**at] == Match::New)
+        .map(|(at, hash)| (*at, hash.as_str()))
+        .collect();
+    files.sort_unstable_by_key(|(at, _)| (entries[*at].name.as_bytes(), *at));
+    let mut any = false;
+    for same_name in [true, false] {
+        for &(at, hash) in &files {
+            let Some(held) = held.get_mut(hash).filter(|_| matches[at] == Match::New) else {
+                continue;
+            };
+            let fits = |row: &usize| !same_name || rows.rows[*row].name == entries[at].name;
+            let Some(row) = held.iter().position(fits).map(|found| held.remove(found)) else {
+                continue;
+            };
+            matches[at] = match rows.rows[row].present {
+                true => Match::Moved(row),
+                false => Match::Back(row),
+            };
+            rows.take(matches[at]);
+            any = true;
+        }
+    }
+    any
+}
+
+/// The ops that take `stored` to `walk`. The same input always gives the same
 /// ops, but for the keys that `new_key` draws.
+///
+/// `hashes` holds the SHA-256 of files of the walk, by their index. It is empty for
+/// the first comparison, which says which files to hash ([`hash_candidates`]).
 pub fn diff(
     walk: &Walk,
     settings: &Settings,
     stored: &Stored,
+    hashes: &HashMap<usize, String>,
     new_key: &mut dyn FnMut() -> String,
 ) -> Result<Plan, WalkChanged> {
     let entries = &walk.entries;
@@ -322,11 +397,45 @@ pub fn diff(
             return Err(WalkChanged::WentAway(place));
         }
     }
-    let judged = judge(walk, settings, &rows, &matches);
+    let mut judged = judge(walk, settings, &rows, &matches);
+    let mut missing = missing(&rows, &judged);
+    if match_by_hash(entries, hashes, &mut rows, &missing, &mut matches) {
+        for (at, found) in matches.iter().enumerate() {
+            if let Match::Moved(row) | Match::Back(row) = found {
+                keys[at].clone_from(&stored.rows[*row].key);
+            }
+        }
+        missing.retain(|row| !rows.matched[*row]);
+        judged = judge(walk, settings, &rows, &matches);
+    }
     let mut plan = order(entries, stored, &rows, &matches, &keys, &depths, &judged);
     plan.kept = judged.kept_in;
     plan.by_settings = judged.by_settings;
+    plan.missing = missing;
+    plan.new_files = (0..entries.len())
+        .filter(|at| matches[*at] == Match::New && matches!(entries[*at].kind, Kind::File { .. }))
+        .collect();
     Ok(plan)
+}
+
+/// The rows of files that were read, and that the walk met neither at their place
+/// nor by their identity.
+///
+/// Not among them: a file in a folder that could not be read, because it is likely
+/// still there, and one that the settings keep private or closed now, because what
+/// was read of it has to go whatever has the same bytes elsewhere. And, as for
+/// [`Rows::moved`], one whose folder leaves the map before the files are settled.
+fn missing(rows: &Rows<'_>, judged: &Judged) -> Vec<usize> {
+    let is_missing = |at: &usize| {
+        let row = &rows.rows[*at];
+        !rows.matched[*at]
+            && row.is_read()
+            && row.content_hash.is_some()
+            && !judged.kept.contains(at)
+            && !judged.withheld.contains_key(at)
+            && !rows.below_replaced(*at)
+    };
+    (0..rows.rows.len()).filter(is_missing).collect()
 }
 
 /// The path of an entry below the mapped folder.
@@ -585,8 +694,11 @@ fn order(
                     added += 1;
                     continue;
                 }
-                Match::Back(_) => {
-                    ops.push(back_op(key, entry));
+                Match::Back(row) => {
+                    let row = &stored.rows[row];
+                    let stays = row.parent == parent && row.name == entry.name;
+                    let place = (!stays).then_some((parent, entry.name.as_str()));
+                    ops.push(back_op(key, place, entry));
                     added += 1;
                     continue;
                 }
@@ -625,12 +737,16 @@ fn order(
         present_after: (before + gone_before - left.len() + added) as u64,
         kept: Vec::new(),
         by_settings: 0,
+        new_files: Vec::new(),
+        missing: Vec::new(),
         gone_before: gone_before as u64,
     }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
+    use serde_json::json;
+
     use super::super::model::Model;
     use super::super::settings::Marked;
     use super::super::walk::Skipped;
@@ -638,6 +754,7 @@ pub(super) mod tests {
 
     pub fn walk_of(entries: Vec<Entry>) -> Walk {
         Walk {
+            root: std::path::PathBuf::new(),
             entries,
             skipped: Skipped::default(),
             rules_left_out: 0,
@@ -646,6 +763,37 @@ pub(super) mod tests {
             went_away: Vec::new(),
             marked: Marked::default(),
         }
+    }
+
+    /// The comparison without any hash, as most of these tests want it.
+    fn diff(
+        walk: &Walk,
+        settings: &Settings,
+        stored: &Stored,
+        new_key: &mut dyn FnMut() -> String,
+    ) -> Result<Plan, WalkChanged> {
+        super::diff(walk, settings, stored, &HashMap::new(), new_key)
+    }
+
+    /// The bytes of a file, as its hash. Here they follow from the inode, so a test
+    /// says which files are alike.
+    pub fn hash_of(ino: u64) -> String {
+        format!("bytes {}", ino % 100)
+    }
+
+    /// Both comparisons, as a run makes them.
+    fn diff_hashed(
+        walk: &Walk,
+        settings: &Settings,
+        stored: &Stored,
+        new_key: &mut dyn FnMut() -> String,
+    ) -> Result<Plan, WalkChanged> {
+        let first = diff(walk, settings, stored, new_key)?;
+        let hashes = hash_candidates(walk, &first, stored)
+            .into_iter()
+            .map(|at| (at, hash_of(walk.entries[at].ino)))
+            .collect();
+        super::diff(walk, settings, stored, &hashes, new_key)
     }
 
     fn none() -> Settings {
@@ -753,7 +901,7 @@ pub(super) mod tests {
     /// leave a map that the rules accept. Checks what the whole plan promises.
     fn run(model: &mut Model, tree: &Tree, from: u128) -> Vec<Value> {
         let walk = tree.walk();
-        let plan = diff(&walk, &none(), &model.stored(), &mut keys_from(from)).unwrap();
+        let plan = diff_hashed(&walk, &none(), &model.stored(), &mut keys_from(from)).unwrap();
         for op in &plan.ops {
             let changed = model.apply(op).unwrap_or_else(|why| {
                 panic!("{op} was refused: {why}\nin {:#?}", plan.ops);
@@ -763,7 +911,7 @@ pub(super) mod tests {
         assert_eq!(model.present() as u64, plan.present_after);
         assert_eq!(plan.present_after, walk.entries.len() as u64 - 1);
         assert_eq!(model.paths(), paths(tree));
-        let again = diff(&walk, &none(), &model.stored(), &mut keys_from(1 << 100)).unwrap();
+        let again = diff_hashed(&walk, &none(), &model.stored(), &mut keys_from(1 << 100)).unwrap();
         assert!(again.ops.is_empty(), "a second run sends {:#?}", again.ops);
         plan.ops
     }
@@ -1006,7 +1154,7 @@ pub(super) mod tests {
 
     /// Applies the plan of a walk that could not read every folder.
     fn apply_kept(model: &mut Model, tree: &Tree, settings: &Settings, from: u128) -> Plan {
-        let plan = diff(
+        let plan = diff_hashed(
             &tree.walk(),
             settings,
             &model.stored(),
@@ -1388,6 +1536,124 @@ pub(super) mod tests {
         assert_eq!(model.key("a/x"), key);
     }
 
+    /// The files that a run would hash.
+    fn candidates(model: &Model, tree: &Tree) -> Vec<String> {
+        let walk = tree.walk();
+        let plan = diff(&walk, &none(), &model.stored(), &mut keys_from(900)).unwrap();
+        let found = hash_candidates(&walk, &plan, &model.stored());
+        found.iter().map(|at| tree.0[*at].0.clone()).collect()
+    }
+
+    /// Inodes that differ by a hundred stand for files of the same bytes.
+    #[test]
+    fn a_file_at_a_new_place_with_the_same_bytes_keeps_its_key() {
+        let before = Tree::new().folder("a", 2).file("a/x", 3).folder("b", 4);
+        let empty = Tree::new().folder("a", 2).folder("b", 4);
+        // Copied to another folder under another name, and the old one deleted.
+        let after = empty.clone().file("b/y", 103);
+        let mut model = mapped(&before);
+        model.set_read("a/x");
+        let key = model.key("a/x");
+        assert_eq!(told(&run(&mut model, &after, 100)), ["move", "change"]);
+        assert_eq!(model.key("b/y"), key);
+
+        // The same with a run between the two, which took the file off the map.
+        let mut model = mapped(&before);
+        model.set_read("a/x");
+        run(&mut model, &empty, 100);
+        let ops = run(&mut model, &after, 200);
+        assert_eq!(told(&ops), ["back"]);
+        assert_eq!(
+            (&ops[0]["key"], &ops[0]["name"]),
+            (&json!(key), &json!("y"))
+        );
+        assert_eq!(ops[0]["parent"], json!(model.key("b")));
+        assert_eq!(model.key("b/y"), key);
+    }
+
+    #[test]
+    fn another_file_of_the_same_size_is_new() {
+        let mut model = mapped(&Tree::new().file("x", 3));
+        model.set_read("x");
+        let after = Tree::new().file("y", 104);
+        assert_eq!(candidates(&model, &after), ["y"]);
+        assert_eq!(told(&run(&mut model, &after, 100)), ["add", "gone"]);
+        let larger = Tree::new().file("z", 105).edit("z", |z| z.kind = file(9));
+        assert!(candidates(&model, &larger).is_empty());
+    }
+
+    #[test]
+    fn a_copy_of_a_file_that_is_still_there_is_new() {
+        let before = Tree::new().folder("a", 2).file("a/x", 3);
+        let mut model = mapped(&before);
+        model.set_read("a/x");
+        let after = before.clone().file("y", 103);
+        assert!(candidates(&model, &after).is_empty());
+        // Nor when its folder cannot be read this time.
+        let shut = Tree::new().put("a", 2, UNREADABLE).file("y", 103);
+        assert!(candidates(&model, &shut).is_empty());
+        assert_eq!(told(&run(&mut model, &after, 100)), ["add"]);
+    }
+
+    /// What was read of a private file goes, whatever has the same bytes elsewhere.
+    #[test]
+    fn a_copy_of_a_file_that_is_private_now_does_not_take_its_reading() {
+        let mut model = mapped(&Tree::new().folder("diary", 2).file("diary/x", 3));
+        model.set_read("diary/x");
+        let private = Settings {
+            private: vec!["diary".into()],
+            ..none()
+        };
+        let walk = Tree::new().file("y", 103).walk();
+        let stored = model.stored();
+        let plan = diff(&walk, &private, &stored, &mut keys_from(900)).unwrap();
+        assert!(hash_candidates(&walk, &plan, &stored).is_empty());
+        let hashes = HashMap::from([(1, hash_of(103))]);
+        let plan = super::diff(&walk, &private, &stored, &hashes, &mut keys_from(900)).unwrap();
+        assert_eq!(told(&plan.ops), ["add", "gone", "gone"]);
+        assert_eq!(plan.ops[1]["reason"], "private");
+    }
+
+    #[test]
+    fn a_missing_file_without_a_reading_is_not_hashed() {
+        let mut model = mapped(&Tree::new().file("x", 3));
+        let after = Tree::new().file("y", 103);
+        assert!(candidates(&model, &after).is_empty());
+        assert_eq!(told(&run(&mut model, &after, 100)), ["add", "gone"]);
+    }
+
+    #[test]
+    fn two_files_with_the_same_bytes_are_paired_by_name() {
+        let before = Tree::new()
+            .folder("a", 2)
+            .file("a/m", 103)
+            .file("a/x", 203)
+            .file("a/y", 303);
+        let mut model = mapped(&before);
+        for path in ["a/m", "a/x", "a/y"] {
+            model.set_read(path);
+        }
+        let keys = ["a/m", "a/x", "a/y"].map(|path| model.key(path));
+        // By name alone each of the two comes to another key than by order.
+        let after = Tree::new()
+            .folder("b", 5)
+            .file("b/k", 403)
+            .file("b/m", 503)
+            .file("b/z", 603);
+        run(&mut model, &after, 100);
+        assert_eq!(["b/m", "b/k", "b/z"].map(|path| model.key(path)), keys);
+    }
+
+    #[test]
+    fn an_empty_file_is_never_matched_by_hash() {
+        let empty = |x: &mut Entry| x.kind = file(0);
+        let mut model = mapped(&Tree::new().file("x", 3).edit("x", empty));
+        model.set_read("x");
+        let after = Tree::new().file("y", 103).edit("y", empty);
+        assert!(candidates(&model, &after).is_empty());
+        assert_eq!(told(&run(&mut model, &after, 100)), ["add", "gone"]);
+    }
+
     #[test]
     fn two_gone_rows_at_one_place_are_an_add() {
         let mut model = mapped(&Tree::new().file("x", 2));
@@ -1499,7 +1765,7 @@ pub(super) mod tests {
             seed ^= seed << 17;
             (seed % below as u64) as usize
         };
-        for round in 0..400_u128 {
+        for round in 0..2_000_u128 {
             let mut model = Model::default();
             let mut nodes: Vec<Node> = Vec::new();
             let mut next_ino = 2;
@@ -1533,7 +1799,7 @@ pub(super) mod tests {
                 });
                 run_kept_from(&mut model, &seen, from + 500);
                 run(&mut model, &tree, from);
-                if random(3) == 0 {
+                if random(3) > 0 {
                     model.set_read_at(random(8));
                 }
             }
@@ -1578,7 +1844,8 @@ pub(super) mod tests {
             }
             *ino += 1;
             nodes.push(Node {
-                ino: *ino,
+                // Three contents for all files, so many are alike: see `hash_of`.
+                ino: *ino * 100 + random(3) as u64,
                 parent,
                 name,
                 folder: random(2) == 0,
@@ -1631,6 +1898,11 @@ pub(super) mod tests {
                 let old = nodes.iter_mut().find(|n| n.ino == moved).map(|node| {
                     let old = (node.parent, node.name);
                     (node.parent, node.name) = (parent, name);
+                    // A copy with the old one deleted: another inode, the same bytes.
+                    if !node.folder && random(2) == 0 {
+                        *ino += 1;
+                        node.ino = *ino * 100 + node.ino % 100;
+                    }
                     old
                 });
                 // A link at the place that it left.

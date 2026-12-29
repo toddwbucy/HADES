@@ -4,6 +4,8 @@
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use hades_core::HadesConfig;
 use hades_core::db::query::{self, ExecutionTarget};
 use hades_core::db::{ArangoPool, crud};
@@ -12,12 +14,13 @@ use hades_core::home::{
     self,
     choice::{Choice, Rule},
     files::{FileLimits, UserFiles},
-    model::{ApplyParams, ChooseParams, ForgetParams, IngestParams, Unchoose},
+    model::{ApplyParams, ChooseParams, ForgetParams, IngestParams, PutParams, Unchoose},
     reading::{self, NotRead, ReadPlan, Reading, Recorded, ToRead, Which},
 };
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
 use hades_core::test_support::{Fixtures, with_temp_db};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 const FOLDERS: &str = "home_folders";
 const FILES: &str = "home_files";
@@ -457,6 +460,57 @@ async fn a_touched_file_is_current_again_without_a_read() {
         assert_eq!(reading::settle(&pool, None).await.unwrap(), 1);
         assert_eq!(state(&pool, 20).await, "current");
         assert!(plan(&pool, None, 100).await.documents.is_empty());
+    })
+    .await;
+}
+
+/// The front end knew the file again by the hash of its bytes, and says so with a
+/// `back` that names the new place.
+#[tokio::test]
+async fn a_file_that_came_back_elsewhere_is_current_without_a_read() {
+    with_home("read_returned", |pool| async move {
+        home_with_code_and_papers(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        let bytes = b"a paper";
+        let sha256: String = Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let reading = Reading {
+            hash: sha256.clone(),
+            ..document(20, 20)
+        };
+        read(&pool, reading).await;
+        applied(&pool, vec![went(20)]).await;
+        assert_eq!(state(&pool, 20).await, "gone");
+        let id = format!("documents/{}", key(20));
+        let before = get(&pool, "documents", &key(20)).await;
+
+        let mut node = file(99);
+        (node["size"], node["mtime"]) = (json!(bytes.len()), json!(T2));
+        let back = |parent: String, name: &str| {
+            json!({"op": "back", "key": key(20), "parent": parent, "name": name, "node": node})
+        };
+        applied(&pool, vec![back(key(1), "moved.md")]).await;
+        assert_eq!(state(&pool, 20).await, "drifted");
+        let edge = get(&pool, CONTAINS, &key(20)).await;
+        assert_eq!(edge["_from"], format!("{FOLDERS}/{}", key(1)));
+
+        let put = PutParams {
+            key: key(20),
+            sha256,
+            size: bytes.len() as u64,
+            mtime: T2.into(),
+            offset: Some(0),
+            data: Some(STANDARD.encode(bytes)),
+            files: Some(files.clone()),
+        };
+        assert_eq!(home::put(&pool, put).await.unwrap()["held"], true);
+        reading::settle(&pool, None).await.unwrap();
+        assert_eq!(state(&pool, 20).await, "current");
+        assert!(plan(&pool, None, 100).await.documents.is_empty());
+        assert_eq!(get(&pool, "documents", &key(20)).await, before, "{id}");
+        assert_eq!(get(&pool, READING, &key(20)).await["_to"], id);
     })
     .await;
 }
