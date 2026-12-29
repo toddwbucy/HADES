@@ -65,6 +65,22 @@ mod home_read_outcomes {
         }
     }
 
+    /// The extractor at the place that `start_wall_daemon` tells its daemon.
+    pub fn stand_in_extractor(embedder: &Embedder) -> JoinHandle<()> {
+        let socket = embedder._directory.path().join("absent-extractor.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let incoming = futures::stream::unfold(listener, |listener| async {
+            Some((listener.accept().await.map(|(peer, _)| peer), listener))
+        });
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ExtractionServiceServer::new(Extractor))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        })
+    }
+
     fn key(n: u32) -> String {
         format!("{n:032x}")
     }
@@ -557,7 +573,14 @@ mod home_read_outcomes {
             .expect("the first document was never recorded");
             child.kill().await.unwrap();
             home.states([21], "mapped").await;
-            assert_eq!(home.edge(21).await["hash"], Value::Null);
+            let edge = home.edge(21).await;
+            assert_eq!(edge["hash"], Value::Null);
+            assert_eq!(edge["trying"]["hash"], sha(b"A note about sapphire."));
+            // As a daemon does that finds the job of one that was stopped.
+            let job = edge["trying"]["job"].as_str().unwrap();
+            hades_core::home::reading::ended_from_outside(&home.pool, job)
+                .await
+                .unwrap();
 
             home.hold_on(None);
             home.embedder.release.notify_one();
@@ -565,6 +588,62 @@ mod home_read_outcomes {
             assert_eq!(told["documents"]["read"], 1, "{told}");
             home.states([20, 21], "current").await;
             assert_eq!(home.embedded("quartz"), 1);
+        })
+        .await;
+    }
+
+    /// The child died by itself while it was at one file. The next read names that file
+    /// and goes on, and each one after it does the same until the file is asked for.
+    #[tokio::test]
+    async fn a_file_that_ends_a_read_is_named_and_the_others_are_read() {
+        with_home("read_died_at", |home| async move {
+            project_and_papers(&home).await;
+            home.add(&[
+                (10, &key(1), "a.py", A),
+                (11, &key(1), "b.py", b"def sapphire():\n    return 1\n"),
+                (12, &key(1), "c.py", C),
+                (20, &key(3), "a.md", b"A note about quartz."),
+            ])
+            .await;
+            home.hold_on(Some("sapphire"));
+            let mut child = home.child(None);
+            home.held().await;
+            child.kill().await.unwrap();
+            home.hold_on(None);
+            home.embedder.release.notify_one();
+            for (outcome, read) in [("partial", 3), ("failed", 0)] {
+                let told = home.end(home.child(None), outcome).await;
+                let sum = |field: &str| {
+                    let half = |half: &str| told[half][field].as_u64().unwrap();
+                    half("documents") + half("code")
+                };
+                // `a.py` was stored before the read died, and only its record is new.
+                assert_eq!(sum("read") + sum("unchanged"), read, "{told}");
+                assert_eq!((sum("failed"), &told["left"]), (1, &json!(0)), "{told}");
+                assert_eq!(told["failed"][0]["key"], key(11), "{told}");
+                assert_eq!(told["failed"][0]["reason"], "stopped", "{told}");
+                home.states([10, 12, 20], "current").await;
+                home.states([11], "mapped").await;
+            }
+            let told = home.read_only(&[11]).await;
+            assert_eq!(told["code"]["read"], 1, "{told}");
+            home.states([11], "current").await;
+            home.read().await;
+        })
+        .await;
+    }
+
+    /// A parser that runs over its stack ends the process, and with it each later read.
+    #[tokio::test]
+    async fn a_deeply_nested_file_is_stored_as_text() {
+        with_home("read_nested", |home| async move {
+            project_and_papers(&home).await;
+            let deep = format!("fn f() {{ {}1{}; }}\n", "(".repeat(3_000), ")".repeat(3_000));
+            home.add(&[(10, &key(1), "a.rs", deep.as_bytes()), (11, &key(1), "b.py", A)])
+                .await;
+            home.read().await;
+            home.states([10, 11], "current").await;
+            assert_eq!(home.get(&code(1, "a.rs")).await["analysis_tier"], "text");
         })
         .await;
     }
@@ -614,6 +693,12 @@ mod home_read_outcomes {
             assert_eq!(failed[0]["reason"], "not_utf8", "{told}");
             assert_eq!(failed[1]["key"], key(21), "{told}");
             assert_eq!(failed[1]["reason"], "extract", "{told}");
+            // The same bytes wait no more. They are named again, and nothing is tried.
+            let sent = home.embedder.texts.lock().unwrap().len();
+            let again = home.end(home.child(None), "failed").await;
+            assert_eq!(again["failed"].as_array().unwrap().len(), 2, "{again}");
+            assert_eq!((&again["left"], &again["code"]["roots"]), (&json!(0), &json!(0)));
+            assert_eq!(home.embedder.texts.lock().unwrap().len(), sent);
 
             let place = home.dir.path().to_str().unwrap();
             let told = told.to_string();
@@ -720,7 +805,11 @@ mod home_read_outcomes {
             let absent = home.dir.path().join("absent.sock");
             home.config.embedding.service.socket = absent.to_str().unwrap().into();
             let before = home.dump().await;
-            home.end(home.child(None), "failed").await;
+            let told = home.end(home.child(None), "failed").await;
+            assert_eq!(
+                told["error"],
+                "the embedding service is away, or did not answer as expected"
+            );
             assert_eq!(home.dump().await, before);
         })
         .await;
@@ -927,19 +1016,7 @@ mod home_read_outcomes {
         ];
         with_temp_accounts("homeread", |fx| async move {
             let embedder = Embedder::for_task("pictures").await;
-            // The daemon was told of an extractor at this place.
-            let socket = embedder._directory.path().join("absent-extractor.sock");
-            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-            let incoming = futures::stream::unfold(listener, |listener| async {
-                Some((listener.accept().await.map(|(peer, _)| peer), listener))
-            });
-            let extractor = tokio::spawn(async move {
-                tonic::transport::Server::builder()
-                    .add_service(ExtractionServiceServer::new(Extractor))
-                    .serve_with_incoming(incoming)
-                    .await
-                    .unwrap();
-            });
+            let extractor = stand_in_extractor(&embedder);
             let tree = tempfile::tempdir().unwrap();
             let dir = tempfile::tempdir().unwrap();
             let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);

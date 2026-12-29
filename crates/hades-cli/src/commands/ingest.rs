@@ -24,11 +24,15 @@ use tracing::{info, warn};
 use hades_core::HadesConfig;
 use hades_core::batch::{BatchProcessor, BatchProcessorConfig, RateLimiter};
 use hades_core::chunking::{ChunkingStrategy, TokenChunking};
-use hades_core::db::ArangoPool;
 use hades_core::db::collections::CollectionProfile;
 use hades_core::db::keys;
 use hades_core::db::vector_index;
-use hades_core::home::{HOME_SOURCE, reading::Recorded};
+use hades_core::db::{ArangoError, ArangoPool};
+use hades_core::home::{
+    HOME_SOURCE,
+    fault::{Fault, database_text},
+    reading::Recorded,
+};
 use hades_core::persephone::embedding::EmbeddingClient;
 use hades_core::persephone::extraction::ExtractionClient;
 use hades_core::pipeline::{Pipeline, PipelineConfig, PipelineError};
@@ -1017,14 +1021,20 @@ pub(crate) struct KeyedError {
     pub reason: &'static str,
     /// It can hold the path of the file, so whoever shows it takes that out.
     pub detail: String,
+    pub fault: Fault,
 }
 
 impl KeyedError {
-    pub fn new(reason: &'static str, detail: impl ToString) -> Self {
+    pub fn new(reason: &'static str, detail: impl ToString, fault: Fault) -> Self {
         Self {
             reason,
             detail: detail.to_string(),
+            fault,
         }
+    }
+
+    fn database(error: ArangoError) -> Self {
+        Self::new("store", database_text(&error), Fault::from(&error))
     }
 }
 
@@ -1038,7 +1048,11 @@ impl From<PipelineError> for KeyedError {
             PipelineError::Embedding(_) => "embed",
             PipelineError::Database(_) | PipelineError::Other(_) => "store",
         };
-        Self::new(reason, error)
+        let fault = Fault::from(&error);
+        match &error {
+            PipelineError::Database(error) => Self::new(reason, database_text(error), fault),
+            _ => Self::new(reason, &error, fault),
+        }
     }
 }
 
@@ -1070,15 +1084,18 @@ impl KeyedIngest {
         })
     }
 
-    /// Read these documents. `on_done` runs after each one, and what it gives back is
-    /// that document's result (g13).
-    pub async fn run<F, Fut>(
+    /// Read these documents. `on_start` runs before each one, with its key. `on_done`
+    /// runs after each one, and what it gives back is that document's result (g13).
+    pub async fn run<S, Started, F, Fut>(
         &self,
         documents: Vec<KeyedDocument>,
         force: bool,
+        on_start: S,
         on_done: F,
     ) -> Result<Vec<KeyedResult>>
     where
+        S: Fn(String) -> Started + Send + Sync + 'static,
+        Started: Future<Output = ()> + Send,
         F: Fn(KeyedResult) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = KeyedResult> + Send,
     {
@@ -1087,6 +1104,7 @@ impl KeyedIngest {
         let items = documents.into_iter().map(|one| (one.key, one.path));
         let done = Arc::new(Mutex::new(HashMap::new()));
         let (all, on_done) = (done.clone(), Arc::new(on_done));
+        let on_start = Arc::new(on_start);
         let (db, pipeline, chunker) =
             (self.db.clone(), self.pipeline.clone(), self.chunker.clone());
         BatchProcessor::new(BatchProcessorConfig {
@@ -1097,7 +1115,9 @@ impl KeyedIngest {
         .process(items.collect(), move |key, path| {
             let (db, pipeline, chunker) = (db.clone(), pipeline.clone(), chunker.clone());
             let (all, on_done) = (all.clone(), on_done.clone());
+            let on_start = on_start.clone();
             async move {
+                on_start(key.clone()).await;
                 let read = ingest_keyed(&pipeline, &chunker, &db, &key, &path, force).await;
                 let (hash, unchanged, error) = match read {
                     Ok((hash, unchanged)) => (Some(hash), unchanged, None),
@@ -1132,6 +1152,7 @@ impl KeyedIngest {
             error: Some(KeyedError::new(
                 "store",
                 "the read of this file ended early",
+                Fault::Outside,
             )),
             key,
         };
@@ -1159,19 +1180,26 @@ async fn ingest_keyed(
             .await
             .ok()
             .flatten()
-            .ok_or_else(|| KeyedError::new("extract", "the copy of this file cannot be read"))
+            .ok_or_else(|| {
+                KeyedError::new(
+                    "extract",
+                    "the copy of this file cannot be read",
+                    Fault::Outside,
+                )
+            })
     };
     let hash = hash_of().await?;
     let stored = match hades_core::db::crud::get_document(db, profile.metadata, key).await {
         Ok(stored) => stored,
         Err(error) if error.is_not_found() => Value::Null,
-        Err(error) => return Err(KeyedError::new("store", error)),
+        Err(error) => return Err(KeyedError::database(error)),
     };
     // A row that a home read did not make is somebody else's, whatever its key is.
     if !stored.is_null() && stored["source"] != HOME_SOURCE {
         return Err(KeyedError::new(
             "store",
             "a document that was not read through the home map has this file's key",
+            Fault::Doubt,
         ));
     }
     if !force && stored["content_hash"] == hash.as_str() {
@@ -1183,12 +1211,13 @@ async fn ingest_keyed(
         return Err(KeyedError::new(
             "extract",
             "the copy changed while it was read",
+            Fault::Outside,
         ));
     }
     let meta = keyed_metadata(&hash);
     hades_core::db::crud::update_document(db, profile.metadata, key, &meta)
         .await
-        .map_err(|error| KeyedError::new("store", error))?;
+        .map_err(KeyedError::database)?;
     Ok((hash, false))
 }
 

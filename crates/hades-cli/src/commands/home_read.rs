@@ -9,21 +9,22 @@
 //! stays when a file is made private later. So it names a file by its key alone, and
 //! an error text has the file's place taken out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use hades_core::HadesConfig;
 use hades_core::db::query::{self, FoldLimits};
-use hades_core::db::{ArangoPool, collections::CODEBASE};
+use hades_core::db::{ArangoError, ArangoPool, collections::CODEBASE};
+use hades_core::home::fault::{Fault, fixed_text};
 use hades_core::home::files::MapKey;
 use hades_core::home::links::{self, Leaving, TakenOut};
 use hades_core::home::reading::{
-    self, CodeRoot, MAX_FAILED, NotRead, Reading, Recorded, ToRead, Unreadable,
+    self, CodeRoot, MAX_DETAIL, MAX_FAILED, NotRead, Reading, Recorded, ToRead, Unreadable,
 };
 use hades_core::home::view::{CodeBase, Linked, ReadLock, View, Wanted};
 use hades_core::home::{self, HomeRead};
@@ -39,8 +40,6 @@ const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// Documents that get their place in the tree and their edge together. So what a
 /// person takes back during a long read is not read any more, but for one group.
 const DOCUMENTS_AT_ONCE: usize = 500;
-/// The longest text of one failure, in characters.
-const DETAIL: usize = 300;
 
 /// Read, and print the envelope.
 pub async fn run(config: &HadesConfig, read: HomeRead) -> Result<()> {
@@ -49,7 +48,7 @@ pub async fn run(config: &HadesConfig, read: HomeRead) -> Result<()> {
     let mut data = report.data();
     if let Err(error) = &done {
         data["outcome"] = json!("failed");
-        data["error"] = json!(short(&format!("{error:#}")));
+        data["error"] = json!(why_ended(error));
         // The daemon reads the code of a proxy failure here, as `main` prints it.
         let code = error
             .chain()
@@ -71,8 +70,21 @@ pub async fn run(config: &HadesConfig, read: HomeRead) -> Result<()> {
     Err(IngestFailure { total, failed }.into())
 }
 
+/// A text of this program about the end of a read. It holds no name.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Fixed(&'static str);
+
+/// Why a read ended, for the row of its job.
+fn why_ended(error: &anyhow::Error) -> String {
+    match error.downcast_ref::<Fixed>() {
+        Some(fixed) => fixed.to_string(),
+        None => fixed_text(error),
+    }
+}
+
 fn short(text: &str) -> String {
-    text.chars().take(DETAIL).collect()
+    text.chars().take(MAX_DETAIL).collect()
 }
 
 /// Read, unchanged and failed files.
@@ -164,11 +176,21 @@ impl Report {
 }
 
 /// Take the place of a file out of an error text: the row of a job must not keep the
-/// name of a file. The longest text goes first.
+/// name of a file. The longest text goes first. The last one is what the key of a code
+/// row holds of a place.
 fn without_place(text: &str, path: &Path, place: &str) -> String {
     let path = path.to_string_lossy();
     let name = place.rsplit('/').next().unwrap_or_default();
-    [path.as_ref(), place, name]
+    let in_key: String = place
+        .chars()
+        .take(32)
+        .map(|c| match c {
+            '_' | '-' => c,
+            _ if c.is_ascii_alphanumeric() => c,
+            _ => '_',
+        })
+        .collect();
+    [path.as_ref(), place, name, &in_key]
         .into_iter()
         // A shorter name is in every text by chance.
         .filter(|hidden| hidden.len() >= 3)
@@ -193,8 +215,7 @@ async fn read_chosen(config: &HadesConfig, read: &HomeRead, report: &mut Report)
 
     let files = read.files.clone();
     let lock = blocking(move || files.read_lock_within(LOCK_WAIT)).await?;
-    let lock =
-        lock.ok_or_else(|| anyhow!("busy: a read of this user's chosen files is running"))?;
+    let lock = lock.ok_or(Fixed("busy: a read of this user's chosen files is running"))?;
     // First of all, so that a missing service ends the read before a change.
     let keyed = Arc::new(KeyedIngest::connect(config, force).await?);
     let pool = keyed.pool();
@@ -212,6 +233,8 @@ async fn read_chosen(config: &HadesConfig, read: &HomeRead, report: &mut Report)
     })
     .await?;
     let view = Arc::new(view);
+    // Before anything is planned: a file that ended the last read would end this one.
+    reading::blame_the_last(pool).await?;
 
     if only.is_none() {
         report.copies_removed = home::sweep(pool, &read.files, None, None).await?;
@@ -226,7 +249,8 @@ async fn read_chosen(config: &HadesConfig, read: &HomeRead, report: &mut Report)
     report.not_read = plan.not_read;
     // Those that no read can take. A folder stands for all its files.
     report.failed_total = plan.counts.cannot_read;
-    report.code.failed = plan.counts.cannot_read;
+    report.documents.failed = plan.failed_documents;
+    report.code.failed = plan.counts.cannot_read - plan.failed_documents;
     report.failed = plan.failed;
 
     let work = Work {
@@ -240,7 +264,12 @@ async fn read_chosen(config: &HadesConfig, read: &HomeRead, report: &mut Report)
         report.roots += 1;
         work.code(root, report).await?;
     }
-    for group in plan.documents.chunks(DOCUMENTS_AT_ONCE) {
+    // Those at which a read died go last and one by one, so that another death tells
+    // which it was.
+    let (alone, together): (Vec<ToRead>, Vec<ToRead>) =
+        plan.documents.into_iter().partition(|file| file.alone);
+    let groups = together.chunks(DOCUMENTS_AT_ONCE).chain(alone.chunks(1));
+    for group in groups {
         work.documents(&keyed, group, report).await?;
     }
 
@@ -291,9 +320,25 @@ struct Work<'a> {
 }
 
 /// A file that has its place in the tree.
+#[derive(Clone)]
 struct Placed {
     file: ToRead,
     path: PathBuf,
+}
+
+impl Placed {
+    /// An error text without the place of this file.
+    fn told(&self, text: &str) -> String {
+        without_place(text, &self.path, &self.file.names.join("/"))
+    }
+}
+
+/// Keep on the edge why a file failed. When that cannot be written, the file waits as
+/// before, and the next read tries it again.
+async fn note(pool: &ArangoPool, file: &ToRead, reason: &'static str, detail: &str, fault: Fault) {
+    if let Err(error) = reading::note_failure(pool, file, reason, detail, fault).await {
+        tracing::warn!(file = %file.key, %error, "why this file failed is not kept");
+    }
 }
 
 fn key_of(file: &ToRead) -> Result<MapKey> {
@@ -408,10 +453,33 @@ impl Work<'_> {
             path: one.path.clone(),
         });
 
+        let files: HashMap<String, Placed> = placed
+            .iter()
+            .map(|one| (one.file.key.clone(), one.clone()))
+            .collect();
+        let files = Arc::new(files);
         let (pool, job) = (self.pool.clone(), self.read.job.clone());
-        let on_done = move |result: KeyedResult| {
+        let on_start = {
+            let (pool, job, files) = (pool.clone(), job.clone(), files.clone());
+            move |key: String| {
+                let (pool, job) = (pool.clone(), job.clone());
+                let hash = files[&key].file.content_hash.clone();
+                async move {
+                    if let Err(error) = reading::trying(&pool, None, &key, &hash, &job).await {
+                        tracing::warn!(file = %key, %error, "the file that is read is not marked");
+                    }
+                }
+            }
+        };
+        let on_done = move |mut result: KeyedResult| {
             let (pool, job) = (pool.clone(), job.clone());
+            let one = files[&result.key].clone();
             async move {
+                if let Some(error) = &mut result.error {
+                    error.detail = one.told(&error.detail);
+                    note(&pool, &one.file, error.reason, &error.detail, error.fault).await;
+                    return result;
+                }
                 let Some(hash) = result.hash.clone() else {
                     return result;
                 };
@@ -430,22 +498,23 @@ impl Work<'_> {
                         ..result
                     },
                     Err(error) => {
-                        let error = Some(KeyedError::new("store", format!("{error:#}")));
-                        KeyedResult { error, ..result }
+                        let error = KeyedError::new("store", fixed_text(&error), Fault::Outside);
+                        KeyedResult {
+                            error: Some(error),
+                            ..result
+                        }
                     }
                 }
             }
         };
         let results = keyed
-            .run(documents.collect(), self.force, on_done)
+            .run(documents.collect(), self.force, on_start, on_done)
             .await
             .context("the documents could not be read")?;
         for (one, result) in placed.iter().zip(results) {
             let key = &one.file.key;
             if let Some(error) = result.error {
-                let place = one.file.names.join("/");
-                let detail = without_place(&error.detail, &one.path, &place);
-                report.fail(half, key, error.reason, &detail);
+                report.fail(half, key, error.reason, &error.detail);
                 continue;
             }
             count(report, half, key, result.unchanged, result.recorded);
@@ -477,12 +546,14 @@ impl Work<'_> {
         let home_file = |one: &Placed| HomeFile {
             path: one.path.clone(),
             key: one.file.key.clone(),
+            hash: one.file.content_hash.clone(),
         };
         let source = CodeSource::Home(HomeSource {
             base: self.view.code_base(&base),
             namespace: root.clone(),
             files: placed.iter().map(home_file).collect(),
             context: context.iter().map(home_file).collect(),
+            job: self.read.job.clone(),
         });
         let outcome = codebase_ingest::run_phase(
             self.config,
@@ -504,10 +575,17 @@ impl Work<'_> {
             Ok(outcome) => outcome,
             // One project's trouble. The others and the documents are read.
             Err(error) => {
+                // A project that the database refuses must not take the place of
+                // others in each read. Without a cause that says so, it waits.
+                let fault = match Fault::of(&error) {
+                    Fault::Doubt if error.chain().any(|one| one.is::<ArangoError>()) => {
+                        Fault::Doubt
+                    }
+                    _ => Fault::Outside,
+                };
                 for one in &placed {
-                    let place = one.file.names.join("/");
-                    let detail = without_place(&format!("{error:#}"), &one.path, &place);
-                    report.fail(half, &one.file.key, "store", &detail);
+                    self.failed(half, &one.file, "store", &fixed_text(&error), fault, report)
+                        .await;
                 }
                 return Ok(());
             }
@@ -517,18 +595,18 @@ impl Work<'_> {
             let key = &one.file.key;
             let result = &outcome.data["results"][i];
             let id = reading::code_id(&root, &one.file.names);
-            let place = one.file.names.join("/");
             if result["success"] != true {
-                let (reason, detail) = why_failed(result, &one.path).await;
-                let detail = without_place(&detail, &one.path, &place);
-                report.fail(half, key, reason, &detail);
+                let (reason, detail, fault) = why_failed(result, &one.path).await;
+                let detail = one.told(&detail);
+                self.failed(half, &one.file, reason, &detail, fault, report)
+                    .await;
                 continue;
             }
             let Some(hash) = stored.get(&id) else {
-                let detail = outcome.data["relationship_error"].as_str();
-                let detail = detail.unwrap_or("its links were not stored");
-                let detail = without_place(detail, &one.path, &place);
-                report.fail(half, key, "store", &detail);
+                // The error of that step can name each file of the project.
+                let detail = "the links between the files of its project were not stored";
+                self.failed(half, &one.file, "store", detail, Fault::Doubt, report)
+                    .await;
                 continue;
             };
             let reading = self.reading(key, id, hash.clone(), Some(&root));
@@ -536,6 +614,20 @@ impl Work<'_> {
             count(report, half, key, result["skipped"] == true, Some(recorded));
         }
         Ok(())
+    }
+
+    /// Report a failure and keep it on the edge.
+    async fn failed(
+        &self,
+        half: Half,
+        file: &ToRead,
+        reason: &'static str,
+        detail: &str,
+        fault: Fault,
+        report: &mut Report,
+    ) {
+        report.fail(half, &file.key, reason, detail);
+        note(self.pool, file, reason, detail, fault).await;
     }
 
     /// The hash of each of these code files that is stored whole, by its id.
@@ -558,9 +650,10 @@ impl Work<'_> {
                 server_memory_bytes: 64 * 1024 * 1024,
             };
             let keep = |rows: &mut Vec<(String, String)>, row| {
-                rows.push(serde_json::from_value(row).map_err(|_| {
-                    hades_core::db::ArangoError::Request("a code row has no hash".into())
-                })?);
+                rows.push(
+                    serde_json::from_value(row)
+                        .map_err(|_| ArangoError::Request("a code row has no hash".into()))?,
+                );
                 Ok(())
             };
             let bind = json!({"ids": ids});
@@ -597,17 +690,18 @@ fn count(report: &mut Report, half: Half, key: &str, unchanged: bool, recorded: 
 }
 
 /// Why the code phase did not take a file.
-async fn why_failed(result: &Value, path: &Path) -> (&'static str, String) {
+async fn why_failed(result: &Value, path: &Path) -> (&'static str, String, Fault) {
+    let fault = serde_json::from_value(result["fault"].clone()).unwrap_or(Fault::Outside);
     if let Some(error) = result["embedding_error"].as_str() {
-        return ("embed", error.into());
+        return ("embed", error.into(), fault);
     }
     // At most 4 MiB.
     let text = tokio::fs::read(path).await;
     if text.is_ok_and(|bytes| std::str::from_utf8(&bytes).is_err()) {
-        return ("not_utf8", "it is not text in UTF-8".into());
+        return ("not_utf8", "it is not text in UTF-8".into(), Fault::File);
     }
     let error = result["error"].as_str().unwrap_or("it could not be stored");
-    ("store", error.into())
+    ("store", error.into(), fault)
 }
 
 #[cfg(test)]
@@ -642,11 +736,60 @@ mod tests {
             "failed to read /srv/files/alpha/view-1/code/k/pay/salary.py: denied",
             "source changed since semantic preparation for pay/salary.py; retry ingestion",
             "salary.py: line 3",
+            "conflicting key: f2_pay_salary_py__ab12",
         ] {
             let told = without_place(text, path, "pay/salary.py");
             assert!(!told.contains("salary") && !told.contains("/srv"), "{told}");
             assert!(told.contains("the file"), "{told}");
         }
+    }
+
+    /// Whether the file has to wait, and what the person reads, from one result of the code
+    /// phase.
+    #[tokio::test]
+    async fn a_failed_code_file_has_a_reason_and_a_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let (text, torn) = (dir.path().join("a.py"), dir.path().join("b.py"));
+        std::fs::write(&text, "x = 1").unwrap();
+        std::fs::write(&torn, b"\xff\xfe").unwrap();
+        for (result, path, reason, fault) in [
+            (
+                json!({"embedding_error": "away"}),
+                &text,
+                "embed",
+                Fault::Outside,
+            ),
+            (
+                json!({"embedding_error": "too large", "fault": "file"}),
+                &text,
+                "embed",
+                Fault::File,
+            ),
+            (
+                json!({"error": "x", "fault": "doubt"}),
+                &torn,
+                "not_utf8",
+                Fault::File,
+            ),
+            (
+                json!({"error": "x", "fault": "doubt"}),
+                &text,
+                "store",
+                Fault::Doubt,
+            ),
+            (json!({}), &text, "store", Fault::Outside),
+        ] {
+            let (told, _, whose) = why_failed(&result, path).await;
+            assert_eq!((told, whose), (reason, fault), "{result}");
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_read_is_told_in_fixed_words() {
+        let error = anyhow::Error::new(Fixed("busy: a read runs")).context("salary.py");
+        assert_eq!(why_ended(&error), "busy: a read runs");
+        let error = anyhow::anyhow!("cannot read salary.py");
+        assert!(!why_ended(&error).contains("salary"));
     }
 
     /// The replies that the front end is written against.

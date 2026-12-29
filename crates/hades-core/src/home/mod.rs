@@ -17,6 +17,7 @@ mod apply;
 pub mod choice;
 mod choose;
 mod covered;
+pub mod fault;
 pub mod files;
 mod forget;
 mod ingest;

@@ -8,17 +8,20 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use hades_core::HadesConfig;
 use hades_core::db::query::{self, ExecutionTarget};
-use hades_core::db::{ArangoPool, crud};
+use hades_core::db::{ArangoPool, crud, keys as db_keys};
 use hades_core::dispatch::HandlerError;
 use hades_core::home::{
     self,
     choice::{Choice, Rule},
+    fault::Fault,
     files::{FileLimits, UserFiles},
+    links,
     model::{ApplyParams, ChooseParams, ForgetParams, IngestParams, PutParams, Unchoose},
     reading::{self, NotRead, ReadPlan, Reading, Recorded, ToRead, Which},
 };
 use hades_core::schema_apply::{self, ApplyOptions, SchemaFile};
 use hades_core::test_support::{Fixtures, with_temp_db};
+use hades_core::workspace::event_hash;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -762,6 +765,8 @@ fn taken_back(n: u32) -> Value {
 async fn store_with_parts(pool: &ArangoPool) -> String {
     let code_id = code(10, 10, 1, &["main.py"]).to;
     let code_key = code_id.split_once('/').unwrap().1.to_owned();
+    let symbol = db_keys::symbol_key(&code_key, "Payroll::next", 3);
+    let chunk = db_keys::chunk_key(&code_key, 0);
     for (collection, row) in [
         ("documents", json!({"_key": key(20), "source": "home_map"})),
         ("documents", json!({"_key": "paper", "title": "Mine"})),
@@ -783,15 +788,15 @@ async fn store_with_parts(pool: &ArangoPool) -> String {
         ),
         (
             "codebase_symbols",
-            json!({"_key": "s10", "file_key": code_key}),
+            json!({"_key": symbol, "file_key": code_key}),
         ),
         (
             "codebase_chunks",
-            json!({"_key": "k10", "file_key": code_key}),
+            json!({"_key": chunk, "file_key": code_key}),
         ),
         (
             "codebase_embeddings",
-            json!({"_key": "v10", "file_key": code_key, "chunk_key": "k10"}),
+            json!({"_key": "v10", "file_key": code_key, "chunk_key": chunk}),
         ),
     ] {
         let kind = crud::create_collection(pool, collection, Some(2)).await;
@@ -805,7 +810,7 @@ async fn store_with_parts(pool: &ArangoPool) -> String {
         .unwrap();
     let links = [
         json!({"_key": "to_document", "_from": "documents/paper", "_to": format!("documents/{}", key(20))}),
-        json!({"_key": "to_symbol", "_from": "documents/paper", "_to": "codebase_symbols/s10"}),
+        json!({"_key": "to_symbol", "_from": "documents/paper", "_to": format!("codebase_symbols/{symbol}"), "note": "mine"}),
         json!({"_key": "elsewhere", "_from": "documents/paper", "_to": "documents/paper"}),
     ];
     crud::insert_documents(pool, "cites", &links, false)
@@ -871,15 +876,390 @@ async fn what_the_settings_take_back_leaves_no_row_and_no_text() {
         assert_eq!(left(all(&pool, "documents").await), ["paper"]);
         assert_eq!(left(all(&pool, "chunks").await), ["c_paper"]);
         assert_eq!(all(&pool, "cites").await.len(), 3);
-        for (name, rows) in dump(&pool).await {
-            let text = json!(rows).to_string();
-            for hidden in ["Papers", "main.py", "a.md", "secret"] {
-                assert!(!text.contains(hidden), "{name}: {text}");
-            }
-            if name != "cites" {
-                assert!(!text.contains(&code_id), "{name}: {text}");
-            }
+        let link = get(&pool, "cites", "to_symbol").await;
+        assert_eq!(
+            (&link["_from"], &link["note"]),
+            (&json!("documents/paper"), &json!("mine"))
+        );
+        let end = link["_to"].as_str().unwrap();
+        let new = end.strip_prefix("codebase_symbols/removed_");
+        assert_eq!(new.map(str::len), Some(32), "{end}");
+        assert_no_name(&pool, &["Papers", "a.md", "secret", &code_id]).await;
+    })
+    .await;
+}
+
+/// No row of the database has one of these texts, or what the key of a code row or a
+/// symbol holds of `main.py`.
+async fn assert_no_name(pool: &ArangoPool, more: &[&str]) {
+    for (name, rows) in dump(pool).await {
+        let text = json!(rows).to_string();
+        for hidden in ["main.py", "main_py", "Payroll"].iter().chain(more) {
+            assert!(!text.contains(hidden), "{name} has {hidden}: {text}");
         }
+    }
+}
+
+/// The key of a code row holds a part of the file's name, and rows that somebody made
+/// hold that key. They all stay, without the name.
+#[tokio::test]
+async fn rows_that_somebody_made_about_a_private_file_lose_its_name() {
+    with_home("read_private_names", |pool| async move {
+        let code_id = read_with_parts(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        let code_key = code_id.split_once('/').unwrap().1;
+        let symbol = db_keys::symbol_key(code_key, "Payroll::next", 3);
+        // Gone since an edit, so no row tells of it.
+        let earlier = db_keys::symbol_key(code_key, "Payroll::first", 9);
+        for (collection, kind, row) in [
+            (
+                "compliance_edges",
+                3,
+                json!({"_key": format!("codebase_symbols__{symbol}__CS_01__ab"),
+                    "_from": format!("codebase_symbols/{symbol}"), "_to": "smell_specs/CS_01",
+                    "summary": "kept"}),
+            ),
+            (
+                "cites",
+                3,
+                json!({"_key": "to_earlier", "_from": "documents/paper",
+                    "_to": format!("codebase_symbols/{earlier}")}),
+            ),
+            (
+                "codebase_calls_edges",
+                3,
+                json!({"_key": "of_another", "_from": "codebase_symbols/other",
+                    "_to": format!("codebase_symbols/{earlier}")}),
+            ),
+            (
+                "codebase_calls_edges",
+                3,
+                json!({"_key": "elsewhere", "_from": "codebase_symbols/other",
+                    "_to": "codebase_symbols/another"}),
+            ),
+            (
+                "hades_ws_entries",
+                2,
+                json!({"_key": "e", "workspace": "w", "target": code_id, "note": "kept"}),
+            ),
+            (
+                "hades_ws_workspaces",
+                2,
+                json!({"_key": "w", "name": "kept", "last_event_hash": ""}),
+            ),
+            (
+                "hades_reading_sessions",
+                2,
+                json!({"_key": "s", "state": {"title": "kept", "last_event_hash": "",
+                    "proposals": {"p": {"draft": {"to": format!("codebase_symbols/{symbol}")}}}}}),
+            ),
+        ] {
+            drop(crud::create_collection(&pool, collection, Some(kind)).await);
+            crud::insert_document(&pool, collection, &row)
+                .await
+                .unwrap();
+        }
+        // Two logs of 120 events, and one event of each names the file.
+        for (events, of, heads, last) in [
+            (
+                "hades_ws_events",
+                "workspace",
+                "hades_ws_workspaces",
+                "last_event_hash",
+            ),
+            (
+                "hades_reading_events",
+                "session",
+                "hades_reading_sessions",
+                "state",
+            ),
+        ] {
+            crud::create_collection(&pool, events, Some(2))
+                .await
+                .unwrap();
+            let which = if of == "workspace" { "w" } else { "s" };
+            let (mut rows_of, mut before) = (Vec::new(), String::new());
+            for n in 1..=120 {
+                let target = if n == 60 { &code_id } else { "documents/paper" };
+                let mut event = json!({"_key": format!("{n}"), "sequence": n, "request_hash": "h",
+                    "request": {"target": target}, "previous_hash": before});
+                event[of] = json!(which);
+                before = event_hash(&event);
+                event["event_hash"] = json!(before);
+                rows_of.push(event);
+            }
+            crud::insert_documents(&pool, events, &rows_of, false)
+                .await
+                .unwrap();
+            let head = match last {
+                "state" => json!({"state": {"last_event_hash": before}}),
+                _ => json!({"last_event_hash": before}),
+            };
+            let aql = "UPDATE @key WITH @head IN @@heads";
+            rows(
+                &pool,
+                aql,
+                json!({"key": which, "head": head, "@heads": heads}),
+            )
+            .await;
+        }
+
+        let reply = sent(&pool, &files, vec![taken_back(10)]).await;
+        // The links to rows that were there: from `cites` and from `compliance_edges`.
+        assert_eq!(reply["withheld"]["links_cut"], 2, "{reply}");
+        assert!(reply.get("readings_left").is_none(), "{reply}");
+        assert_no_name(&pool, &[]).await;
+
+        let compliance = all(&pool, "compliance_edges").await;
+        assert_eq!(compliance.len(), 1);
+        assert_eq!(compliance[0]["summary"], "kept");
+        assert_eq!(compliance[0]["_to"], "smell_specs/CS_01");
+        assert_eq!(all(&pool, "cites").await.len(), 4);
+        let calls = all(&pool, "codebase_calls_edges").await;
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0]["_key"], "elsewhere");
+        let entry = get(&pool, "hades_ws_entries", "e").await;
+        assert_eq!(entry["note"], "kept");
+        let target = entry["target"].as_str().unwrap();
+        assert!(target.starts_with("codebase_files/removed_"), "{target}");
+        for (events, head, last) in [
+            (
+                "hades_ws_events",
+                ("hades_ws_workspaces", "w"),
+                "/last_event_hash",
+            ),
+            (
+                "hades_reading_events",
+                ("hades_reading_sessions", "s"),
+                "/state/last_event_hash",
+            ),
+        ] {
+            let aql = "FOR e IN @@events SORT e.sequence RETURN e";
+            let log = rows(&pool, aql, json!({"@events": events})).await;
+            assert_eq!(log.len(), 120);
+            let mut before = json!("");
+            for event in &log {
+                assert_eq!(event["previous_hash"], before, "{event}");
+                assert_eq!(event["event_hash"], event_hash(event), "{event}");
+                assert_eq!(event["names_removed"] == true, event["sequence"] == 60);
+                before = event["event_hash"].clone();
+            }
+            let head = get(&pool, head.0, head.1).await;
+            assert_eq!(head.pointer(last), Some(&before), "{head}");
+            assert!(head.to_string().contains("kept"), "{head}");
+        }
+    })
+    .await;
+}
+
+// Files that fail
+
+fn file_to_read(n: u32) -> ToRead {
+    ToRead {
+        key: key(n),
+        names: vec![],
+        content_hash: hash(n),
+        size: 1,
+        alone: false,
+    }
+}
+
+async fn tried(pool: &ArangoPool, before: Option<u32>, n: u32, job: &str) {
+    let before = before.map(key);
+    reading::trying(pool, before.as_deref(), &key(n), &hash(n), job)
+        .await
+        .unwrap();
+}
+
+/// A file that failed waits no more, so its project is read and the next files get their
+/// turn. Each read names it.
+#[tokio::test]
+async fn a_failed_file_is_named_and_holds_up_nothing() {
+    with_home("read_failed", |pool| async move {
+        home_with_code_and_papers(&pool).await;
+        for one in [document(20, 20), code(10, 10, 1, &["main.py"])] {
+            reading::intend(&pool, &[one]).await.unwrap();
+        }
+        read(&pool, code(11, 11, 1, &["src", "lib.py"])).await;
+        let failed = async |n, reason, fault| {
+            reading::note_failure(&pool, &file_to_read(n), reason, "why", fault)
+                .await
+                .unwrap();
+        };
+        failed(10, "not_utf8", Fault::File).await;
+        failed(20, "extract", Fault::Doubt).await;
+        links::drop_empty(&pool).await.unwrap();
+        let next = plan(&pool, None, 100).await;
+        assert!(
+            next.code.is_empty() && next.documents.is_empty(),
+            "{next:?}"
+        );
+        assert_eq!((next.counts.cannot_read, next.failed_documents), (2, 1));
+        assert_eq!(next.counts.left, 0);
+        let mut told: Vec<_> = next
+            .failed
+            .iter()
+            .map(|one| (&*one.key, one.reason))
+            .collect();
+        told.sort();
+        assert_eq!(told, [(&*key(10), "not_utf8"), (&*key(20), "extract")]);
+        assert_eq!(next.failed[0].detail, "why");
+
+        // Named, with other bytes, and a day later for the one in doubt.
+        assert_eq!(keys(&plan(&pool, Some(&[20]), 100).await.documents), [20]);
+        let aql = format!(
+            "UPDATE @key WITH {{failed: {{at: \"2020-01-01T00:00:00.000000000Z\"}}}} IN {READING}"
+        );
+        for n in [10, 20] {
+            rows(&pool, &aql, json!({"key": key(n)})).await;
+        }
+        let next = plan(&pool, None, 100).await;
+        assert_eq!(keys(&next.documents), [20]);
+        assert!(next.code.is_empty());
+        let aql = format!("UPDATE @key WITH {{content_hash: @hash}} IN {FILES}");
+        rows(&pool, &aql, json!({"key": key(10), "hash": hash(99)})).await;
+        assert_eq!(keys(&plan(&pool, None, 100).await.code[0].files), [10]);
+
+        // What failed from outside waits, and a reading that is stored clears it all.
+        failed(20, "embed", Fault::Outside).await;
+        assert_eq!(get(&pool, READING, &key(20)).await["failed"], Value::Null);
+        failed(20, "extract", Fault::File).await;
+        read(&pool, document(20, 20)).await;
+        let edge = get(&pool, READING, &key(20)).await;
+        for field in ["failed", "trying", "lost"] {
+            assert_eq!(edge[field], Value::Null, "{edge}");
+        }
+    })
+    .await;
+}
+
+/// The file at which a read died is named by the next one, and the others go on.
+#[tokio::test]
+async fn the_file_at_which_a_read_died_is_blamed() {
+    with_home("read_died", |pool| async move {
+        home_with_code_and_papers(&pool).await;
+        for one in [
+            document(20, 20),
+            code(10, 10, 1, &["main.py"]),
+            code(11, 11, 1, &["src", "lib.py"]),
+        ] {
+            reading::intend(&pool, &[one]).await.unwrap();
+        }
+        tried(&pool, None, 10, "j1").await;
+        tried(&pool, Some(10), 11, "j1").await;
+        assert_eq!(get(&pool, READING, &key(10)).await["trying"], Value::Null);
+        reading::blame_the_last(&pool).await.unwrap();
+        let next = plan(&pool, None, 100).await;
+        assert_eq!(
+            (&*next.failed[0].key, next.failed[0].reason),
+            (&*key(11), "stopped")
+        );
+        assert_eq!(keys(&next.code[0].files), [10]);
+        assert_eq!(keys(&next.documents), [20]);
+        assert_eq!(
+            keys(&plan(&pool, Some(&[11]), 100).await.code[0].files),
+            [11]
+        );
+
+        // A read that was ended from outside blames nobody the first time.
+        tried(&pool, None, 10, "j2").await;
+        reading::ended_from_outside(&pool, "j1").await.unwrap();
+        assert_eq!(get(&pool, READING, &key(10)).await["trying"]["job"], "j2");
+        reading::ended_from_outside(&pool, "j2").await.unwrap();
+        reading::blame_the_last(&pool).await.unwrap();
+        assert_eq!(keys(&plan(&pool, None, 100).await.code[0].files), [10]);
+        // It was tried once more.
+        tried(&pool, None, 10, "j3").await;
+        reading::ended_from_outside(&pool, "j3").await.unwrap();
+        assert!(plan(&pool, None, 100).await.code.is_empty());
+    })
+    .await;
+}
+
+/// Documents are read side by side. Nobody can tell which of them ended the read, so
+/// each is taken alone once.
+#[tokio::test]
+async fn of_two_files_at_once_none_is_blamed_before_it_was_alone() {
+    with_home("read_died_beside", |pool| async move {
+        let mut ops = vec![add(1, "root", "Papers", folder(1, false))];
+        ops.extend((20..23).map(|n| add(n, &key(1), &format!("{n}.md"), file(n))));
+        applied(&pool, ops).await;
+        choose(&pool, &[&key(1)]).await;
+        kept(&pool, 20..23).await;
+        for n in 20..23 {
+            reading::intend(&pool, &[document(n, n)]).await.unwrap();
+        }
+        for n in [20, 21] {
+            tried(&pool, None, n, "j1").await;
+        }
+        reading::blame_the_last(&pool).await.unwrap();
+        let next = plan(&pool, None, 100).await;
+        assert!(next.failed.is_empty(), "{next:?}");
+        let alone: Vec<bool> = next.documents.iter().map(|one| one.alone).collect();
+        assert_eq!(
+            (keys(&next.documents), alone),
+            (vec![20, 21, 22], vec![true, true, false])
+        );
+        // One goes well, and the other ends its read again.
+        tried(&pool, None, 20, "j2").await;
+        reading::untry(&pool, &key(20)).await.unwrap();
+        tried(&pool, None, 21, "j2").await;
+        reading::blame_the_last(&pool).await.unwrap();
+        let next = plan(&pool, None, 100).await;
+        assert_eq!(keys(&next.documents), [20, 22]);
+        assert!(!next.documents[0].alone);
+        assert_eq!(next.failed[0].key, key(21));
+    })
+    .await;
+}
+
+/// The first read of a file was cut off, and then the file was deleted. The map has no
+/// row for it any more, and what the read had stored goes in the background.
+#[tokio::test]
+async fn what_a_cut_off_read_left_of_a_gone_file_goes_when_no_read_runs() {
+    with_home("read_cut_off_gone", |pool| async move {
+        home_with_code_and_papers(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        reading::intend(&pool, &[document(20, 20)]).await.unwrap();
+        let row = json!({"_key": key(20), "source": "home_map", "text": "secret"});
+        drop(crud::create_collection(&pool, "documents", Some(2)).await);
+        crud::insert_documents(&pool, "documents", &[row], true)
+            .await
+            .unwrap();
+        applied(&pool, vec![went(20)]).await;
+        assert_eq!(state(&pool, 20).await, "no row");
+        let running = files.read_lock().unwrap().expect("nothing reads");
+        assert!(home::reconcile_for_test(&pool, &files).await.is_err());
+        assert_ne!(get(&pool, "documents", &key(20)).await, Value::Null);
+        drop(running);
+        home::reconcile_for_test(&pool, &files).await.unwrap();
+        assert_eq!(get(&pool, "documents", &key(20)).await, Value::Null);
+        assert_eq!(get(&pool, READING, &key(20)).await, Value::Null);
+    })
+    .await;
+}
+
+/// At one place there can be one file after another. The row that is there is then no
+/// reading of the first one, and leads to it from no search.
+#[tokio::test]
+async fn a_code_row_belongs_to_the_file_that_it_names() {
+    with_home("read_replaced", |pool| async move {
+        home_with_code_and_papers(&pool).await;
+        let one = code(10, 10, 1, &["main.py"]);
+        read(&pool, one.clone()).await;
+        assert_eq!(plan(&pool, None, 100).await.counts.current, 1);
+        let code_key = one.to.split_once('/').unwrap().1;
+        rows(
+            &pool,
+            "UPDATE @key WITH {home_file: @file} IN codebase_files",
+            json!({"key": code_key, "file": key(11)}),
+        )
+        .await;
+        let next = plan(&pool, None, 100).await;
+        assert_eq!(keys(&next.code[0].files), [10, 11]);
+        let mut hits = [json!({"parent_key": code_key, "home_file": key(10)})];
+        home::place::add_places_for_test(&pool, &mut hits, "codebase_files").await;
+        assert_eq!(hits[0]["source_rel"], Value::Null, "{hits:?}");
     })
     .await;
 }

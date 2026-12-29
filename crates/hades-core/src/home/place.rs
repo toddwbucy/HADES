@@ -16,6 +16,7 @@ use super::reading::DOCUMENTS;
 use super::rules::valid_key;
 use super::view::NamedCopy;
 use super::{COLLECTION_NOT_FOUND, FILES, MAX_NAME_BYTES, READING};
+use crate::db::collections::CODEBASE;
 use crate::db::query::{self, FoldLimits};
 use crate::db::{ArangoError, ArangoPool};
 use crate::dispatch::HandlerError;
@@ -39,7 +40,8 @@ pub struct Source {
 }
 
 /// The files that lead to these readings, at most `most` of them. Where two files name
-/// one reading, the present one comes first.
+/// one reading, the present one comes first. A code row says itself whose it is: at one
+/// place there can be one file after another.
 async fn files_of(
     pool: &ArangoPool,
     readings: &BTreeSet<&str>,
@@ -48,6 +50,7 @@ async fn files_of(
     let aql = format!(
         "FOR e IN {READING} FILTER e._to IN @ids AND e.leaving != true \
            LET d = DOCUMENT(e._from) FILTER d != null AND IS_SAME_COLLECTION(\"{FILES}\", d) \
+           FILTER NOT STARTS_WITH(e._to, \"{code}/\") OR DOCUMENT(e._to).home_file == d._key \
            SORT d.present DESC, d._key LIMIT @most \
            RETURN {{reading: e._to, _key: d._key, \
              name: IS_STRING(d.name) ? LEFT(d.name, {}) : null, \
@@ -56,7 +59,8 @@ async fn files_of(
              route: IS_STRING(d.route) ? LEFT(d.route, 33) : null, \
              size: IS_NUMBER(d.size) ? d.size : null, link: d.link != false, \
              present: d.present == true}}",
-        MAX_NAME_BYTES + 1
+        MAX_NAME_BYTES + 1,
+        code = CODEBASE.files,
     );
     let limits = FoldLimits {
         batch_size: 100,

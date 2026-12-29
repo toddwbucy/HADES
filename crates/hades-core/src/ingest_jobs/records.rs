@@ -5,9 +5,10 @@ use crate::db::{ArangoPool, crud, query};
 use crate::dispatch::HandlerError;
 use crate::home::HomeRead;
 use crate::home::files::UserFiles;
-use crate::home::reading::Which;
+use crate::home::reading::{self, Which};
 use futures::FutureExt;
 use serde_json::{Value, json};
+use std::os::unix::process::ExitStatusExt;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -361,6 +362,8 @@ pub(crate) async fn close_dead_reads(
         if super::owns(pool.database(), &job) {
             continue;
         }
+        // Before its row is closed, so that a failure here is made good the next time.
+        reading::ended_from_outside(pool, &job).await?;
         let update = failed("the backend stopped while this read was running");
         if !persist(pool, &job, &update).await {
             return Err(service("an ended read could not be closed"));
@@ -406,16 +409,90 @@ impl Leftovers {
     }
 }
 
-/// [`outcome`] of a home read. What the child wrote to stderr is not kept: it names
+/// How the process of a home read ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// By itself, with a report.
+    Itself,
+    /// Something outside of it ended it: this service, its time limit or a person.
+    Outside,
+    /// It died. A file did that most likely, by the depth of its nesting or its need
+    /// for memory.
+    Died,
+}
+
+impl End {
+    /// `None`: this service ended it.
+    fn of(output: Option<&super::process::Output>) -> Self {
+        // Nothing in a process sends itself one of these: hangup, interrupt, terminate.
+        const ASKED_TO_END: [i32; 3] = [1, 2, 15];
+        let Some(output) = output else {
+            return Self::Outside;
+        };
+        if output
+            .status
+            .signal()
+            .is_some_and(|signal| ASKED_TO_END.contains(&signal))
+        {
+            Self::Outside
+        } else if serde_json::from_slice::<Value>(&output.stdout).is_ok() {
+            Self::Itself
+        } else {
+            Self::Died
+        }
+    }
+}
+
+/// How the process of a home read ended, for the log of this service. No text of the
+/// process is in it, because that can name a file.
+fn log_end(job: &str, end: End, output: Option<&super::process::Output>) {
+    let code = output.and_then(|output| output.status.code());
+    let signal = output.and_then(|output| output.status.signal());
+    if end == End::Itself {
+        tracing::info!(job, ?code, "a home read ended");
+    } else {
+        tracing::warn!(
+            job,
+            ?end,
+            ?code,
+            ?signal,
+            "a home read ended without a report"
+        );
+    }
+}
+
+/// Settle the marks of a home read on the files that it was at when it ended. After a
+/// death they stay: the next read finds them, and names the file.
+async fn end_marks(pool: &ArangoPool, job: &str, end: End) {
+    let settled = async {
+        match end {
+            End::Itself => reading::ended(pool, job).await,
+            End::Outside => reading::ended_from_outside(pool, job).await,
+            End::Died => Ok(()),
+        }
+    };
+    if !matches!(timeout(WRITE_TIMEOUT, settled).await, Ok(Ok(()))) {
+        tracing::warn!(job, "the marks of an ended read were not settled");
+    }
+}
+
+/// The text for a home read that ended without a report.
+const NO_REPORT: &str = "it ended without a report. The next read names the file it was at, \
+     and goes on with the others";
+
+/// [`outcome`] of a home read. What the child wrote to stderr is dropped: it names
 /// files, the row stays when one of them is made private, and no one cleans it. The
-/// envelope says what failed, by key.
+/// envelope says what failed, by key. The log of this service has the job and how its
+/// process ended, and no text of it.
 fn home_outcome(output: super::process::Output, files: &UserFiles) -> Value {
+    let died = End::of(Some(&output)) == End::Died;
     let mut row = outcome(output);
     if let Some(detail) = row["detail"].as_str() {
         let first = detail.lines().next().unwrap_or_default().to_owned();
         let told = row["result"]["data"]["error"].as_str();
         row["detail"] = match told {
             Some(told) => json!(format!("{first}\n{told}")),
+            None if died => json!(format!("{first}\n{NO_REPORT}")),
             None => json!(first),
         };
     }
@@ -563,7 +640,14 @@ async fn own_start(
         }
     };
     let _ = reply.send(Ok(started));
-    let update = match child.finish(shutdown).await {
+    let finished = child.finish(shutdown).await;
+    // Before another read can start: it looks for the marks that this one left.
+    if let Leftovers::Home { .. } = &leftovers {
+        let end = End::of(finished.as_ref().ok());
+        log_end(job, end, finished.as_ref().ok());
+        end_marks(&pool, job, end).await;
+    }
+    let update = match finished {
         Ok(output) => leftovers.outcome(output),
         Err(error) => failed(&error.to_string()),
     };
@@ -649,7 +733,7 @@ fn outcome(output: super::process::Output) -> Value {
         let reason = if output.status.success() {
             "ingest returned malformed JSON".to_owned()
         } else {
-            format!("exit status {}", output.status)
+            output.status.to_string()
         };
         Some(format!("{reason}\n{diagnostic}"))
     };
@@ -755,7 +839,6 @@ mod tests {
     }
 
     fn ended(code: i32, stdout: Value, stderr: &str) -> crate::ingest_jobs::process::Output {
-        use std::os::unix::process::ExitStatusExt;
         crate::ingest_jobs::process::Output {
             status: std::process::ExitStatus::from_raw(code << 8),
             stdout: stdout.to_string().into_bytes(),
@@ -779,11 +862,39 @@ mod tests {
         );
         let row = home_outcome(output, &users_folder());
         assert_eq!(row["status"], "partial");
-        assert_eq!(row["detail"], "exit status exit status: 1");
+        assert_eq!(row["detail"], "exit status: 1");
         let told = &row["result"]["data"]["failed"][0]["detail"];
         assert_eq!(told, "cannot open <files>/view-1/x");
         let row = row.to_string();
         assert!(!row.contains(folder) && !row.contains("salary"), "{row}");
+    }
+
+    /// Only a process that ended without a report was ended by what it read, and a signal
+    /// that asks a process to end comes from outside.
+    #[test]
+    fn a_death_is_told_from_an_end_and_a_stop() {
+        let died = |raw: i32| {
+            let mut output = ended(0, Value::Null, "thread overflowed at salary.py");
+            output.stdout.clear();
+            output.status = std::process::ExitStatus::from_raw(raw);
+            output
+        };
+        let report = ended(1, json!({"data": {"outcome": "partial"}}), "");
+        for (output, end) in [
+            (Some(report), End::Itself),
+            (None, End::Outside),
+            // SIGTERM, SIGABRT of a stack that ran over, SIGKILL for memory, a panic.
+            (Some(died(15)), End::Outside),
+            (Some(died(6)), End::Died),
+            (Some(died(9)), End::Died),
+            (Some(died(101 << 8)), End::Died),
+        ] {
+            assert_eq!(End::of(output.as_ref()), end);
+        }
+        let row = home_outcome(died(6), &users_folder());
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["detail"], format!("signal: 6 (SIGABRT)\n{NO_REPORT}"));
+        assert!(!row.to_string().contains("salary"), "{row}");
     }
 
     #[test]
@@ -798,7 +909,7 @@ mod tests {
         assert_eq!(row["status"], "failed");
         assert_eq!(
             row["detail"],
-            "exit status exit status: 1\nthe embedding service is away"
+            "exit status: 1\nthe embedding service is away"
         );
     }
 

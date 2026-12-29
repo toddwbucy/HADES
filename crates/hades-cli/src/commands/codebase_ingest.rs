@@ -41,6 +41,10 @@ use hades_core::db::crud;
 use hades_core::db::keys;
 use hades_core::db::query::ExecutionTarget;
 use hades_core::db::{ArangoErrorKind, ArangoPool};
+use hades_core::home::{
+    fault::{Fault, fixed_text},
+    reading,
+};
 pub(crate) use hades_core::ingest_routing::discovery::discover_by_route;
 use hades_core::ingest_routing::discovery::{SKIP_DIRS, UnhandledFile, shebang_of};
 use hades_core::persephone::embedding::EmbeddingClient;
@@ -63,11 +67,20 @@ struct FileResult {
     /// The summary keeps this diagnostic separate from database write failures.
     #[serde(skip_serializing_if = "Option::is_none")]
     embedding_error: Option<String>,
+    /// Whose fault a failure is, in a home read alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fault: Option<Fault>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     duration_ms: u64,
+}
+
+/// Why the chunks of a file have no vectors.
+struct NotEmbedded {
+    message: String,
+    fault: Fault,
 }
 
 /// Codebase ingest command failed with partial results.
@@ -130,12 +143,30 @@ pub struct HomeSource {
     /// Files that are read already. The others are linked to them, and they are
     /// never stored again.
     pub context: Vec<HomeFile>,
+    /// The key of the job, for the mark on the file that is worked on.
+    pub job: String,
+}
+
+impl HomeSource {
+    /// Say on its edge that this file is worked on, and take that off the last one.
+    ///
+    /// One that cannot be written stops nothing: the read goes on, and only a file
+    /// that ends the whole process would then have no name.
+    async fn at(&self, db: &ArangoPool, last: &mut Option<String>, file: &HomeFile) {
+        let marked = reading::trying(db, last.as_deref(), &file.key, &file.hash, &self.job).await;
+        if let Err(error) = marked {
+            warn!(file = %file.key, %error, "the file that is read is not marked");
+        }
+        *last = Some(file.key.clone());
+    }
 }
 
 pub struct HomeFile {
     pub path: PathBuf,
     /// The key of the file's row in the home map.
     pub key: String,
+    /// The hash of its bytes, as the map has it.
+    pub hash: String,
 }
 
 /// What one file is in a run.
@@ -159,6 +190,7 @@ fn left_out(rel_path: &str) -> FileResult {
         num_chunks: None,
         num_embeddings: None,
         embedding_error: None,
+        fault: None,
         skipped: Some(true),
         error: Some("not linked to: the stored row is not this file as it was read".into()),
         duration_ms: 0,
@@ -448,7 +480,12 @@ pub async fn run_phase(
     let total_files = files.len();
     // What a project is linked to comes first, so that a stop leaves it out of
     // nothing that is stored.
-    for file in home.into_iter().flat_map(|home| &home.context) {
+    let mut marked = None;
+    for (home, file) in home
+        .into_iter()
+        .flat_map(|home| home.context.iter().map(move |file| (home, file)))
+    {
+        home.at(&db, &mut marked, file).await;
         let rel_path = rel_path_for(&base, &file.path);
         let role = Role::Context;
         let read = ingest_file(
@@ -523,7 +560,10 @@ pub async fn run_phase(
                 || (has_shebang && shebang_lang.is_none() && lang_override.is_none()));
 
         let role = match home {
-            Some(home) => Role::Home(&home.files[idx].key),
+            Some(home) => {
+                home.at(&db, &mut marked, &home.files[idx]).await;
+                Role::Home(&home.files[idx].key)
+            }
             None => Role::Tree,
         };
         let result = async {
@@ -599,6 +639,7 @@ pub async fn run_phase(
                 }
                 results.push(FileResult {
                     duration_ms: duration,
+                    fault: r.fault.filter(|_| home.is_some()),
                     ..r
                 })
             }
@@ -612,12 +653,24 @@ pub async fn run_phase(
                     num_chunks: None,
                     num_embeddings: None,
                     embedding_error: None,
+                    fault: home.map(|_| Fault::of(&e)),
                     skipped: None,
-                    error: Some(format!("{e:#}")),
+                    // The report of a home read keeps no text that can name another file.
+                    error: Some(match home {
+                        Some(_) => fixed_text(&e),
+                        None => format!("{e:#}"),
+                    }),
                     duration_ms: duration,
                 });
             }
         }
+    }
+
+    // What follows is about all files together, so no one of them is to blame.
+    if let Some(file) = &marked
+        && let Err(error) = reading::untry(&db, file).await
+    {
+        warn!(%file, %error, "the mark of the last file stays until the job ends");
     }
 
     // Resolve Python import graph edges (file→symbol where possible, file→file fallback).
@@ -1041,7 +1094,7 @@ async fn prepare_embeddings(
     Vec<hades_core::chunking::TextChunk>,
     Vec<usize>,
     Vec<Value>,
-    Option<String>,
+    Option<NotEmbedded>,
     Option<hades_core::chunking::windows::WindowPlan>,
 )> {
     let Some(client) = embedder.filter(|_| !chunks.is_empty()) else {
@@ -1079,7 +1132,10 @@ async fn prepare_embeddings(
             Vec::new(),
             Vec::new(),
             Vec::new(),
-            Some(e.to_string()),
+            Some(NotEmbedded {
+                message: e.to_string(),
+                fault: Fault::of(&e),
+            }),
             None,
         )),
     }
@@ -1690,6 +1746,7 @@ async fn ingest_file(
             num_chunks: None,
             num_embeddings: None,
             embedding_error: None,
+            fault: None,
             skipped: Some(true),
             error: Some("higher-fidelity stored analysis preserved".to_string()),
             duration_ms: 0,
@@ -1724,6 +1781,7 @@ async fn ingest_file(
             num_chunks: None,
             num_embeddings: None,
             embedding_error: None,
+            fault: None,
             skipped: Some(true),
             error: None,
             duration_ms: 0,
@@ -1866,7 +1924,8 @@ async fn ingest_file(
             num_symbols: None,
             num_chunks: None,
             num_embeddings: None,
-            embedding_error: Some(error.clone()),
+            embedding_error: Some(error.message.clone()),
+            fault: Some(error.fault),
             skipped: Some(false),
             error: Some("embedding preparation failed; committed file graph retained".into()),
             duration_ms: 0,
@@ -1952,7 +2011,8 @@ async fn ingest_file(
         num_symbols: Some(num_sym),
         num_chunks: Some(num_chk),
         num_embeddings: Some(num_embeddings_written),
-        embedding_error,
+        embedding_error: None,
+        fault: None,
         skipped: None,
         error: None,
         duration_ms: 0,
@@ -2277,6 +2337,7 @@ async fn ingest_unparsed_file(
             num_chunks: None,
             num_embeddings: None,
             embedding_error: None,
+            fault: None,
             skipped: Some(true),
             error: Some("higher-fidelity stored analysis preserved".to_string()),
             duration_ms: 0,
@@ -2294,6 +2355,7 @@ async fn ingest_unparsed_file(
             num_chunks: None,
             num_embeddings: None,
             embedding_error: None,
+            fault: None,
             skipped: Some(true),
             error: None,
             duration_ms: 0,
@@ -2344,7 +2406,8 @@ async fn ingest_unparsed_file(
             num_symbols: None,
             num_chunks: None,
             num_embeddings: None,
-            embedding_error: Some(error.clone()),
+            embedding_error: Some(error.message.clone()),
+            fault: Some(error.fault),
             skipped: Some(false),
             error: Some("embedding preparation failed; committed file graph retained".into()),
             duration_ms: 0,
@@ -2407,7 +2470,8 @@ async fn ingest_unparsed_file(
         num_symbols: Some(0),
         num_chunks: Some(num_chk),
         num_embeddings: Some(num_embeddings_written),
-        embedding_error,
+        embedding_error: None,
+        fault: None,
         skipped: None,
         error: None,
         duration_ms: 0,
@@ -4083,11 +4147,13 @@ mod tests {
     fn a_home_source_takes_its_namespace_and_not_its_path() {
         let key = |base: &str| {
             let home = HomeSource {
+                job: "j".into(),
                 base: PathBuf::from(base),
                 namespace: "4f".repeat(16),
                 files: vec![HomeFile {
                     path: Path::new(base).join("src/lib.rs"),
                     key: "0a".repeat(16),
+                    hash: "0b".repeat(32),
                 }],
                 context: Vec::new(),
             };

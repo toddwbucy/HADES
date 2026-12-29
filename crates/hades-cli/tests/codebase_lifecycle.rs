@@ -1030,6 +1030,8 @@ fn assert_wall_kept_its_secrets(fx: &AccountFixture, log: &Path, seen: &[String]
 async fn account_wall_over_mcp() {
     with_temp_accounts("mcpwall", |fx| async move {
         let embedder = Embedder::new().await;
+        // A read of chosen files needs both services, also when it holds no document.
+        let extractor = home_read_outcomes::stand_in_extractor(&embedder);
         let tree = tempfile::tempdir().unwrap();
         let source = tree.path().join("source");
         std::fs::create_dir(&source).unwrap();
@@ -1301,6 +1303,7 @@ async fn account_wall_over_mcp() {
 
         // 8. No secret reached the log or a client.
         assert_wall_kept_its_secrets(&fx, &log, &seen);
+        extractor.abort();
     })
     .await;
 }

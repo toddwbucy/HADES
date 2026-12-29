@@ -18,8 +18,9 @@ use serde_json::{Value, json};
 use super::choice::Choices;
 use super::choose::statement;
 use super::covered::{Road, Upload, roads, upload_of};
+use super::fault::Fault;
 use super::list::{SERVER_BYTES, folders_of, parent_of, read_error};
-use super::rules::now_stamp;
+use super::rules::{now_stamp, stamp_before};
 use super::{
     FILES, MAX_CODE_BYTES, MAX_NAME_BYTES, READ_MAX_FILES, READING, ROOT_KEY, VIEW_MAX_DEPTH,
     VIEW_MAX_PATH, choices, in_transaction,
@@ -35,9 +36,11 @@ pub(super) const DOCUMENTS: &str = "documents";
 /// Rows of the map that are held at once.
 const PAGE: usize = 2_000;
 /// Rows in one response, and the largest such response. A row is under 5 KB, as in
-/// `put.rs`, and its edge adds under 600 bytes.
+/// `put.rs`, and its edge adds under 2 KB.
 const ROWS_AT_ONCE: u32 = 100;
-const ROWS_BYTES: usize = 640 * 1024;
+const ROWS_BYTES: usize = 800 * 1024;
+/// The longest text of one failure, in characters.
+pub const MAX_DETAIL: usize = 300;
 /// Where a text that is short in every good row is cut, one more than a hash has.
 const CUT: usize = 65;
 /// Where an id is cut. The longest is a code key: 101 characters, and the
@@ -63,6 +66,8 @@ pub struct ToRead {
     pub names: Vec<String>,
     pub content_hash: String,
     pub size: u64,
+    /// A read died while it was at this file and others, so it is read alone.
+    pub alone: bool,
 }
 
 /// The files of one code root.
@@ -85,8 +90,11 @@ pub struct ReadPlan {
     pub counts: Counts,
     /// The named files that are not read. Empty when no file was named.
     pub not_read: Vec<NotRead>,
-    /// At most [`MAX_FAILED`] of the files that no read can take.
+    /// At most [`MAX_FAILED`] of the files that no read can take, with those that an
+    /// earlier read could not take as they are.
     pub failed: Vec<Unreadable>,
+    /// How many of `counts.cannot_read` are documents.
+    pub failed_documents: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
@@ -103,7 +111,8 @@ pub struct Counts {
     pub not_taken: u64,
     /// Files that wait and do not fit into this job.
     pub left: u64,
-    /// Files that no read can take: too large, too deep, or in a root too large.
+    /// Files that no read can take: too large, too deep, in a root too large, or
+    /// failed in an earlier read with the bytes that they still have.
     pub cannot_read: u64,
     /// Files that nothing here reads, by extension.
     pub unrouted: BTreeMap<String, u64>,
@@ -118,6 +127,39 @@ pub struct Which {
     pub only: Option<Vec<String>>,
     /// Readings made before this time are made again.
     pub older_than: Option<String>,
+}
+
+/// How long a failure stands whose cause may not be the file. An extractor that lacks
+/// a model says the same of each file as one that cannot read it.
+const DOUBT_LASTS: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What a look at the map is asked for.
+#[derive(Debug, Default)]
+struct Asked<'a> {
+    older_than: Option<&'a str>,
+    /// The request names the file, so it is tried again whatever happened to it.
+    named: bool,
+    /// A failure in doubt from before this time is tried again.
+    doubt_until: String,
+}
+
+impl<'a> Asked<'a> {
+    fn new(older_than: Option<&'a str>, named: bool) -> Self {
+        Self {
+            older_than,
+            named,
+            doubt_until: stamp_before(DOUBT_LASTS),
+        }
+    }
+
+    /// Whether the failure on the edge stands for a file with this content.
+    fn stands(&self, failed: &Value, hash: &str) -> bool {
+        let before = |time: &str| failed["at"].as_str().is_none_or(|at| at < time);
+        failed["hash"] == hash
+            && !self.named
+            && !self.older_than.is_some_and(before)
+            && !(failed["doubt"] == true && before(&self.doubt_until))
+    }
 }
 
 /// A named file that is not read, and why.
@@ -179,6 +221,8 @@ enum Verdict {
     NeedsBytes,
     /// No read can take it, for this reason.
     Unreadable(&'static str),
+    /// An earlier read could not take these bytes.
+    Failed(&'static str, String),
     Current(Place),
     Read(Place),
 }
@@ -190,7 +234,7 @@ fn judge(
     reading: &Value,
     road: Option<&Road>,
     choices: &Choices,
-    older_than: Option<&str>,
+    asked: &Asked<'_>,
 ) -> Verdict {
     if row.is_null() {
         return Verdict::NotMapped;
@@ -231,16 +275,37 @@ fn judge(
             None => return Verdict::Unreadable("too_deep"),
         }
     };
-    let old = older_than.is_some_and(|than| reading["read_at"].as_str().is_none_or(|at| at < than));
+    let failed = &reading["failed"];
+    let stopped = failed["reason"] == STOPPED;
+    let old = asked
+        .older_than
+        .is_some_and(|than| reading["read_at"].as_str().is_none_or(|at| at < than));
     let current = reading["whole"] == true
         && reading["hash"] == hash
         && reading["to"] == place.id(key).as_str()
         && !old;
-    if current {
+    // A file that ended a read is not parsed for the links of others either.
+    if (stopped || !current) && asked.stands(failed, hash) {
+        let detail = failed["detail"].as_str().unwrap_or_default();
+        Verdict::Failed(reason_text(&failed["reason"]), detail.into())
+    } else if current {
         Verdict::Current(place)
     } else {
         Verdict::Read(place)
     }
+}
+
+/// The reason of a file at which a read died.
+const STOPPED: &str = "stopped";
+const STOPPED_DETAIL: &str = "the read of it ended the whole job. It is tried again when it \
+     has other bytes, with --again, and when a request names it";
+
+/// The one spelling of a stored reason.
+fn reason_text(stored: &Value) -> &'static str {
+    ["extract", "embed", "not_utf8", STOPPED]
+        .into_iter()
+        .find(|reason| stored == reason)
+        .unwrap_or("store")
 }
 
 /// The code root of a file and its place below it.
@@ -309,6 +374,8 @@ struct Seen {
     key: String,
     row: Value,
     verdict: Verdict,
+    /// See [`ToRead::alone`].
+    alone: bool,
 }
 
 impl Seen {
@@ -321,6 +388,7 @@ impl Seen {
             },
             content_hash: self.row["content_hash"].as_str().unwrap_or_default().into(),
             size: self.row["size"].as_u64().unwrap_or_default(),
+            alone: self.alone,
         }
     }
 }
@@ -337,7 +405,8 @@ enum Part<'a> {
 
 /// What a query gives of the file row `d` and its edge `e`, bounded whatever is
 /// stored, as in `put.rs`. `whole` says that the row at the end of the edge is
-/// there, and that a code file does not wait for its links.
+/// there, that a code file does not wait for its links, and that it is of this file: at one
+/// place there can be one file after another.
 fn seen_aql() -> String {
     let text = |of: &str, field: &str, cut: usize| {
         format!("IS_STRING({of}.{field}) ? LEFT({of}.{field}, {cut}) : null")
@@ -366,15 +435,26 @@ fn seen_aql() -> String {
     let (documents, files) = (DOCUMENTS, CODEBASE.files);
     format!(
         "{{ row: d == null ? null : {{ {row} }}, reading: e == null ? null : {{ \
-           to: {to}, hash: {hash}, root: {root}, read_at: {read_at}, \
+           to: {to}, hash: {hash}, root: {root}, read_at: {read_at}, lost: {lost}, \
+           failed: e.failed == null ? null : {{ {failed} }}, \
            whole: LENGTH(FOR x IN {documents} FILTER x._id == e._to LIMIT 1 RETURN 1) \
              + LENGTH(FOR x IN {files} FILTER x._id == e._to \
-                 AND x.relationships_pending != true LIMIT 1 RETURN 1) > 0 }} }}",
+                 AND x.relationships_pending != true AND x.home_file == e._key \
+                 LIMIT 1 RETURN 1) > 0 }} }}",
         row = row.join(", "),
         to = text("e", "_to", CUT_ID),
         hash = text("e", "hash", CUT),
         root = text("e", "root", CUT),
         read_at = text("e", "read_at", CUT),
+        lost = text("e", "lost", CUT),
+        failed = [
+            format!("hash: {}", text("e.failed", "hash", CUT)),
+            format!("reason: {}", text("e.failed", "reason", CUT)),
+            format!("detail: {}", text("e.failed", "detail", MAX_DETAIL)),
+            format!("at: {}", text("e.failed", "at", CUT)),
+            "doubt: e.failed.doubt == true".into(),
+        ]
+        .join(", "),
     )
 }
 
@@ -404,7 +484,7 @@ async fn rows(pool: &ArangoPool, aql: &str, bind: Value) -> Result<Vec<Value>, H
 async fn decide(
     pool: &ArangoPool,
     choices: &Choices,
-    older_than: Option<&str>,
+    asked: &Asked<'_>,
     found: Vec<Value>,
     deadline: Option<Instant>,
     each: &mut (dyn FnMut(Seen) + Send),
@@ -428,8 +508,14 @@ async fn decide(
             let key = row["_key"].as_str().unwrap_or_default().to_owned();
             let reading = readings.remove(&key).unwrap_or_default();
             let road = roads.get(parent_of(&row));
-            let verdict = judge(&row, &reading, road, choices, older_than);
-            each(Seen { key, row, verdict });
+            let verdict = judge(&row, &reading, road, choices, asked);
+            let alone = !reading["lost"].is_null() && reading["lost"] == row["content_hash"];
+            each(Seen {
+                key,
+                row,
+                verdict,
+                alone,
+            });
             // As in `keep_chosen`: a name against 8,000 patterns takes a while.
             tokio::task::yield_now().await;
         }
@@ -443,7 +529,7 @@ async fn walk(
     pool: &ArangoPool,
     choices: &Choices,
     part: Part<'_>,
-    older_than: Option<&str>,
+    asked: &Asked<'_>,
     deadline: Option<Instant>,
     each: &mut (dyn FnMut(Seen) + Send),
 ) -> Result<bool, HandlerError> {
@@ -468,7 +554,7 @@ async fn walk(
         if let Some(key) = found.last().and_then(|last| last["row"]["_key"].as_str()) {
             after = key.into();
         }
-        if !decide(pool, choices, older_than, found, deadline, each).await? {
+        if !decide(pool, choices, asked, found, deadline, each).await? {
             return Ok(false);
         }
         if !more {
@@ -497,6 +583,7 @@ struct Tally {
     /// A home folder has as many code roots as repositories and choices.
     roots: BTreeMap<String, Root>,
     failed: Vec<Unreadable>,
+    failed_documents: u64,
 }
 
 impl Tally {
@@ -540,6 +627,11 @@ impl Tally {
                          below its code root"
                     ),
                 };
+                self.fail(1, seen.key, reason, detail);
+            }
+            Verdict::Failed(reason, detail) => {
+                self.failed_documents += u64::from(seen.row["route"] == "document");
+                let (reason, detail) = (*reason, detail.clone());
                 self.fail(1, seen.key, reason, detail);
             }
             Verdict::Current(place) => {
@@ -617,6 +709,7 @@ pub async fn plan_within(
 ) -> Result<ReadPlan, HandlerError> {
     let deadline = budget.map(|budget| Instant::now() + budget);
     let older_than = which.older_than.as_deref();
+    let asked = Asked::new(older_than, false);
     let choices = choices(pool).await?;
     let mut tally = Tally::default();
     let mut not_read = Vec::new();
@@ -667,7 +760,7 @@ pub async fn plan_within(
                 pool,
                 &choices,
                 Part::Roots(&roots),
-                None,
+                &Asked::new(None, false),
                 deadline,
                 &mut each,
             )
@@ -678,11 +771,11 @@ pub async fn plan_within(
     } else {
         let mut each = |seen| tally.take(seen, limit);
         tally.counts.complete =
-            walk(pool, &choices, Part::All, older_than, deadline, &mut each).await?;
+            walk(pool, &choices, Part::All, &asked, deadline, &mut each).await?;
         let taken = tally.fit(limit);
         code.extend(taken.into_iter().map(|root| (root, CodeRoot::default())));
         if !code.is_empty() && tally.counts.complete {
-            tally.counts.left += gather(pool, &choices, older_than, &mut code, limit).await?;
+            tally.counts.left += gather(pool, &choices, &asked, &mut code, limit).await?;
         }
     }
     let code = code
@@ -694,6 +787,7 @@ pub async fn plan_within(
         counts: tally.counts,
         not_read,
         failed: tally.failed,
+        failed_documents: tally.failed_documents,
     })
 }
 
@@ -705,7 +799,7 @@ pub async fn plan_within(
 async fn gather(
     pool: &ArangoPool,
     choices: &Choices,
-    older_than: Option<&str>,
+    asked: &Asked<'_>,
     code: &mut BTreeMap<String, CodeRoot>,
     limit: usize,
 ) -> Result<u64, HandlerError> {
@@ -742,7 +836,7 @@ async fn gather(
             files.context.push(file);
         }
     };
-    walk(pool, choices, Part::Code, older_than, None, &mut each).await?;
+    walk(pool, choices, Part::Code, asked, None, &mut each).await?;
     code.retain(|_, root| !root.files.is_empty());
     Ok(dropped.values().sum())
 }
@@ -758,7 +852,8 @@ pub async fn count(
     let choices = choices(pool).await?;
     let mut tally = Tally::default();
     let mut each = |seen| tally.take(seen, READ_MAX_FILES);
-    let complete = walk(pool, &choices, Part::All, older_than, deadline, &mut each).await?;
+    let asked = Asked::new(older_than, false);
+    let complete = walk(pool, &choices, Part::All, &asked, deadline, &mut each).await?;
     tally.fit(READ_MAX_FILES);
     tally.counts.complete = complete;
     Ok(tally.counts)
@@ -796,11 +891,12 @@ fn reason_of(verdict: &Verdict) -> Option<&'static str> {
         Verdict::Unrouted => Some("unrouted"),
         Verdict::NeedsBytes => Some("needs_bytes"),
         Verdict::Current(_) => Some("current"),
-        Verdict::Unreadable(_) | Verdict::Read(_) => None,
+        Verdict::Unreadable(_) | Verdict::Failed(..) | Verdict::Read(_) => None,
     }
 }
 
-/// Decide about the files with these keys, in the order of the keys as given.
+/// Decide about the files with these keys, which a request names, in the order of the
+/// keys as given.
 async fn look_at(
     pool: &ArangoPool,
     choices: &Choices,
@@ -817,11 +913,13 @@ async fn look_at(
     let mut each = |one: Seen| {
         seen.insert(one.key.clone(), one);
     };
-    decide(pool, choices, older_than, found, None, &mut each).await?;
+    let asked = Asked::new(older_than, true);
+    decide(pool, choices, &asked, found, None, &mut each).await?;
     let missing = |key: &String| Seen {
         key: key.clone(),
         row: Value::Null,
         verdict: Verdict::NotMapped,
+        alone: false,
     };
     Ok(keys
         .iter()
@@ -1047,6 +1145,124 @@ pub async fn record(pool: &ArangoPool, reading: Reading) -> Result<Recorded, Han
     .await
 }
 
+/// What is written of the file at which a read died.
+fn stopped_note() -> Value {
+    json!({"reason": STOPPED, "detail": STOPPED_DETAIL, "at": now_stamp(), "doubt": false})
+}
+
+/// Write to the edges of the files of `filter` what `with` says, an AQL object. A field
+/// that is null goes.
+async fn mark(
+    pool: &ArangoPool,
+    filter: &str,
+    with: &str,
+    bind: Value,
+) -> Result<(), HandlerError> {
+    let aql = format!(
+        "FOR e IN {READING} FILTER {filter} UPDATE e WITH {with} IN {READING} \
+           OPTIONS {{mergeObjects: false, keepNull: false}}"
+    );
+    statement(pool, &aql, bind).await.map_err(read_error)?;
+    Ok(())
+}
+
+/// Keep on its edge why a file could not be read. These bytes do not wait any more, so
+/// they hold up no other file, and each read names them with this reason.
+pub async fn note_failure(
+    pool: &ArangoPool,
+    file: &ToRead,
+    reason: &'static str,
+    detail: &str,
+    fault: Fault,
+) -> Result<(), HandlerError> {
+    if fault == Fault::Outside {
+        // An older failure that was tried again on request does not stand any more.
+        let with = "{failed: null, trying: null, lost: null}";
+        return mark(pool, "e._key == @file", with, json!({"file": file.key})).await;
+    }
+    let detail: String = detail.chars().take(MAX_DETAIL).collect();
+    let failed = json!({
+        "hash": file.content_hash, "reason": reason, "detail": detail, "at": now_stamp(),
+        "doubt": fault == Fault::Doubt,
+    });
+    mark(
+        pool,
+        "e._key == @file AND e.leaving != true",
+        "{failed: @failed, trying: null, lost: null}",
+        json!({"file": file.key, "failed": failed}),
+    )
+    .await
+}
+
+/// Say on its edge that this file is worked on now, and take that off the one before
+/// it. A parser that uses up its stack or the memory ends the process, and then this
+/// mark is all that tells the next read which file it was.
+pub async fn trying(
+    pool: &ArangoPool,
+    before: Option<&str>,
+    file: &str,
+    hash: &str,
+    job: &str,
+) -> Result<(), HandlerError> {
+    mark(
+        pool,
+        "e._key IN [@file, @before]",
+        "{trying: e._key == @file ? {hash: @hash, job: @job} : null, \
+           lost: e._key == @file ? e.lost : null}",
+        json!({"file": file, "before": before, "hash": hash, "job": job}),
+    )
+    .await
+}
+
+/// This file is not worked on any more, and the read of it did not die.
+pub async fn untry(pool: &ArangoPool, file: &str) -> Result<(), HandlerError> {
+    let with = "{trying: null, lost: null}";
+    mark(pool, "e._key == @file", with, json!({"file": file})).await
+}
+
+/// A read that ended by itself, and perhaps could not take its last mark off.
+pub async fn ended(pool: &ArangoPool, job: &str) -> Result<(), HandlerError> {
+    let bind = json!({"job": job});
+    mark(pool, "e.trying.job == @job", "{trying: null}", bind).await
+}
+
+/// What becomes of a mark when its read has died: the file is blamed when `blamed`
+/// holds, and otherwise the next read takes it alone.
+fn judged(blamed: &str) -> String {
+    format!(
+        "({blamed}) \
+           ? {{failed: MERGE(@stopped, {{hash: e.trying.hash}}), trying: null, lost: null}} \
+           : {{lost: e.trying.hash, trying: null}}"
+    )
+}
+
+/// A read that somebody ended from outside: the backend stopped, or the time of the job
+/// was over. The files it was at are not blamed, but for one at which a read has died
+/// before.
+pub async fn ended_from_outside(pool: &ArangoPool, job: &str) -> Result<(), HandlerError> {
+    let with = judged("e.lost == e.trying.hash");
+    let bind = json!({"job": job, "stopped": stopped_note()});
+    mark(pool, "e.trying.job == @job", &with, bind).await
+}
+
+/// Blame the file at which the last read died. When that read was at several files, no
+/// one can tell which it was, and each is read alone now. For whoever holds the read
+/// lock, at the start.
+pub async fn blame_the_last(pool: &ArangoPool) -> Result<(), HandlerError> {
+    let found = rows(
+        pool,
+        &format!("FOR e IN {READING} FILTER e.trying != null LIMIT 2 RETURN e._key"),
+        json!({}),
+    )
+    .await?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let with = judged("@one OR e.lost == e.trying.hash");
+    let bind = json!({"one": found.len() == 1, "stopped": stopped_note()});
+    mark(pool, "e.trying != null", &with, bind).await
+}
+
 /// Bring `state` in step with the edges and the stamps, and give the number of rows
 /// that changed. `only`: these files and no other.
 ///
@@ -1196,7 +1412,11 @@ mod tests {
             ("read at that very time", read.clone(), Some(T2), false),
             ("current", read.clone(), None, false),
         ] {
-            let verdict = judge(&row, &reading, Some(&road), &choices, older_than);
+            let asked = Asked {
+                older_than,
+                ..Asked::default()
+            };
+            let verdict = judge(&row, &reading, Some(&road), &choices, &asked);
             assert_eq!(
                 matches!(verdict, Verdict::Read(_)),
                 is_read,
@@ -1204,6 +1424,119 @@ mod tests {
             );
             assert_eq!(matches!(verdict, Verdict::Current(_)), !is_read, "{case}");
         }
+    }
+
+    /// The same bytes wait no more, so they hold up neither their project nor another file.
+    #[test]
+    fn a_file_that_failed_waits_only_when_it_can_go_well() {
+        let choices = include(&[&key(1)]);
+        let road = road(&choices, &[(1, "app", true)]);
+        let row = row(9, "a.py", "code");
+        let (root, names) = code_place(&road, &key(9), "a.py", None, &choices).unwrap();
+        let whole = reading(code_id(&root, &names), hash(1), Some(root));
+        let unread = with(whole.clone(), json!({"hash": null, "whole": false}));
+        let failed = |edge: &Value, hash: String, reason: &str, doubt: bool| {
+            let failed = json!({"hash": hash, "reason": reason, "detail": "d", "at": T2,
+                "doubt": doubt});
+            with(edge.clone(), json!({"failed": failed}))
+        };
+        let asked = |older_than, named, doubt_until: &str| Asked {
+            older_than,
+            named,
+            doubt_until: doubt_until.into(),
+        };
+        let usual = || asked(None, false, T1);
+        for (case, edge, asked, stands) in [
+            (
+                "as it was",
+                failed(&unread, hash(1), "embed", false),
+                usual(),
+                true,
+            ),
+            (
+                "other bytes",
+                failed(&unread, hash(2), "embed", false),
+                usual(),
+                false,
+            ),
+            (
+                "named",
+                failed(&unread, hash(1), "embed", false),
+                asked(None, true, T1),
+                false,
+            ),
+            (
+                "again",
+                failed(&unread, hash(1), "embed", false),
+                asked(Some(T3), false, T1),
+                false,
+            ),
+            (
+                "since",
+                failed(&unread, hash(1), "embed", false),
+                asked(Some(T2), false, T1),
+                true,
+            ),
+            (
+                "in doubt",
+                failed(&unread, hash(1), "store", true),
+                usual(),
+                true,
+            ),
+            (
+                "a day on",
+                failed(&unread, hash(1), "store", true),
+                asked(None, false, T3),
+                false,
+            ),
+            (
+                "sure, a day on",
+                failed(&unread, hash(1), "embed", false),
+                asked(None, false, T3),
+                true,
+            ),
+            // A reading that is there is used for the links of others, unless it ends the
+            // process.
+            (
+                "read before",
+                failed(&whole, hash(1), "embed", false),
+                usual(),
+                false,
+            ),
+            (
+                "it ends a read",
+                failed(&whole, hash(1), STOPPED, false),
+                usual(),
+                true,
+            ),
+        ] {
+            let verdict = judge(&row, &edge, Some(&road), &choices, &asked);
+            assert_eq!(
+                matches!(verdict, Verdict::Failed(..)),
+                stands,
+                "{case}: {verdict:?}"
+            );
+        }
+
+        let edge = failed(&unread, hash(1), "embed", false);
+        let verdict = judge(&row, &edge, Some(&road), &choices, &usual());
+        let mut tally = Tally::default();
+        tally.take(
+            Seen {
+                key: key(9),
+                row,
+                verdict,
+                alone: false,
+            },
+            10,
+        );
+        assert!(tally.fit(10).is_empty());
+        assert_eq!((tally.counts.cannot_read, tally.counts.code_files), (1, 0));
+        assert_eq!(
+            (tally.failed[0].reason, &*tally.failed[0].detail),
+            ("embed", "d")
+        );
+        assert_eq!(tally.failed_documents, 0);
     }
 
     #[test]
@@ -1215,7 +1548,7 @@ mod tests {
         let names = ["src".to_string(), "a.py".into()];
         let code = reading(code_id(&key(1), &names), hash(1), Some(key(1)));
         let verdict = |row: &Value, reading: &Value, road: &Road| {
-            judge(row, reading, Some(road), &choices, None)
+            judge(row, reading, Some(road), &choices, &Asked::default())
         };
         let note = row(9, "a.md", "document");
         let source = row(8, "a.py", "code");
@@ -1397,7 +1730,7 @@ mod tests {
             ),
             (file, &inside, Some("current")),
         ] {
-            let verdict = judge(&row, &read, Some(road), &choices, None);
+            let verdict = judge(&row, &read, Some(road), &choices, &Asked::default());
             assert_eq!(reason_of(&verdict), reason, "{row}");
         }
     }
@@ -1411,7 +1744,7 @@ mod tests {
             row(9, "a.py", "code"),
             json!({"size": size, "hashed_size": size}),
         );
-        let verdict = judge(&row, &Value::Null, Some(&road), &choices, None);
+        let verdict = judge(&row, &Value::Null, Some(&road), &choices, &Asked::default());
         assert_eq!(verdict, Verdict::Unreadable("too_large"));
         let mut tally = Tally::default();
         tally.take(
@@ -1419,6 +1752,7 @@ mod tests {
                 key: key(9),
                 row,
                 verdict,
+                alone: false,
             },
             10,
         );
@@ -1438,6 +1772,7 @@ mod tests {
             names: vec!["a.md".into()],
             content_hash: hash(1),
             size: 1,
+            alone: false,
         };
         tally.documents = (0..5).map(file).collect();
         tally.counts.documents = 5;
