@@ -794,6 +794,7 @@ impl<B: TalkBackend> Run<'_, B> {
             let known = self.state.conversations.get(&key);
             let hash = |name: &String| Some(&known?.parts.get(name)?.sha256);
             names.retain(|name| hash(name).is_none_or(|hash| hash.is_empty()));
+            let is_stored = !names.is_empty();
             let mut whole = true;
             for part in parts {
                 let count = names.len();
@@ -818,8 +819,9 @@ impl<B: TalkBackend> Run<'_, B> {
             let known = self.state.known(&key);
             known.looked = whole;
             // The database is not asked again whose a shared message is. A record with
-            // links is no new one: there a message counts as known when it is sent.
-            if whole && known.files.is_empty() {
+            // links is no new one: there a message counts as known when it is sent. One of
+            // which nothing is stored has no claim: another one can be private by then.
+            if whole && is_stored && known.files.is_empty() {
                 let uuids = parts.iter().flat_map(|part| &part.uuids);
                 known.uuids.extend(uuids.cloned());
             }
@@ -2214,6 +2216,29 @@ mod tests {
         take_out(&home, ONE).await.unwrap();
         assert_eq!(home.run().await.removed_parts, 0);
         assert!(home.backend.text(TWO, "t0001").contains("Hello"));
+    }
+
+    /// The run ends before its turn, and nothing of it is stored. So a session that shares
+    /// its message and is private by then keeps the message here.
+    #[tokio::test]
+    async fn a_conversation_that_was_only_looked_at_claims_no_message() {
+        let mut home = Home::new();
+        home.session(ONE, &[(1, "user", "demo", "First")]);
+        home.session(TWO, &[(2, "user", "demo", "Hello")]);
+        home.backend
+            .fails(|_, call| call["body"].is_object().then(|| error("ACCESS_DENIED")));
+        let (told, ..) = home.run_as(Asked::default(), Settings::default()).await;
+        assert!(told.unwrap_err().to_string().contains("ACCESS_DENIED"));
+        assert!(home.state().known(&conversation_key(TWO)).looked);
+        *home.backend.on.borrow_mut() = None;
+        let copy = [
+            (2, "user", "demo", "Hello"),
+            (3, "user", "Secret", "Hide me"),
+        ];
+        home.session(THREE, &copy);
+        home.make_private("Secret");
+        home.run().await;
+        assert_eq!((home.backend.parts(ONE), home.backend.parts(TWO)), (1, 0));
     }
 
     /// The questions are answered, and the run ends before the first conversation.

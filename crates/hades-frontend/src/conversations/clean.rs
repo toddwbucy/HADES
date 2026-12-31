@@ -1409,6 +1409,8 @@ fn without_values_below(text: &str) -> (String, u64) {
 /// The words of a line or a cell that look like a secret. A word that fills a cell alone
 /// can be a password in letters.
 fn secret_words(line: &str, start: usize, cell: bool) -> Vec<Range<usize>> {
+    static LINK: LazyLock<Regex> =
+        pattern!(r"^(?:!?\[[^\]]*\]\([^)]*\)|<?[A-Za-z][A-Za-z0-9+.-]*://)");
     let one = line.split_whitespace().count() == 1;
     let alone = cell && one;
     let mut found = Vec::new();
@@ -1429,8 +1431,10 @@ fn secret_words(line: &str, start: usize, cell: bool) -> Vec<Range<usize>> {
         let is_code = MEMBER
             .captures(whole)
             .is_some_and(|member| is_code(whole, &member));
-        // A link, an address or a text in quotes with a call behind it.
-        let is_other = whole.contains("](") || whole.contains("://") || whole.contains('"');
+        // A link, an address or a text in quotes with a call behind it. One sign of these
+        // alone can stand in a password.
+        let quotes = word.matches('"').count();
+        let is_other = LINK.is_match(whole) || quotes > 0 && quotes.is_multiple_of(2);
         let has_bracket = whole.contains(['(', '[', '<']);
         if one && has_bracket && looks_secret(whole, 8) && !is_code && !is_other {
             found.push(from..from + whole.len());
@@ -3134,6 +3138,9 @@ mod tests {
             "Your password is below.\n9Zebra(x!",
             "Your password is below.\n!Zebra(9x",
             "Your password is below.\nZebra!x(9q)",
+            "Your password is below.\nZebra(9\"x!",
+            "Your password is below.\nZebra9](x!q",
+            "Your password is below.\nZebra9(x://q",
             "| host | password |\n|---|---|\n| a | 9Zebra[x! |",
             "| host | password |\n|---|---|\n| a | Zebra-x<9q |",
         ] {
