@@ -1104,6 +1104,15 @@ pub enum DaemonCommand {
     #[serde(rename = "home.forget")]
     HomeForget(crate::home::model::ForgetParams),
 
+    // ── Conversations (g16) ─────────────────────────────────────────
+    /// Store one part of a conversation, or say whether it is held. Provisioning
+    /// tier.
+    #[serde(rename = "conversation.put")]
+    ConversationPut(crate::conversations::model::PutParams),
+    /// Remove a conversation, or parts of it. Provisioning tier, a dry run too.
+    #[serde(rename = "conversation.forget")]
+    ConversationForget(crate::conversations::model::ForgetParams),
+
     // ── Codebase ────────────────────────────────────────────────────
     #[serde(rename = "codebase.stats")]
     CodebaseStats(CodebaseStatsParams),
@@ -1308,6 +1317,8 @@ impl DaemonCommand {
             // When the files are read, and what is forgotten, is the person's too. A
             // dry run names files and what hangs on them, for the same person only.
             Self::HomeIngest(_) | Self::HomeForget(_) => AccessTier::Provisioning,
+            // What was said is the person's to send and to take back (g16).
+            Self::ConversationPut(_) | Self::ConversationForget(_) => AccessTier::Provisioning,
 
             // ── Admin: raw AQL ────────────────────────────────────
             Self::DbAql(_) => AccessTier::Admin,
@@ -1400,7 +1411,9 @@ impl DaemonCommand {
             | Self::HomeChoose(_)
             | Self::HomePut(_)
             | Self::HomeIngest(_)
-            | Self::HomeForget(_) => WriteScope::Other,
+            | Self::HomeForget(_)
+            | Self::ConversationPut(_)
+            | Self::ConversationForget(_) => WriteScope::Other,
 
             // ── Task board ────────────────────────────────────────
             // `task.dep` only shows blockers when it names neither `add` nor
@@ -1557,6 +1570,14 @@ pub async fn dispatch(
             .await
             .map_err(Into::into),
         DaemonCommand::HomeForget(p) => crate::home::forget(pool, p).await.map_err(Into::into),
+
+        // ── Conversations (g16) ────────────────────────────────────────
+        DaemonCommand::ConversationPut(p) => crate::conversations::put(pool, config, p)
+            .await
+            .map_err(Into::into),
+        DaemonCommand::ConversationForget(p) => crate::conversations::forget(pool, p)
+            .await
+            .map_err(Into::into),
 
         DaemonCommand::GraphEmbedEmbed(params) => {
             handlers::graph_embed_embed(pool, &params.node_id)

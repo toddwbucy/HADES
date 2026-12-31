@@ -13,6 +13,8 @@
 #   the mapper   home_folders, home_files, home_contains_edges
 #   the user     home_choices
 #   ingest       home_reading_edges, and the code and document collections
+#   the reader   conversations, pull_requests and the three conversation edges, and
+#                its parts in the document collections (g16)
 #
 # The code layer is a copy of `codebase.yaml`, because a schema file has no
 # include. A test in `schema_apply.rs` fails when the two copies differ.
@@ -52,8 +54,11 @@ collections:
   # The document profile. Present because one `hades ingest` over a mixed tree
   # fills both, and a schema naming only half of what the ingest writes is a
   # schema that goes stale on its first run.
+  # A search filters by the fields that `lookup_fields` declares here. A document
+  # without such a field is held by the index all the same.
   - name: documents
     type: document
+    lookup_fields: [kind, source, project, speaker, branch, started_at]
   - name: chunks
     type: document
     lookup_fields: [parent_key]
@@ -73,6 +78,20 @@ collections:
   - name: home_contains_edges
     type: edge
   - name: home_reading_edges
+    type: edge
+  # The user's conversations with an agent (g16). A part of one is a row in
+  # `documents` with `kind: conversation`.
+  - name: conversations
+    type: document
+    lookup_fields: [source, project, started_at]
+  - name: pull_requests
+    type: document
+    lookup_fields: [repository, number]
+  - name: conversation_part_edges
+    type: edge
+  - name: conversation_file_edges
+    type: edge
+  - name: conversation_pull_edges
     type: edge
 
 edge_definitions:
@@ -100,6 +119,18 @@ edge_definitions:
     from_collections: [home_files]
     to_collections: [documents, codebase_files]
     description: "A mapped file was read into this document or code file."
+  - name: conversation_part_edges
+    from_collections: [conversations]
+    to_collections: [documents]
+    description: "A conversation holds this part."
+  - name: conversation_file_edges
+    from_collections: [documents]
+    to_collections: [home_files]
+    description: "A part of a conversation changed or read this mapped file."
+  - name: conversation_pull_edges
+    from_collections: [documents]
+    to_collections: [pull_requests]
+    description: "A part of a conversation names this pull request."
 
 named_graphs:
   - name: codebase_graph
@@ -110,8 +141,13 @@ named_graphs:
       - codebase_implements_edges
     description: "Files, symbols, and the relations between them."
   - name: home_map
-    edges: [home_contains_edges, home_reading_edges]
-    description: "The home folder, its files, and what was read from them."
+    edges:
+      - home_contains_edges
+      - home_reading_edges
+      - conversation_part_edges
+      - conversation_file_edges
+      - conversation_pull_edges
+    description: "The home folder, its files, what was read from them, and the conversations about them."
 
 relation_order:
   - codebase_defines_edges

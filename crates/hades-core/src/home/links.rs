@@ -25,6 +25,7 @@ use super::reading::{DOCUMENTS, document_id};
 use super::rules::valid_key;
 use super::view::ReadLock;
 use super::{CONTAINS, HOME_SOURCE, READING, ROOT_KEY};
+use crate::conversations::{PART_FILES, PART_PULLS, PARTS};
 use crate::db::collections::{CODEBASE, CollectionProfile};
 use crate::db::query::{self, FoldLimits};
 use crate::db::{ArangoError, ArangoErrorKind, ArangoPool, crud};
@@ -40,8 +41,9 @@ const MAX_LINKS: u64 = 10_000;
 /// "collection or view not found".
 pub(super) const GONE: u32 = super::COLLECTION_NOT_FOUND;
 
-/// The edges that the pipelines and the map write. They go with their reading.
-pub(super) fn is_authored(collection: &str) -> bool {
+/// The edges that the pipelines, the map and the reader of conversations write. They go
+/// with their reading, or with their part of a conversation.
+pub(crate) fn is_authored(collection: &str) -> bool {
     ![
         CODEBASE.defines_edges,
         CODEBASE.calls_edges,
@@ -49,6 +51,9 @@ pub(super) fn is_authored(collection: &str) -> bool {
         CODEBASE.imports_edges,
         CONTAINS,
         READING,
+        PARTS,
+        PART_FILES,
+        PART_PULLS,
     ]
     .contains(&collection)
 }

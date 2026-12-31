@@ -1238,6 +1238,12 @@ edge_definitions:
             let got = home.collections.iter().find(|c| c.name == want.name);
             let got = got.unwrap_or_else(|| panic!("home.yaml lacks collection '{}'", want.name));
             assert_eq!(got.collection_type, want.collection_type, "{}", want.name);
+            if want.name == "documents" {
+                // A search there filters by what the home map adds (g16).
+                let more = &got.lookup_fields;
+                assert!(want.lookup_fields.iter().all(|field| more.contains(field)));
+                continue;
+            }
             assert_eq!(got.lookup_fields, want.lookup_fields, "{}", want.name);
         }
         // Compared as JSON, so a field added to either struct is compared too.
@@ -1255,6 +1261,37 @@ edge_definitions:
         assert_eq!(graph(&home), graph(&code));
         assert_eq!(home.feature_dim, code.feature_dim);
         assert_eq!(home.model_type, code.model_type);
+    }
+
+    #[test]
+    fn home_schema_holds_the_conversation_collections() {
+        use crate::conversations::{CONVERSATIONS, PART_FILES, PART_PULLS, PARTS, PULLS};
+        let home = parse(HOME_YAML).unwrap();
+        let held = |name: &str| {
+            let found = home.collections.iter().find(|c| c.name == name);
+            found.unwrap_or_else(|| panic!("home.yaml lacks '{name}'"))
+        };
+        for name in [CONVERSATIONS, PULLS] {
+            assert_eq!(held(name).collection_type, CollectionType::Document);
+        }
+        let map = home.named_graphs.iter().find(|g| g.name == "home_map");
+        for (name, from, to) in [
+            (PARTS, CONVERSATIONS, "documents"),
+            (PART_FILES, "documents", "home_files"),
+            (PART_PULLS, "documents", PULLS),
+        ] {
+            assert_eq!(held(name).collection_type, CollectionType::Edge);
+            let edge = home.edge_definitions.iter().find(|e| e.name == name);
+            let edge = edge.expect("an edge definition");
+            assert_eq!(edge.from_collections, [from]);
+            assert_eq!(edge.to_collections, [to]);
+            assert!(map.unwrap().edges.iter().any(|e| e == name), "{name}");
+            assert!(!home.relation_order.iter().any(|e| e == name), "{name}");
+        }
+        let fields = &held("documents").lookup_fields;
+        for field in ["kind", "project", "speaker", "started_at"] {
+            assert!(fields.iter().any(|f| f == field), "{field}");
+        }
     }
 
     #[test]

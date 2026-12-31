@@ -21,6 +21,7 @@ use serde_json::Value;
 use tokio::time::timeout;
 
 use crate::config::HadesConfig;
+use crate::conversations::model::PUT_SHAPE as CONVERSATION_SHAPE;
 use crate::db::ArangoPool;
 use crate::dispatch::{
     self, AccessTier, DaemonCommand, DaemonResponse, DispatchError, HandlerError, WriteScope,
@@ -458,10 +459,15 @@ pub fn parse_request(payload: &[u8]) -> Result<ParsedRequest, DaemonResponse> {
     };
 
     // serde repeats a value of the wrong type and a name it does not know, whole.
-    // In a `home.put` either can be a part of a file (g13 step 2).
-    let put = frame["command"] == "home.put";
+    // In a `home.put` either can be a part of a file (g13 step 2), and in a
+    // `conversation.put` a part of what somebody said (g16).
+    let shape = match frame["command"].as_str() {
+        Some("home.put") => Some(PUT_SHAPE),
+        Some("conversation.put") => Some(CONVERSATION_SHAPE),
+        _ => None,
+    };
     let command: DaemonCommand = serde_json::from_value(frame).map_err(|e| {
-        let error = if put { PUT_SHAPE.into() } else { e.to_string() };
+        let error = shape.map_or_else(|| e.to_string(), String::from);
         DaemonResponse::err("UNKNOWN_COMMAND", error).with_request_id(request_id.clone())
     })?;
 
@@ -650,7 +656,7 @@ async fn handle_request_in_span(
         return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
     }
 
-    // The home map is one user's own, so only a client with its own database
+    // The home map is one user's own, and so are the conversations (g16), so only a client with its own database
     // account reaches one, and an agent of it (g13 step 1). This comes before the
     // provisioning limits, because their refusal names prefixes: a prefix-scoped
     // client would read there that a prefix-named database helps, and none does.
@@ -662,12 +668,22 @@ async fn handle_request_in_span(
             | DaemonCommand::HomePut(_)
             | DaemonCommand::HomeIngest(_)
             | DaemonCommand::HomeForget(_)
+            | DaemonCommand::ConversationPut(_)
+            | DaemonCommand::ConversationForget(_)
     ) && policy.database_scope == DatabaseScope::Transport
     {
         return DaemonResponse::err(
             "ACCESS_DENIED",
-            "the home map is held only for a client with its own database account, and this \
-             connection has none",
+            match cmd {
+                DaemonCommand::ConversationPut(_) | DaemonCommand::ConversationForget(_) => {
+                    "conversations are held only for a client with its own database account, and \
+                     this connection has none"
+                }
+                _ => {
+                    "the home map is held only for a client with its own database account, and \
+                     this connection has none"
+                }
+            },
         )
         .with_request_id(request_id);
     }
@@ -825,9 +841,13 @@ async fn handle_request_in_span(
 /// native handler (`NotImplemented`).
 ///
 /// `home.put` has a handler, and it gets none: that would hold a second copy of
-/// its part, up to 10.7 MiB, for as long as the handler runs (g13 step 2).
+/// its part, up to 10.7 MiB, for as long as the handler runs (g13 step 2). So has
+/// `conversation.put` (g16).
 fn fallback_payload(cmd: &DaemonCommand) -> Option<Value> {
-    if matches!(cmd, DaemonCommand::HomePut(_)) {
+    if matches!(
+        cmd,
+        DaemonCommand::HomePut(_) | DaemonCommand::ConversationPut(_)
+    ) {
         return None;
     }
     serde_json::to_value(cmd).ok()
@@ -2145,10 +2165,78 @@ mod provisioning_target_tests {
         }
     }
 
+    fn conversation_calls() -> [Value; 3] {
+        let call = |name: &str, text: &str| {
+            let params: Value = serde_json::from_str(text).unwrap();
+            json!({"command": name, "params": params})
+        };
+        let forget = include_str!("../testdata/conversations/forget_call.json");
+        let mut look = call("conversation.forget", forget);
+        look["params"]["dry_run"] = json!(true);
+        [
+            call(
+                "conversation.put",
+                include_str!("../testdata/conversations/put_call.json"),
+            ),
+            call("conversation.forget", forget),
+            look,
+        ]
+    }
+
+    /// A conversation is one user's own, and only the person sends or removes it (g16).
+    #[tokio::test]
+    async fn conversations_need_an_own_database_and_the_persons_login() {
+        for request in conversation_calls() {
+            for policy in [bident_only(), ConnectionPolicy::local_admin()] {
+                let error = refused(policy, Some("fixture"), request.clone()).await;
+                assert_eq!(
+                    error,
+                    "conversations are held only for a client with its own database account, \
+                     and this connection has none"
+                );
+            }
+            let error = refused(own(Some("other")), Some("fixture"), request.clone()).await;
+            assert!(error.contains("own database 'other'"), "{error}");
+            for role in [CallerRole::Shared, CallerRole::Agent] {
+                let mut policy = ConnectionPolicy::agent_only();
+                policy.database_scope = DatabaseScope::Own(Some("fixture".to_string()));
+                policy.role = role;
+                let error = refused(policy, Some("fixture"), request.clone()).await;
+                assert_eq!(
+                    error,
+                    "Agent session cannot invoke Provisioning-tier command on this endpoint"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_conversation_put_repeats_nothing_of_what_was_sent() {
+        let planted = "planted words ".repeat(100);
+        for (at, field) in [
+            ("/params", "conversation"),
+            ("/params", "body"),
+            ("/params", "other"),
+            ("/params/body", "text"),
+            ("/params/body", "speaker"),
+            ("/params/body", "files"),
+        ] {
+            for value in [json!(planted), json!([planted]), json!({"x": planted})] {
+                let mut request = conversation_calls()[0].clone();
+                request.pointer_mut(at).unwrap()[field] = value;
+                let resp = sent_by_the_owner(None, &request).await;
+                let shown = serde_json::to_string(&resp).unwrap();
+                assert!(!shown.contains("planted"), "{field}: {:.300}", shown);
+            }
+        }
+    }
+
     #[test]
     fn no_second_copy_of_a_part_is_kept() {
         let command = |request| serde_json::from_value::<DaemonCommand>(request).unwrap();
         assert_eq!(fallback_payload(&command(home_put())), None);
+        let [put, ..] = conversation_calls();
+        assert_eq!(fallback_payload(&command(put)), None);
         let list = fallback_payload(&command(home_list())).unwrap();
         assert_eq!(list["command"], "home.list");
     }
