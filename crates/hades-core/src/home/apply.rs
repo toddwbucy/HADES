@@ -493,10 +493,7 @@ async fn run_batch(
             // A link of a conversation leads to a row of the map or to nothing (g16). What
             // the text says of a private file goes with the next run of the reader of
             // conversations, which knows the names.
-            let left =
-                |op: &Op| matches!(op, Op::Gone { .. }) && !map.rows.contains_key(op_key(op));
-            let left: Vec<&str> = ops.iter().filter(|op| left(op)).map(op_key).collect();
-            conversations::cut_file_links(db, &left).await?;
+            conversations::cut_file_links(db, &left_files(ops, &map.rows)).await?;
         }
     }
     let mut reply = json!({"revision": current, "applied": applied, "unchanged": unchanged});
@@ -504,6 +501,16 @@ async fn run_batch(
         reply["withheld"] = json!({"rows": withheld.len()});
     }
     Ok(reply)
+}
+
+/// The keys that the batch takes off and that end with no row of a file. A key can
+/// come back as a folder, and then no file is where a link to it leads.
+fn left_files<'a>(ops: &'a [Op], rows: &HashMap<String, Row>) -> Vec<&'a str> {
+    let file = |key: &str| rows.get(key).is_some_and(|row| row.kind == Kind::File);
+    ops.iter()
+        .filter(|op| matches!(op, Op::Gone { .. }) && !file(op_key(op)))
+        .map(op_key)
+        .collect()
 }
 
 fn op_name(op: &Op) -> &'static str {
@@ -1594,6 +1601,29 @@ mod tests {
         assert_eq!(map.step(&withheld(1), NOW), Ok(true));
         assert_eq!(map.step(&withheld(1), NOW), Ok(false));
         assert_eq!(map.rows.keys().collect::<Vec<_>>(), ["root"]);
+    }
+
+    /// A link of a conversation leads to a file, so a folder under the same key keeps
+    /// none (g16).
+    #[test]
+    fn a_key_that_ends_without_a_file_has_left() {
+        let mut map = map(&[
+            add(1, "root", "a.md", file(5)),
+            add(2, "root", "b.md", file(5)),
+            add(3, "root", "c.md", file(5)),
+        ]);
+        let ops = [
+            withheld(1),
+            add(1, "root", "Work", folder(None)),
+            withheld(2),
+            add(2, "root", "d.md", file(5)),
+            withheld(3),
+        ];
+        for op in &ops {
+            assert_eq!(map.step(op, LATER), Ok(true), "{op:?}");
+        }
+        let left: BTreeSet<&str> = left_files(&ops, &map.rows).into_iter().collect();
+        assert_eq!(left, BTreeSet::from([key(1).as_str(), key(3).as_str()]));
     }
 
     /// Only the two reasons are known, and an op without one is sent as before.

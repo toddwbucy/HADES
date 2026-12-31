@@ -540,6 +540,24 @@ async fn a_file_that_becomes_private_loses_its_conversation_links() {
     .await;
 }
 
+/// A key can come back as a folder in the batch that takes its file off.
+#[tokio::test]
+async fn a_file_that_becomes_a_folder_loses_its_conversation_links() {
+    with_talk("talk_to_folder", |talk| async move {
+        let sent = body("First.", json!([link(10), link(11)]), json!([]));
+        talk.put(ONE, "t0001", &sent).await;
+        let folder = json!({"kind": "folder", "dev": "1", "ino": "10", "btime": T1,
+            "closed": null, "repo": false});
+        let ops = json!([
+            {"op": "gone", "key": key(10), "reason": "private"},
+            {"op": "add", "key": key(10), "parent": "root", "name": "Work", "node": folder},
+        ]);
+        apply(&talk.pool, 1, ops).await;
+        assert_eq!(of("conversation_file_edges", &talk.everything().await), 1);
+    })
+    .await;
+}
+
 /// A database from before conversations still takes such a batch.
 #[tokio::test]
 async fn a_map_without_conversations_takes_a_private_file_off() {
