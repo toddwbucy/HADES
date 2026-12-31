@@ -158,7 +158,11 @@ impl Cleaner {
                 text = text.replace(value.as_str(), REMOVED);
             }
         }
-        for step in [without_known_shapes, without_keyed_values] {
+        for step in [
+            without_known_shapes,
+            without_values_below,
+            without_keyed_values,
+        ] {
             let count;
             (text, count) = step(&text);
             finds.shapes += count;
@@ -459,14 +463,17 @@ fn spelling(path: &str) -> String {
     let name = |name: &str| -> String {
         name.chars()
             .map(|c| match c {
-                ' ' => r"(?:\\{0,4} |%20|\+)".to_string(),
+                ' ' => r"(?:\\{0,4} |%20|\+|\\{1,4}u0020)".to_string(),
                 c if c.is_alphanumeric() && c.is_ascii() => c.to_string(),
                 c => {
                     let mut utf8 = [0; 4];
                     let bytes = c.encode_utf8(&mut utf8).bytes();
                     let encoded: String = bytes.map(|b| format!("%{b:02X}")).collect();
                     let plain = regex::escape(&c.to_string());
-                    format!(r"(?:\\{{0,4}}{plain}|(?i:{encoded}))")
+                    let mut units = [0; 2];
+                    let units = c.encode_utf16(&mut units).iter();
+                    let json: String = units.map(|u| format!(r"\\{{1,4}}u{u:04x}")).collect();
+                    format!(r"(?:\\{{0,4}}{plain}|(?i:{encoded})|(?i:{json}))")
                 }
             })
             .collect()
@@ -482,7 +489,13 @@ fn home_spellings(roots: &[PathBuf]) -> String {
     for root in roots {
         let root = root.to_string_lossy();
         all.push(format!(
-            r"(?:\\{{0,4}}/(?:\.?/)*|%2[Ff]){}",
+            r"(?:\\{{0,4}}/(?:\.?/)*|%2[Ff]){}{}",
+            // `tar` writes a path without its first slash.
+            if root.matches('/').count() > 1 {
+                "?"
+            } else {
+                ""
+            },
             spelling(root.trim_matches('/'))
         ));
         if let Some(name) = root.rsplit('/').next().filter(|name| !name.is_empty()) {
@@ -544,9 +557,12 @@ fn is_a_folder(text: &str, found: &Captures) -> bool {
     let escape = ["\\n", "\\r", "\\t"]
         .iter()
         .any(|end| before.ends_with(end));
+    // A removed line of a diff begins with a dash.
+    let line = before.strip_suffix('-');
+    let removed_line = line.is_some_and(|line| line.is_empty() || line.ends_with('\n'));
     let apart = |c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.' | '/' | '~' | '\\');
     (bare.as_str().contains(['/', '%']) || slash(behind) || quoted.is_some_and(slash))
-        && (escape || before.chars().next_back().is_none_or(apart))
+        && (escape || removed_line || before.chars().next_back().is_none_or(apart))
 }
 
 /// How long the slash is that a text begins with, and 0 when it begins with none.
@@ -632,6 +648,7 @@ fn values_of(path: &Path) -> anyhow::Result<Vec<String>> {
     let text = String::from_utf8(bytes)
         .ok()
         .context("it is not UTF-8 text")?;
+    let text = text.trim_start_matches('\u{feff}');
     let first = text.trim_start().lines().next().unwrap_or_default().trim();
     let is_section = |line: &str| {
         line.starts_with('[') && line.ends_with(']') && !line.contains(['"', '\'', ','])
@@ -676,6 +693,9 @@ fn values_of(path: &Path) -> anyhow::Result<Vec<String>> {
                     more.extend(core.split_whitespace().map(str::to_string));
                 }
                 more.extend(core.split(':').map(str::to_string));
+                let (named, others) = values_inside(value);
+                cores.extend(named);
+                more.extend(others);
                 more.extend([value.to_string(), without_escapes(core)]);
                 cores.push(core.to_string());
             }
@@ -718,6 +738,30 @@ fn values_of(path: &Path) -> anyhow::Result<Vec<String>> {
     }
     anyhow::ensure!(!values.is_empty(), "it holds no value");
     Ok(values)
+}
+
+/// The values inside a value: the ones behind a name such as `password` in a `DSN` or a
+/// map, and then the elements of a list and what other names of the line hold.
+fn values_inside(value: &str) -> (Vec<String>, Vec<String>) {
+    static PAIR: LazyLock<Regex> = pattern!(
+        r#"([A-Za-z_][A-Za-z0-9_.-]*)["']?\s*[=:]\s*(?:"([^"]+)"|'([^']+)'|([^\s;,&{}\[\]"']+))"#
+    );
+    let (mut named, mut others) = (Vec::new(), Vec::new());
+    for pair in PAIR.captures_iter(value) {
+        let one = (2..5).find_map(|at| pair.get(at)).map(|one| one.as_str());
+        let one = one.unwrap_or_default().to_string();
+        match names_a_secret(&pair[1]) {
+            true => named.push(one),
+            // `export A=x B=y` has values, and `host=x` in a `DSN` has none.
+            false if pair[1].chars().all(|c| !c.is_lowercase()) => others.push(one),
+            false => {}
+        }
+    }
+    if let Some(list) = value.trim().strip_prefix('[') {
+        let elements = list.split([',', ']']).map(|one| core_of(one).0.to_string());
+        others.extend(elements);
+    }
+    (named, others)
 }
 
 /// A value without its quotes, or without the comment and the signs behind it, and
@@ -925,10 +969,12 @@ fn without_known_shapes(text: &str) -> (String, u64) {
         | PMAK-[A-Za-z0-9-]{{16,}}
         | nvapi-[A-Za-z0-9_-]{{16,}}
         | AT(?:ATT|BB|CTT)[A-Za-z0-9_=-]{{20,}}
+        # A private key in base64.
+        | LS0tLS1CRUdJTi[A-Za-z0-9+/=]{{16,}}
         | {EDGE}SG\.[A-Za-z0-9_-]{{16,}}\.[A-Za-z0-9_-]{{16,}}
         | {EDGE}(?:gsk|r8|ntn)_[A-Za-z0-9]{{16,}}
         | {EDGE}(?:xai|pplx)-[A-Za-z0-9_-]{{16,}}
-        | {EDGE}[0-9]{{8,10}}:AA[A-Za-z0-9_-]{{30,}}
+        | {EDGE}(?:bot)?[0-9]{{8,10}}:AA[A-Za-z0-9_-]{{30,}}
         | {EDGE}[sr]k_(?:live|test)_[A-Za-z0-9]{{10,}}
         | {EDGE}sk-[A-Za-z0-9_-]{{16,}}
         | eyJ[A-Za-z0-9_-]{{8,}}\.[A-Za-z0-9_-]{{4,}}\.[A-Za-z0-9_-]*"
@@ -938,6 +984,8 @@ fn without_known_shapes(text: &str) -> (String, u64) {
         r#"(?:(?:digest|aws4[a-z0-9-]*|hawk|oauth|signature)[ \t][^\r\n]*"#,
         r#"|(?:[a-z][a-z0-9-]*[ \t]+)?[^\s"'`\\]+)"#
     ));
+    static SCHEME: LazyLock<Regex> =
+        pattern!(r"^(?i)(?:bearer|basic|digest|token|apikey|negotiate|hawk|oauth|aws4)\b");
     static COOKIE: LazyLock<Regex> = pattern!(
         r#"(?i)(?P<keep>\b(?:set-)?cookie["'`]?[ \t]*:[ \t]*(?:\\?["'`])?)[^\s"'`=]+=[^\r\n"'`]*"#
     );
@@ -958,7 +1006,7 @@ fn without_known_shapes(text: &str) -> (String, u64) {
         r"(?P<keep>\b(?:mysql|mariadb|7z)[a-z_-]*{REST}\s-p){VALUE}"
     ));
     static OPTION: LazyLock<Regex> = pattern!(&format!(
-        r"(?x)(?P<keep>
+        r#"(?x)(?P<keep>
         \b(?:sshpass\s+-p\s*
         | (?:docker|podman|nerdctl|helm){REST}\slogin\b{REST}\s-p\s*
         | mongo[a-z]*{REST}\s-p\s+
@@ -966,17 +1014,32 @@ fn without_known_shapes(text: &str) -> (String, u64) {
         | (?:un)?zip{REST}\s-P\s*
         | ldap[a-z]+{REST}\s-w\s*
         | (?:plink|pscp|psftp){REST}\s-pw\s+
-        | smb[a-z]+{REST}\s-U\s*[^\s%]+%)
+        | smb[a-z]+{REST}\s-U\s*[^\s%]+%
+        | htpasswd\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*b[a-zA-Z]*\s+\S+\s+\S+\s+
+        | ssh-keygen{REST}\s-N\s*
+        | openssl{REST}\s-[kK]\s+)
         | \s-pass(?:in|out)?\s+pass:
-        ){VALUE}"
+        | users["')]*\.(?:save|update|replace)\(["'][^"'\r\n]*["'],\s*
+        ){VALUE}"#
     ));
     static IDENTIFIED: LazyLock<Regex> =
         pattern!(r#"(?i)(?P<keep>\bidentified\s+by\s+)(?:"[^"\r\n]*"|'[^'\r\n]*')"#);
     static BARE_LOGIN: LazyLock<Regex> = pattern!(
         r#"(?P<keep>\b[A-Za-z0-9._-]+:)[^\s@:/"'`<>]{6,}(?P<at>@[A-Za-z0-9][A-Za-z0-9.-]*)"#
     );
+    /// What has to look like a secret too: `admin / x` behind a word such as `login`, a
+    /// line of `.pgpass`, and a setting of a server.
+    static PAIRED: LazyLock<Regex> = pattern!(concat!(
+        r#"(?i)(?P<keep>\b(?:log-?ins?|credentials?|creds|account)\b[^\r\n/]{0,40}[\s"'`]"#,
+        r#"[a-z0-9._@-]+["'`]?\s+/\s+["'`]?|\b[a-z0-9.*-]+:(?:[0-9]{2,5}|\*):[^\s:]+:[^\s:]+:"#,
+        r#"|\b(?:requirepass|masterauth)\s+["']?)[^\s"'`]+"#
+    ));
+    /// "I wrote `x` into the file as the password".
+    static BEFORE: LazyLock<Regex> = pattern!(&format!(
+        r#"(?P<keep>(?:^|[\s"'`(]))[^\s"'`]*[0-9][^\s"'`]*(?P<at>["'`]?[^\r\n]{{0,60}}?\s(?i:as|for)\s+(?i:the|my|its|a)\s+(?:[a-z]+\s+)?{WORD})"#
+    ));
     static PIPED: LazyLock<Regex> = pattern!(&format!(
-        r"(?P<keep>\b(?:echo|printf)\s+(?:-n\s+)?)[^\r\n|]{{1,200}}?(?P<at>\s*\|\s*(?:sudo\s+)?(?:chpasswd|{REST}\s(?:-S|--password-stdin|--with-token|--stdin))\b)"
+        r"(?P<keep>\b(?:echo|printf)\s+(?:-n\s+)?)[^\r\n|]{{1,200}}?(?P<at>\s*\|\s*(?:(?:sudo\s+)?chpasswd|sudo{REST}\s-S|{REST}\s(?:--password-stdin|--with-token|--stdin))\b)"
     ));
     static TAG: LazyLock<Regex> = pattern!(&format!(
         r"(?P<keep><[^<>/\r\n]{{0,40}}{WORD}[^<>\r\n]{{0,40}}>)[^<\r\n]+(?P<at></)"
@@ -998,6 +1061,8 @@ fn without_known_shapes(text: &str) -> (String, u64) {
         &TAG,
         &IDENTIFIED,
         &BARE_LOGIN,
+        &PAIRED,
+        &BEFORE,
     ];
     for pattern in patterns {
         let replaced = pattern.replace_all(&text, |found: &Captures| {
@@ -1010,7 +1075,22 @@ fn without_known_shapes(text: &str) -> (String, u64) {
             // `image:v1.2.3@sha256:…` has a version there.
             let is_version = std::ptr::eq(pattern, &BARE_LOGIN)
                 && (at.starts_with("@sha") || !looks_secret(value, 6));
-            if is_out || is_version || value.contains("://") {
+            let behind = &text[found.get_match().start() + keep.len()..];
+            let is_none = match pattern {
+                _ if [&PAIRED, &BEFORE]
+                    .iter()
+                    .any(|one| std::ptr::eq(pattern, *one)) =>
+                {
+                    !is_hidden_secret(value.trim_matches(MARKS))
+                }
+                _ if std::ptr::eq(pattern, &HEADER) => {
+                    let scheme = SCHEME.find(value).map(|scheme| scheme.end());
+                    scheme.map_or_else(|| is_said(first_line(behind)), |end| end == value.len())
+                }
+                _ if std::ptr::eq(pattern, &TAG) => is_said(value),
+                _ => value.trim_matches(MARKS).is_empty(),
+            };
+            if is_out || is_version || is_none || value.contains("://") {
                 return found[0].to_string();
             }
             count += 1;
@@ -1031,8 +1111,8 @@ fn without_key_blocks(text: &str) -> (String, u64) {
     static END: LazyLock<Regex> = pattern!(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----");
     // Whole lines, and a last one that is short.
     static CUT: LazyLock<Regex> = pattern!(concat!(
-        r#"^(?:(?:\s|\\[nr]|[>"'+,|])*(?:[A-Za-z][A-Za-z-]{2,20}: [^\r\n\\]*|[A-Za-z0-9+/=]{16,}))*"#,
-        r#"(?:(?:\s|\\r)*(?:\n|\\n)[ \t>"'+,|]*[A-Za-z0-9+/=]{1,15}[ \t.…]*(?:$|[\r\n\\"'`]))?"#
+        r#"^(?:(?:\s|\\[nr]|[>"'+,|]|[0-9]{1,6}[\t→:|])*(?:[A-Za-z][A-Za-z-]{2,20}: [^\r\n\\]*|[A-Za-z0-9+/=]{16,}))*"#,
+        r#"(?:(?:\s|\\r)*(?:\n|\\n)(?:[ \t]*[0-9]{1,6}[\t→:|])?[ \t>"'+,|]*[A-Za-z0-9+/=]{1,15}[ \t.…]*(?:$|[\r\n\\"'`]))?"#
     ));
     let ends: Vec<Range<usize>> = END.find_iter(text).map(|end| end.range()).collect();
     let mut left = String::with_capacity(text.len());
@@ -1069,7 +1149,7 @@ fn without_logins(text: &str) -> (String, u64) {
         r#"(?P<keep>[A-Za-z][A-Za-z0-9+.-]{0,30}:(?:\\?/){2})(?:(?P<user>[^\s/@:"'`<>]*):|[A-Za-z0-9_.~-]{16,}@)"#
     );
     // `example.com:8080/x@1` has a port and no password.
-    static PORT: LazyLock<Regex> = pattern!(r"^[0-9]{1,5}(?:$|[^A-Za-z0-9_@])");
+    static PORT: LazyLock<Regex> = pattern!(r"^[0-9]{1,5}(?:$|[/?#])");
     let mut left = String::with_capacity(text.len());
     let (mut done, mut at, mut count) = (0, 0, 0);
     // The word that was looked at last, and its last `@`.
@@ -1106,10 +1186,112 @@ fn without_logins(text: &str) -> (String, u64) {
 const WORD: &str = concat!(
     r"(?i:(?:password|passwd|pass[ _-]?phrase|passcode|secret|token|api[ _-]?key|credential",
     r"|private[ _-]?key|access[ _-]?key|(?:encryption|signing|master|auth|account|shared)[ _-]?key",
-    r"|(?:\b|_)pwd|_pass(?:\b|_)|_auth\b|(?-i:[a-z0-9]Pass(?:\b|[A-Z_])))",
+    r"|(?:\b|_)(?:pwd|psk|pw\b)|_pass(?:\b|_)|_auth\b|(?-i:[a-z0-9]Pass(?:\b|[A-Z_])))",
     r"(?:s|key|value|id|hash)?",
     r"(?:(?-i:[A-Z][A-Za-z0-9]{0,40})|[_-][a-z0-9_-]{0,40}|[0-9]{0,4}))"
 );
+
+/// The secrets below a line that announces them, by their look alone: the word on the next
+/// line, as after "The password is:", the values of a list, and the column of a table.
+fn without_values_below(text: &str) -> (String, u64) {
+    static NAME: LazyLock<Regex> = pattern!(&format!(r"{WORD}|\b(?i:pass|log-?ins?)\b"));
+    static ENDS: LazyLock<Regex> = pattern!(&format!(
+        r"(?:{WORD}(?:[ \t]+(?:is|was))?|:)[*`_]{{0,3}}\s*$"
+    ));
+    static ITEM: LazyLock<Regex> =
+        pattern!(r"^[ \t>]*(?:[-*+•][ \t]|[0-9]{1,3}[.)][ \t]|[ \t]{2,}\S)");
+    static RULE: LazyLock<Regex> = pattern!(r"^[ \t>]*(?:```.*|~~~.*|[=-]{3,})?\s*$");
+    static TABLE: LazyLock<Regex> = pattern!(r"^[ \t>]*\|?[ \t]*:?-+:?[ \t]*\|[ \t|:-]*\s*$");
+    #[derive(PartialEq)]
+    enum Below {
+        Nothing,
+        /// The next line, or a list that begins there.
+        Value,
+        List,
+        /// The columns of a table.
+        Table(Vec<usize>),
+    }
+    let mut found: Vec<Range<usize>> = Vec::new();
+    let mut below = Below::Nothing;
+    let (mut at, mut before) = (0, "");
+    for line in text.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        if TABLE.is_match(line) && before.contains('|') {
+            let names = before.split('|').enumerate();
+            let names = names.filter(|(_, name)| NAME.is_match(name));
+            below = Below::Table(names.map(|(column, _)| column).collect());
+            continue;
+        }
+        before = line;
+        match &below {
+            Below::Table(columns) if line.contains('|') => {
+                let mut cell = start;
+                for (column, one) in line.split('|').enumerate() {
+                    if columns.contains(&column) {
+                        found.extend(secret_words(one, cell, true));
+                    }
+                    cell += one.len() + 1;
+                }
+                continue;
+            }
+            Below::Value | Below::List if RULE.is_match(line) => continue,
+            Below::Value | Below::List if ITEM.is_match(line) => {
+                found.extend(secret_words(line, start, false));
+                below = Below::List;
+                continue;
+            }
+            Below::Value if line.split_whitespace().nth(1).is_none() => {
+                found.extend(secret_words(line, start, false));
+            }
+            _ => {}
+        }
+        // A longer line is no heading.
+        let announces = line.len() < 200 && NAME.is_match(line) && ENDS.is_match(line);
+        below = if announces {
+            Below::Value
+        } else {
+            Below::Nothing
+        };
+    }
+    let count = found.len() as u64;
+    let mut left = String::with_capacity(text.len());
+    let mut done = 0;
+    for range in found {
+        left.push_str(&text[done..range.start]);
+        left.push_str(REMOVED);
+        done = range.end;
+    }
+    left.push_str(&text[done..]);
+    (left, count)
+}
+
+/// The words of a line or a cell that look like a secret. A word that fills a cell alone
+/// can be a password in letters.
+fn secret_words(line: &str, start: usize, cell: bool) -> Vec<Range<usize>> {
+    let alone = cell && line.split_whitespace().count() == 1;
+    let mut found = Vec::new();
+    let mut at = start;
+    for word in line.split([' ', '\t', '\n', '\r']) {
+        let signs = |c: char| MARKS.contains(&c) || matches!(c, '(' | '*');
+        let bare = word.trim_start_matches(signs);
+        // `NAME=value` in a list.
+        let bare = bare
+            .split_once('=')
+            .map_or(bare, |(name, value)| match name.is_empty() {
+                true => bare,
+                false => value.trim_start_matches(signs),
+            });
+        let from = at + word.len() - bare.len();
+        let bare = bare.trim_end_matches(|c: char| signs(c) || PATH_TAIL.contains(&c));
+        let is_word = alone && !is_quoted(word) && bare.len() >= 8 && !is_a_path(bare);
+        if is_hidden_secret(bare) || is_word {
+            found.push(from..from + bare.len());
+        }
+        at += word.len() + 1;
+    }
+    found
+}
 
 /// The value after a word such as `password`, with `:` or `=` between them, or behind
 /// a flag such as `--token`.
@@ -1125,10 +1307,7 @@ fn without_keyed_values(text: &str) -> (String, u64) {
             r"|[ \t]*\([^()\r\n]{0,60}\))"
         );
         // Without a sign, or with one that says little.
-        let near = concat!(
-            r"(?:[*`_]{0,3}[ \t]*\r?\n(?:[=-]{3,}[ \t]*\r?\n)?[ \t>*`-]{0,4}",
-            r"|(?:\.[A-Za-z_]{1,20})?[ \t]*(?:\(|,|!=|\||–|—|-[ \t])?[ \t]*)"
-        );
+        let near = r"(?:\.[A-Za-z_]{1,20})?[ \t]*(?:\(|,|!=|\||–|—|-[ \t])?[ \t]*";
         [
             &format!(r#"(?:{WORD})["']?,?\s{{1,40}}["']?value["']?[ \t]*[:=][ \t]*"#),
             &format!(r"(?P<flag>(?:--|(?:^|\s)-)[A-Za-z0-9-]*(?:{WORD}|pass)[ \t]+)"),
@@ -1136,7 +1315,7 @@ fn without_keyed_values(text: &str) -> (String, u64) {
             r#"\b(?i:pass)["'`]?[ \t]*(?::=|=>|={1,3}|%3[Dd])[ \t]*"#,
             r#"(?:(?m:^)[ \t>]*(?:- )?pass|["']pass["'])[ \t]*:[ \t]*"#,
             &format!(
-                r"(?P<weak>{WORD}|\b(?i:pass)\b){quote}(?:{gap}?(?:[ \t]+(?:is|was|are|now)\b){{1,2}}[ \t]*(?:{sign})?|{gap}?[ \t]*{sign})[ \t]*"
+                r"(?P<weak>{WORD}|\b(?i:pass)\b){quote}(?:{gap}?(?:[ \t]+(?:is|was|are|now|has|been|set|reset|changed|should|must|be|to|of)\b){{1,4}}[ \t]*(?:{sign})?|{gap}?[ \t]*{sign})[ \t]*"
             ),
             &format!(r"(?P<near>{WORD}|\b(?i:pass)\b){quote}{near}"),
         ]
@@ -1166,27 +1345,36 @@ fn without_keyed_values(text: &str) -> (String, u64) {
         // "Password: correct horse battery" is a line for itself.
         let lower = word.to_lowercase();
         let whole_line = alone
-            && ["pass", "secret", "pwd"]
+            && ["pass", "secret", "pwd", "pw"]
                 .iter()
                 .any(|w| lower.starts_with(w));
         let mut value = match found.name("weak") {
             Some(_)
-                if !is_quoted(&text[open..line.end]) && !looks_secret(&text[open..line.end], 6) =>
+                if !(is_quoted(&text[open..line.end]) && !names_whose(text, start, open))
+                    && !looks_secret(&text[open..line.end], 6) =>
             {
                 None
             }
             None if found.name("near").is_some() && !stands_near(text, open, line.end) => None,
             _ => value_at(text, open, &line, whole_line, found.name("flag").is_some()),
         };
-        if value.as_ref().is_some_and(|value| {
+        // The end of `password:` in a sentence, and not the begin of a value.
+        let name = start - name_before(text, start).len();
+        let mark = text[..name]
+            .chars()
+            .next_back()
+            .filter(|c| MARKS.contains(c));
+        let closes = |mark: char| !all.as_str().contains(mark) && text[open..].starts_with(mark);
+        value = value.filter(|_| !mark.is_some_and(closes));
+        value = value.and_then(|value| the_secret_in(text, value));
+        let is_number = |value: &Range<usize>| {
             is_a_count(
                 &name_before(text, start),
-                &all.as_str().to_lowercase(),
+                all.as_str(),
                 &text[value.clone()],
             )
-        }) {
-            value = None;
-        }
+        };
+        value = value.filter(|value| !is_number(value));
         let Some(mut value) = value else {
             // What was passed over can hold another such word.
             at = start + text[start..].chars().next().map_or(1, char::len_utf8);
@@ -1201,7 +1389,8 @@ fn without_keyed_values(text: &str) -> (String, u64) {
                 break;
             };
             line.seek(text, done + typed.end());
-            match value_at(text, done + typed.end(), &line, false, false) {
+            let next = value_at(text, done + typed.end(), &line, false, false);
+            match next.and_then(|next| the_secret_in(text, next)) {
                 Some(next) => value = next,
                 None => break,
             }
@@ -1240,20 +1429,36 @@ fn name_before(text: &str, at: usize) -> String {
     let name = before.take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
     let mut name: Vec<u8> = name.collect();
     name.reverse();
-    String::from_utf8(name).unwrap_or_default().to_lowercase()
+    String::from_utf8(name).unwrap_or_default()
 }
 
-/// A count of tokens is no secret: a plain number behind a name such as `max_tokens`.
+/// A count of tokens is no secret: a small number behind a name such as `max_tokens`.
+/// The words of the name count whole, so `admin_token` has no `min` in it.
 fn is_a_count(before: &str, word: &str, value: &str) -> bool {
-    const COUNTS: [&str; 21] = [
+    const COUNTS: [&str; 25] = [
         "tokens", "count", "limit", "size", "budget", "usage", "used", "length", "len", "max",
-        "min", "num", "total", "per", "window", "cost", "_id", "start", "end", "offset", "index",
+        "min", "num", "total", "per", "window", "cost", "id", "start", "end", "offset", "index",
+        "ttl", "floor", "timeout", "seconds",
     ];
-    static NUMBER: LazyLock<Regex> = pattern!(r"^[~<>]*[0-9][0-9_,.]*[kKmM]?$");
+    static NUMBER: LazyLock<Regex> = pattern!(r"^[~<>]*[0-9][0-9_,.]{0,9}[kKmM]?$");
+    static PART: LazyLock<Regex> = pattern!(r"[A-Z]?[a-z]+|[A-Z]+");
     let name = format!("{before}{word}");
-    name.contains("token")
-        && COUNTS.iter().any(|count| name.contains(count))
+    let parts = PART
+        .find_iter(&name)
+        .map(|part| part.as_str().to_lowercase());
+    let parts: Vec<String> = parts.collect();
+    parts.iter().any(|part| part.starts_with("token"))
+        && parts.iter().any(|part| COUNTS.contains(&part.as_str()))
         && NUMBER.is_match(value)
+}
+
+/// Whether "the token of `laptop`" says whose it is, and not what it is, as "set the
+/// password to `x`" does.
+fn names_whose(text: &str, start: usize, open: usize) -> bool {
+    static WHOSE: LazyLock<Regex> = pattern!(r"(?i)\b(?:of|to)[ \t]*$");
+    static SETS: LazyLock<Regex> = pattern!(r"(?i)\b(?:re)?(?:set|chang|be\b)");
+    let from = widened(text, &(start..open), 30).start;
+    WHOSE.is_match(&text[start..open]) && !SETS.is_match(&text[from..open])
 }
 
 fn is_quoted(text: &str) -> bool {
@@ -1270,12 +1475,19 @@ fn looks_secret(text: &str, least: usize) -> bool {
         && word.contains(|c: char| c.is_ascii_digit())
 }
 
-/// The beginning of a text up to a space or another sign that ends it. A longer word is
-/// not looked at whole: that is done for each place in it.
+/// The beginning of a text up to a space or another sign that ends it.
 fn first_word(text: &str, ends: fn(char) -> bool) -> &str {
-    let mut signs = text.char_indices().take(256);
-    let end = signs.find(|(_, c)| c.is_whitespace() || ends(*c));
-    match end.or_else(|| text.char_indices().nth(256)) {
+    let word = first_until(text, char::is_whitespace);
+    word.find(ends).map_or(word, |end| &word[..end])
+}
+
+/// The beginning of a text up to a sign. A longer one is not looked at whole: that is
+/// done for each place in it.
+fn first_until(text: &str, ends: fn(char) -> bool) -> &str {
+    const MOST: usize = 200;
+    let mut signs = text.char_indices().take(MOST);
+    let end = signs.find(|(_, c)| ends(*c));
+    match end.or_else(|| text.char_indices().nth(MOST)) {
         Some((end, _)) => &text[..end],
         None => text,
     }
@@ -1286,7 +1498,191 @@ fn stands_near(text: &str, at: usize, line_end: usize) -> bool {
     let apart = |c: char| !c.is_alphanumeric() && !matches!(c, '_' | '/');
     let value = text[at..line_end].trim_start_matches(['\\', '"', '\'', '`']);
     let word = first_word(value, |c| MARKS.contains(&c));
-    text[..at].ends_with(apart) && looks_secret(word, 8)
+    let is_pair = word.trim_end_matches('=').contains('=');
+    text[..at].ends_with(apart) && !is_pair && looks_secret(word, 8)
+}
+
+/// Words that a sentence is made of, and answers such as `none`. A value is no sentence.
+const SAID: [&str; 62] = [
+    "a", "all", "an", "and", "are", "as", "at", "be", "because", "but", "by", "each", "every",
+    "false", "for", "from", "has", "have", "how", "if", "in", "into", "is", "it", "its", "never",
+    "no", "none", "not", "now", "null", "of", "off", "on", "one", "only", "or", "our", "out",
+    "per", "read", "see", "so", "than", "that", "the", "their", "they", "this", "to", "true",
+    "until", "via", "was", "we", "were", "when", "where", "which", "with", "yes", "you",
+];
+
+fn first_line(text: &str) -> &str {
+    first_until(text, |c| matches!(c, '\n' | '\r'))
+}
+
+/// Whether the words behind a sign are said about the secret: they begin with a word
+/// such as `the` or `not`, or are three or more with one of those among them.
+fn is_said(text: &str) -> bool {
+    static CLAUSE: LazyLock<Regex> = pattern!(r"[,;.](?:\s|$)|\s(?:#|//|\(|-|–|—)");
+    let clause = CLAUSE.find(text).map_or(text, |end| &text[..end.start()]);
+    let is_plain = |word: &str| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+        SAID.iter().any(|said| said.eq_ignore_ascii_case(word))
+    };
+    let mut words = clause.split_whitespace().take(20);
+    words.next().is_some_and(is_plain)
+        || clause.split_whitespace().nth(2).is_some() && words.any(is_plain)
+}
+
+/// Whether a word is put together of words and small numbers, such as `python3.11`,
+/// `jina-v4` or `mcp.token`.
+fn is_a_name(word: &str) -> bool {
+    static PART: LazyLock<Regex> =
+        pattern!(r"^(?:[A-Za-z]?[a-z]+[0-9]{0,3}|[A-Z]+[0-9]{0,3}|[0-9]+[a-z]{0,2})$");
+    let mut parts = 0;
+    let named = word
+        .split(['-', '_', '.', ':', '/'])
+        .filter(|part| !part.is_empty())
+        .all(|part| {
+            parts += 1;
+            PART.is_match(part)
+        });
+    named && (parts > 1 || parts == 1 && !looks_secret(word, 8))
+}
+
+/// Whether a word is the path of a file: each name in it is an ordinary one.
+fn is_a_path(word: &str) -> bool {
+    static START: LazyLock<Regex> = pattern!(r"^(?:~|\.{1,2}|\$\{?[A-Z_]+\}?)?/");
+    let word = word.trim_end_matches(PATH_TAIL);
+    let is_relative = word.matches('/').count() > 1 && !word.contains("//");
+    (START.is_match(word) || is_relative)
+        && word
+            .split('/')
+            .skip(1)
+            .all(|name| name.is_empty() || is_a_name(name))
+}
+
+/// Whether a word in a sentence or a list is a secret by its look: letters and digits,
+/// and no name, no path, no commit id and nothing of a program.
+fn is_hidden_secret(word: &str) -> bool {
+    let is_id = word
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase() || b == b'-');
+    looks_secret(word, 8)
+        && !is_id
+        && !is_a_name(word)
+        && !is_a_path(word)
+        && !word.contains(['(', '[', '<', '{'])
+        && !word.contains("::")
+}
+
+/// The secret in what stands at the place of a value, and `None` when it says something
+/// about the secret: a sentence, a path, a variable, or an expression of a program. In a
+/// sentence a word can still look like a secret, and a call can hold one in quotes.
+fn the_secret_in(text: &str, value: Range<usize>) -> Option<Range<usize>> {
+    static VARIABLE: LazyLock<Regex> = pattern!(
+        r#"^(?:\$\{?[A-Z_][A-Z0-9_]*\}?|<[A-Za-z0-9 ._-]{1,40}>|\{\{?[A-Za-z_ .-]{0,40}\}\}?|FILE|PATH|[#?]{1,2}\})(?:$|[\s,;)\]\\"'])"#
+    );
+    static TYPE: LazyLock<Regex> = pattern!(
+        r"^&?(?:Password|Token|Secret|String|string|str|bool|int|bytes|Path|PathBuf|SecretStr(?:ing)?|None|Some|Option)(?:$|[\s,;)=}<])"
+    );
+    static MEMBER: LazyLock<Regex> = pattern!(concat!(
+        r"^[&*!]{0,2}(?P<name>[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::|->|\?\.)[A-Za-z_][A-Za-z0-9_]*)*)",
+        r"(?:(?P<open>!?[(\[<])|$|[\s,;)?}])"
+    ));
+    static TYPED: LazyLock<Regex> = pattern!(r#"^[^=\r\n"']{1,60}=[ \t]*"#);
+    let quote = text[..value.start]
+        .chars()
+        .next_back()
+        .filter(|c| MARKS.contains(c));
+    let whole = &text[value.clone()];
+    if let Some(quote) = quote {
+        let is_code = |member: Captures| {
+            let is_call = member.name("open").is_some() && whole.ends_with(')');
+            (is_call || whole.contains("::")) && !looks_secret(&member["name"], 8)
+        };
+        let stays = is_a_path(whole)
+            || VARIABLE.is_match(whole)
+            || quote == '`' && MEMBER.captures(whole).is_some_and(is_code);
+        return (!stays).then_some(value);
+    }
+    let rest = first_line(&text[value.start..]);
+    // `Password::new("x")`
+    if let Some(rest) = rest
+        .strip_prefix(':')
+        .filter(|_| text[..value.start].ends_with(':'))
+    {
+        let at = value.start + 1;
+        let open = rest.find('(').map(|open| open + 1);
+        let literal = literal_in_call(rest, open?)?;
+        return Some(at + literal.start..at + literal.end);
+    }
+    if VARIABLE.is_match(rest) || is_a_path(first_word(rest, |_| false)) {
+        return None;
+    }
+    if TYPE.is_match(rest) {
+        let typed = TYPED.find(rest)?;
+        let at = value.start + typed.end();
+        let mut line = Line::default();
+        line.seek(text, at);
+        return the_secret_in(text, value_at(text, at, &line, false, false)?);
+    }
+    if let Some(member) = MEMBER.captures(rest) {
+        let name = &member["name"];
+        let is_plain = !name
+            .split(['.', ':', '-', '>', '?'])
+            .any(|part| looks_secret(part, 8));
+        if is_plain && (member.name("open").is_some() || name.contains(['.', ':', '>'])) {
+            let open = member.name("open")?;
+            return literal_in_call(rest, open.end())
+                .map(|at| value.start + at.start..value.start + at.end);
+        }
+    }
+    if whole.starts_with('[') || !is_said(rest) {
+        return Some(value);
+    }
+    // The first word can be the value, with a sentence behind it.
+    let first = rest[..end_of_word(rest)].trim_end_matches(PATH_TAIL);
+    let is_word = |c: char| c.is_alphabetic() || matches!(c, '-' | '\'' | '’');
+    if !first.chars().all(is_word) && !first.is_empty() {
+        return Some(value.start..value.start + first.len());
+    }
+    let mut at = value.start;
+    for word in rest.split(' ') {
+        let bare = word.trim_start_matches(['"', '\'', '`', '(', '*']);
+        let start = at + word.len() - bare.len();
+        let bare = bare.trim_end_matches(PATH_TAIL).trim_end_matches(MARKS);
+        if is_hidden_secret(bare) {
+            return Some(start..start + bare.len());
+        }
+        at += word.len() + 1;
+    }
+    None
+}
+
+/// The first text in quotes between the brackets of a call that begin before `at`. The
+/// name of a variable is none: `getenv("DB_PASSWORD")`.
+fn literal_in_call(text: &str, at: usize) -> Option<Range<usize>> {
+    let mut depth = 1;
+    let mut skip = at;
+    for (index, c) in text[at..].char_indices().map(|(index, c)| (at + index, c)) {
+        match c {
+            _ if index < skip => {}
+            '(' | '[' | '<' => depth += 1,
+            ')' | ']' | '>' if depth == 1 => return None,
+            ')' | ']' | '>' => depth -= 1,
+            '"' | '\'' => {
+                let end = index + 1 + closing(&text[index + 1..], c)?;
+                let literal = &text[index + 1..end];
+                let is_index = text[..index].ends_with('[');
+                if !(literal.is_empty()
+                    || is_index
+                    || names_a_secret(literal)
+                    || is_a_path(literal))
+                {
+                    return Some(index + 1..end);
+                }
+                skip = end + 1;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The value that begins at `at`, and `None` when there is none or it is out already.
@@ -1373,7 +1769,11 @@ fn value_at(
         }
     }
     let word = &line[..end_of_word(line)];
-    let value = if whole_line { line.trim_end() } else { word };
+    let is_short = || line.split_whitespace().nth(8).is_none();
+    let value = match whole_line && is_short() {
+        true => line.trim_end(),
+        false => word,
+    };
     let value = match value.starts_with(REMOVED) {
         // A known value with more behind it: the rest goes too.
         true => line,
@@ -2240,10 +2640,66 @@ mod tests {
             "PASS=$(echo Planted1x)",
             "http --auth ann:Planted1x h",
             "ann:Planted1x@db.example",
+            // The value stands below.
+            "The password is:\n\n```\nPlanted1x\n```\nnext",
+            "Password for root:\nPlanted1x\nnext",
+            "The new password is\nPlanted1x",
+            "Here is the API key\n\n```\nPlanted1x\n```",
+            "the password is in the box:\n```text\nPlanted1x\n```",
+            "Your token (keep it safe):\n\n    Planted1x\nnext",
+            "$ cat ~/.config/x/token\nPlanted1x",
+            "I changed the passwords:\n- root: Planted1x\n- ann: `Planted2y`\nnext",
+            "secrets:\n  db:\n    main: Planted1x\n  other: Planted2y\nnext: 1",
+            "| user | password |\n|---|---|\n| root | Planted1x |\n| ann | `Planted2y` |\nnext",
+            "| password | user |\n|:--|--:|\n| plantedword | root |",
+            // A short name, and other ways to say it.
+            "pw: Planted1x",
+            "ADMIN_PW=Planted1x",
+            "login is `admin` and pw `Planted1x`",
+            "{\"pw\": \"Planted1x\"}",
+            "tool --pw Planted1x",
+            "set the password to Planted1x and go",
+            "I changed the password to 'planted-x'.",
+            "password set to 'planted-x'",
+            "the password has been set to Planted1x",
+            "password should be Planted1x",
+            "with the password of Planted1x",
+            "I made the account: admin / Planted1x",
+            "credentials: `ann` / `Planted1x`",
+            "I wrote `Planted1x` into /etc/x as the password.",
+            "use Planted1x for the root password",
+            // Programs.
+            "htpasswd -b /etc/x ann Planted1x",
+            "ssh-keygen -N 'Planted1x' -f id",
+            "openssl enc -aes-256-cbc -k Planted1x",
+            "requirepass Planted1x",
+            "psk=\"Planted1x\"",
+            "wifi-sec.psk Planted1x",
+            "db.local:5432:app:ann:Planted1x",
+            "db._users.save('ann', 'Planted1x')",
+            // Beside a sentence or in a program.
+            "Password: Planted1x for the test server, and it is new",
+            "Password: we took Planted1x for now",
+            "password = String::from(\"Planted1x\")",
+            "write(\"ann\", &Password::new(\"Planted1x\"))",
+            "password = getenv('DB_PASSWORD', 'Planted1x')",
+            "password: Option<&str> = Some(\"Planted1x\")",
+            "password: changeme-planted # not used in the lab",
+            "admin_token: 48213planted",
+            // A number before another sign is no port.
+            "postgres://ann:2024!Planted1x@host/v",
+            "postgres://ann:1234-Planted1x@host/v",
         ]
         .map(String::from)
         .to_vec();
         cases.extend([
+            format!("1\t{begin}\n2\t{key}\n3\t{key}"),
+            format!("     1→{begin}\n     2→{key}\n     3→{end}"),
+            format!("tls.key: {}{key}", ["LS0tLS1", "CRUdJTi"].concat()),
+            format!(
+                "https://api.example/{}{key}/get",
+                ["bot123456789", ":AA"].concat()
+            ),
             format!("> {begin}\n> {key}\n> {key}\n> {end}"),
             format!("> {begin}\n> {key}\n> {key}"),
             format!("{begin}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,{hex}\n\n{key}\n{end}"),
@@ -2275,7 +2731,10 @@ mod tests {
         for case in cases {
             let (text, finds) = plain().clean(&case);
             for word in [
-                "lanted",
+                "lanted1x",
+                "lanted2y",
+                "lanted-x",
+                "planted",
                 "a1b2c3",
                 "0123456789",
                 "wJalr",
@@ -2321,6 +2780,136 @@ mod tests {
             assert_eq!(text, said);
             assert_eq!((finds.shapes, finds.random), (0, 0), "{said}");
         }
+    }
+
+    /// The feature is for them, so each has to stay as it is.
+    #[test]
+    fn records_of_decisions_stay() {
+        for said in [
+            "Secrets: we decided to keep them out of git and read them from files at each run.",
+            "- **Secrets:** the named files are read at each run, and a missing one stops it.",
+            "2. Passwords: the backend reads them only from ARANGO_PASSWORD.",
+            "Password: we chose per-user database accounts over one shared account.",
+            "Tokens: the MCP endpoint issues one per client.",
+            "Decision on tokens: one per client.",
+            "The password: rotated after the leak of 2026-12-18.",
+            "Password: see the vault",
+            "api key: not needed for local",
+            "Authorization: the transport decides, never request bytes",
+            "Authorization: required for admin",
+            "CREDENTIAL: none needed",
+            "the token = the bearer credential",
+            "- pass: the second run sends nothing",
+            "secret: true",
+            "the flag --token is required",
+            "token: see deploy/systemd/README.md section 4",
+            "Token work:\n- landed in 4f2a9c1d8e7b\n- see test_token_v2 and python3.11",
+            "| token | meaning |\n|---|---|\n| `Agent` | tier |",
+            "| secret | how it is read |\n|---|---|\n| the database one | from a file |",
+            "the token of `laptop` and the token to `reader`",
+        ] {
+            assert_eq!(plain().clean(said).0, said);
+        }
+    }
+
+    #[test]
+    fn code_paths_and_small_numbers_stay() {
+        for said in [
+            "password = config.password",
+            "let password = std::env::var(\"ARANGO_PASSWORD\")?;",
+            "password = os.environ[\"DB_PASSWORD\"]",
+            "token = args.token_file.read_text()",
+            "let token = tokenizer.next();",
+            "token_count = len(ids)",
+            "token: String,",
+            "pub token: Option<PathBuf>,",
+            "struct Cred { password: SecretString }",
+            "The token: `AccessTier::Admin`",
+            "The shared key: conversation_key(session_id)",
+            "ARANGO_PASSWORD=$ARANGO_PASSWORD",
+            "password: ${DB_PASSWORD}",
+            "token: `/etc/hades/mcp.token`",
+            "token_file = \"/etc/hades/mcp.token\"",
+            "use --password-file /etc/x and --token-file <path>",
+            "secrets:\n- ~/.config/app/token\n- /etc/app/key",
+            "--token-ttl 3600",
+            "TOKEN_FLOOR=2.0",
+            "init --root-password-file \"$ROOT_PW\"",
+            "token_sha256: <64 lowercase hex>",
+            "replace the `ARANGO_PASSWORD=` value",
+            "`--retired-token-file`: `connect()` with it",
+            "format!(\"{password:?}\")",
+            "SRC=$PWD NAME=s16file run",
+            "Client(url, token, timeout2=30)",
+            "echo \"done\" | grep -S x",
+            "Vec<Token> and </Token>",
+        ] {
+            assert_eq!(plain().clean(said).0, said);
+        }
+        // A private path goes all the same.
+        let (text, _) = private(&["Secret"]).clean("token: `~/Secret/mcp.token`");
+        assert_eq!(text, "token: `[private file]`");
+        // What looks like a path and holds random letters does not stay.
+        for said in ["password=/Planted1x", "password: ab/Planted1x/c"] {
+            assert!(!plain().clean(said).0.contains("lanted"), "{said}");
+        }
+    }
+
+    #[test]
+    fn only_a_count_of_tokens_is_a_number_that_stays() {
+        for name in ["admin_token", "backend_token", "sender-token", "adminToken"] {
+            let (text, _) = plain().clean(&format!("{name}: 48213"));
+            assert_eq!(text, format!("{name}: [secret removed]"));
+        }
+        for said in ["max_tokens: 1234567890123", "tokenCount=1234567890123"] {
+            assert!(plain().clean(said).0.contains(REMOVED), "{said}");
+        }
+        for said in ["maxTokens: 512", "min_tokens=8", "chars_per_token = 2.0"] {
+            assert_eq!(plain().clean(said).0, said);
+        }
+    }
+
+    #[test]
+    fn a_line_with_several_values_gives_each() {
+        for line in [
+            "DSN=\"host=db.internal user=app password=madeupvalue123 sslmode=require\"",
+            "CONN=Server=database;User=application;Pwd=madeupvalue123;",
+            "OPTS=--password=madeupvalue123",
+            "creds: {user: annsmith, password: madeupvalue123}",
+            "creds: {\"password\": \"madeupvalue123\"}",
+            "tokens = [\"another-value\", \"madeupvalue123\"]",
+            "tokens: [another-value, madeupvalue123]",
+            "export A=\"another-value\" B=\"madeupvalue123\"",
+            "export A=another-value B=madeupvalue123",
+            "\u{feff}madeupvalue123",
+            "\u{feff}# first\nA=madeupvalue123",
+        ] {
+            let cleaner = knowing(line).unwrap_or_else(|error| panic!("{line}: {error:#}"));
+            let (text, _) = cleaner.clean("it is madeupvalue123 ok");
+            assert_eq!(text, "it is [secret removed] ok", "{line}");
+        }
+        // The names in such a line are no secrets.
+        let cleaner = knowing("DSN=\"host=database password=madeupvalue123\"").unwrap();
+        assert_eq!(cleaner.clean("the database is up").0, "the database is up");
+    }
+
+    #[test]
+    fn a_private_path_goes_as_json_and_a_diff_write_it() {
+        let cleaner = private(&["Ärger", "My Notes", "Diary"]);
+        for said in [
+            r#""/home/ann/\u00c4rger/brief.md""#,
+            r#""/home/ann/\u00C4rger/brief.md""#,
+            r#""/home/ann/My\u0020Notes/brief.md""#,
+            "tar: home/ann/Diary/brief.md",
+            "+x\n-Diary/brief.md\n+build/",
+            "-Diary/",
+        ] {
+            let (text, finds) = cleaner.clean(said);
+            assert_eq!(finds.private_paths, 1, "{said}\n{text}");
+            assert!(!text.contains("brief") && !text.contains("Diary"), "{text}");
+            assert!(cleaner.names_private(said), "{said}");
+        }
+        assert_eq!(cleaner.clean("my-Diary/x").0, "my-Diary/x");
     }
 
     /// One line of a few MB, of everything that a rule begins with.

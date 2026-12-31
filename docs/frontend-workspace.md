@@ -786,6 +786,8 @@ conversations: ~/.claude/projects
 - Quotes, a comment and a `;` around a value do no harm. Of a line in another form each
   word of 8 or more characters is taken for a secret, and goes out of your talks too. So
   keep ordinary words out of such a file.
+- A line can hold several values, as a list, a `DSN` or an `export` line does. Each one
+  behind a name such as `password` is taken.
 - The file belongs to you or to root, nobody else can write it, and it is no link. It
   has at most 64 KiB. A file in JSON form is refused.
 - A named file that cannot be read stops the run. So does a value of fewer than 8
@@ -814,36 +816,46 @@ These are taken out of the text, the titles and the branch names:
 - **Secrets of a known shape:** private key blocks, tokens of well known services,
   passwords in web addresses, `Authorization` and `Cookie` lines, and passwords in the
   calls of common programs such as `mysql -p` and `curl -u`.
-- **What stands after words** such as `password:`, `DB_PASS=` or `token is`. Without a
-  sign or a quote between them it goes only when it has letters and digits.
+- **What stands after words** such as `password:`, `DB_PASS=`, `pw` or `token is`, also on
+  the lines below them, in a list, or in that column of a table. Without a sign or a quote
+  between them it goes only when it has letters and digits.
 - **Long random strings** close to such a word.
+
+A sentence about a secret stays, as in "Secrets: we keep them in files". A path, a small
+number behind a name such as `max_tokens`, and code such as `config.password` stay too. A
+word with letters and digits in such a sentence goes.
 
 These stay, because nothing shows what they are:
 
 - a password in plain words with no sign such as `:` or `=` before it, as in "the password
-  is sunshine"
-- a password that stands before its word, as in "use hunter22 as the password", and the
-  second one of two
+  is sunshine", and one in a sentence, as in "password: sunshine for the test server"
+- the second one of two passwords in one sentence
 - every word but the first of a password with spaces, unless it stands in quotes or on a
-  line that begins with a word such as `Password:`
-- a list of values below a word such as `secrets:`, when they have names of their own
-- a random string with no such word near it, a short code such as a PIN, and a secret that
-  is spread over two messages
+  short line that begins with a word such as `Password:`
+- a name such as `config.password` that is a password itself
+- a random string with no such word near it, as in `KEY=…` or a program's `-p…`, a short
+  code such as a PIN, and a secret that is spread over two messages
+- a cookie outside a `Cookie:` line
+- a secret that no file in `secrets` holds, written in base64 or as in a web address
 
 Some names of private folders stay too:
 
+- the name of the folder alone, as in `cd Secret` or in what `ls` prints
 - a file name alone, as in `cd ~/Secret` and then `cat tax.md`
 - a path that begins at another folder, such as `../Secret/x.md`
 - a folder in braces or put together by a program, such as `~/{Secret,demo}` or
   `join(home, "Secret")`
+- a path as Windows writes it, with backslashes
+- a name with two spaces in place of one, or broken over two lines
 - another name of the folder, by a link or a mount, when it stands in a text
 - a name in which a letter such as `é` is stored in another way than in the settings file
+- when you make a folder private later: a name of more than five words
 
 If you know that a secret was in a talk, put its file into `secrets`, or keep the
 conversation out.
 
-Often too much goes: in program code, `token: String` loses the word `String`. A number
-behind a name such as `max_tokens` stays.
+Sometimes too much goes: a name behind `token:` in a line of code, or an example such as
+`password: changeme`.
 
 ### Which conversations are kept out
 
