@@ -6,8 +6,9 @@ use futures::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
-    ffi::OsString,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ffi::{OsStr, OsString},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::Arc,
@@ -194,7 +195,23 @@ impl Batch {
         Ok(snapshot)
     }
 }
-fn git(directory: &Path, args: &[&str], extra: Option<OsString>) -> Result<Output> {
+// Git reads the configuration of the repository it inspects, and some settings
+// there name programs for it to run. A tree that was copied or unpacked brings
+// its own, so those settings are overridden on every call.
+
+/// Settings that are turned off whatever the repository says.
+const QUIET: [(&str, &str); 3] = [
+    ("core.fsmonitor", "false"),
+    ("core.hooksPath", "/dev/null"),
+    ("status.submoduleSummary", "false"),
+];
+
+fn git(
+    directory: &Path,
+    args: &[&str],
+    extra: Option<OsString>,
+    overrides: &[(String, String)],
+) -> Result<Output> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -203,8 +220,33 @@ fn git(directory: &Path, args: &[&str], extra: Option<OsString>) -> Result<Outpu
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        // It would replace the files that `git config` reads.
+        .env_remove("GIT_CONFIG")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        // A partial clone fetches missing objects, and a transport can be a
+        // command from the repository's config. Nothing here needs a fetch.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
         .env("LC_ALL", "C");
+    // Passed through the environment because a filter's name may contain `=`,
+    // which `-c` cannot express, and because submodule children inherit it.
+    // Entries the operator already set are kept.
+    let first: usize = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    let settings = QUIET
+        .iter()
+        .map(|(k, v)| (*k, *v))
+        .chain(overrides.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let mut count = first;
+    for (key, value) in settings {
+        command
+            .env(format!("GIT_CONFIG_KEY_{count}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{count}"), value);
+        count += 1;
+    }
+    command.env("GIT_CONFIG_COUNT", count.to_string());
     if let Some(extra) = extra {
         command.arg(extra);
     }
@@ -215,6 +257,127 @@ fn git(directory: &Path, args: &[&str], extra: Option<OsString>) -> Result<Outpu
             io("cannot run git to inspect source state", e)
         }
     })
+}
+
+/// The repository and every submodule `git status` would enter.
+fn work_trees(repository: &Path) -> Result<Vec<PathBuf>> {
+    let mut trees = vec![repository.to_owned()];
+    let mut seen = HashSet::from([repository.to_owned()]);
+    let mut next = 0;
+    while next < trees.len() {
+        let tree = trees[next].clone();
+        next += 1;
+        let index = git(&tree, &["ls-files", "--stage", "-z"], None, &[])?;
+        if !index.status.success() {
+            return Err(Error::Git("index"));
+        }
+        for entry in index.stdout.split(|b| *b == 0) {
+            // `<mode> <object> <stage>\t<path>`, where 160000 is a gitlink.
+            let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+                continue;
+            };
+            if !entry.starts_with(b"160000 ") {
+                continue;
+            }
+            let path = tree.join(OsStr::from_bytes(&entry[tab + 1..]));
+            if !path.join(".git").exists() {
+                continue;
+            }
+            let path = path
+                .canonicalize()
+                .map_err(|e| io("cannot resolve submodule", e))?;
+            if seen.insert(path.clone()) {
+                trees.push(path);
+            }
+        }
+    }
+    Ok(trees)
+}
+
+/// Overrides for the filters that the repository's own config defines.
+///
+/// A filter from the operator's system or global config stays as it is, so a
+/// tree that uses one (git-lfs, say) reads as before. Where the repository
+/// redefines a filter, the operator's definition is restored, and a filter only
+/// the repository defines is switched off.
+fn filter_overrides(repository: &Path) -> Result<Vec<(String, String)>> {
+    let mut operators = HashMap::new();
+    let mut redefined: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut lfs_extension = false;
+    for tree in work_trees(repository)? {
+        let listed = git(
+            &tree,
+            &[
+                "config",
+                "--show-scope",
+                "-z",
+                "--get-regexp",
+                r"^(filter\.|lfs\.extension\.)",
+            ],
+            None,
+            &[],
+        )?;
+        // Status 1 means that nothing matched.
+        if !listed.status.success() && listed.status.code() != Some(1) {
+            return Err(Error::Git("config"));
+        }
+        let listed = String::from_utf8(listed.stdout).map_err(|_| Error::Encoding("config"))?;
+        // `<scope>\0<key>\n<value>\0`, repeated.
+        let mut fields = listed.split_terminator('\0');
+        while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+            let own = matches!(scope, "local" | "worktree");
+            if let Some(filter) = key.strip_prefix("filter.") {
+                if own {
+                    if let Some((name, variable)) = filter.rsplit_once('.') {
+                        redefined
+                            .entry(name.to_owned())
+                            .or_default()
+                            .insert(variable.to_owned());
+                    }
+                } else {
+                    operators.insert(key.to_owned(), value.to_owned());
+                }
+            } else if own {
+                lfs_extension = true;
+            }
+        }
+    }
+    // git-lfs runs the extensions its config names, so a repository that adds
+    // one gets no lfs filter at all.
+    if lfs_extension {
+        redefined
+            .entry("lfs".to_owned())
+            .or_default()
+            .extend(["clean", "smudge", "process"].map(str::to_owned));
+    }
+    let mut overrides = Vec::new();
+    for (name, variables) in redefined {
+        let trusted = |variable: &str| {
+            if lfs_extension && name == "lfs" {
+                return None;
+            }
+            operators.get(&format!("filter.{name}.{variable}")).cloned()
+        };
+        // Only what the repository sets is overridden: git reads an empty
+        // `process` as present, which would also switch off `clean`.
+        for variable in ["clean", "smudge", "process"] {
+            if variables.contains(variable) {
+                overrides.push((
+                    format!("filter.{name}.{variable}"),
+                    trusted(variable).unwrap_or_default(),
+                ));
+            }
+        }
+        // A required filter without a command fails the status.
+        let runs = trusted("clean").is_some() || trusted("process").is_some();
+        let required = trusted("required").filter(|_| runs);
+        overrides.push((
+            format!("filter.{name}.required"),
+            required.unwrap_or_else(|| "false".to_owned()),
+        ));
+    }
+    Ok(overrides)
 }
 fn locate(input: &Path) -> Result<Location> {
     let canonical = input
@@ -228,7 +391,7 @@ fn locate(input: &Path) -> Result<Location> {
     } else {
         &canonical
     };
-    let top = git(directory, &["rev-parse", "--show-toplevel"], None)?;
+    let top = git(directory, &["rev-parse", "--show-toplevel"], None, &[])?;
     let repository = if top.status.success() {
         let top = String::from_utf8(top.stdout).map_err(|_| Error::Encoding("repository path"))?;
         Some(
@@ -249,7 +412,7 @@ fn locate(input: &Path) -> Result<Location> {
     })
 }
 fn observe(repository: &Path, checkpoint: Option<&Path>) -> Result<SourceGit> {
-    let head = git(repository, &["rev-parse", "--verify", "HEAD"], None)?;
+    let head = git(repository, &["rev-parse", "--verify", "HEAD"], None, &[])?;
     let commit = if head.status.success() {
         Some(
             String::from_utf8(head.stdout)
@@ -258,7 +421,7 @@ fn observe(repository: &Path, checkpoint: Option<&Path>) -> Result<SourceGit> {
                 .to_owned(),
         )
     } else {
-        if !git(repository, &["symbolic-ref", "-q", "HEAD"], None)?
+        if !git(repository, &["symbolic-ref", "-q", "HEAD"], None, &[])?
             .status
             .success()
         {
@@ -283,10 +446,14 @@ fn observe(repository: &Path, checkpoint: Option<&Path>) -> Result<SourceGit> {
             "-z",
             "--untracked-files=all",
             "--ignore-submodules=none",
+            // Finding renames reads file contents and cannot change whether
+            // the tree is dirty.
+            "--no-renames",
             "--",
             ".",
         ],
         excluded,
+        &filter_overrides(repository)?,
     )?;
     if !status.status.success() {
         return Err(Error::Git("dirty state"));
@@ -490,5 +657,183 @@ mod tests {
                 dirty: true
             })
         );
+    }
+
+    /// Run git with only the fixture's own configuration.
+    fn fixture_git(root: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["-c", "commit.gpgsign=false", "-c", "user.name=Fixture"])
+            .args(["-c", "user.email=fixture@example.invalid"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+
+    fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Make git read the file again: same content, another modification time.
+    fn age(path: &Path) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
+
+    /// A tree that was copied or unpacked brings its own `.git/config`.
+    #[test]
+    fn a_repositorys_own_config_runs_no_program() {
+        let tools = tempfile::tempdir().unwrap();
+        let marker = tools.path().join("marker");
+        let run = tools.path().join("run");
+        script(&run, &format!("echo ran >> '{}'\ncat", marker.display()));
+        let run = run.display().to_string();
+
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path();
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        for (repo, names) in [
+            (&nested, &["deep"][..]),
+            (&root.to_path_buf(), &["clean", "a=b", "proc", "inc"][..]),
+        ] {
+            fixture_git(repo, &["init", "-q"]);
+            let mut attributes = String::new();
+            for name in names {
+                std::fs::write(repo.join(format!("{name}.txt")), "content\n").unwrap();
+                attributes += &format!("{name}.txt filter={name}\n");
+            }
+            std::fs::write(repo.join(".gitattributes"), attributes).unwrap();
+            fixture_git(repo, &["add", "."]);
+            fixture_git(repo, &["commit", "-qm", "fixture"]);
+        }
+        let included = tools.path().join("included");
+        std::fs::write(&included, format!("[filter \"inc\"]\n\tclean = {run}\n")).unwrap();
+        fixture_git(
+            root,
+            &["config", "include.path", included.to_str().unwrap()],
+        );
+        for name in ["clean", "a=b"] {
+            let path = root.join(".git/config");
+            let mut config = std::fs::read_to_string(&path).unwrap();
+            config += &format!("[filter \"{name}\"]\n\tclean = {run}\n\trequired = true\n");
+            std::fs::write(path, config).unwrap();
+        }
+        fixture_git(root, &["config", "filter.proc.process", &run]);
+        fixture_git(&nested, &["config", "filter.deep.clean", &run]);
+        fixture_git(&nested, &["config", "core.fsmonitor", &run]);
+        fixture_git(root, &["config", "core.fsmonitor", &run]);
+        script(&root.join(".git/hooks/post-index-change"), &run);
+        for file in [
+            "clean.txt",
+            "a=b.txt",
+            "proc.txt",
+            "inc.txt",
+            "nested/deep.txt",
+        ] {
+            age(&root.join(file));
+        }
+        let _ = std::fs::remove_file(&marker);
+
+        let observed = resolve(root).unwrap().unwrap();
+
+        assert!(!marker.exists(), "the repository's config ran a program");
+        assert!(!observed.dirty);
+        std::fs::write(root.join("nested/deep.txt"), "changed\n").unwrap();
+        assert!(resolve(root).unwrap().unwrap().dirty);
+        assert!(!marker.exists(), "the repository's config ran a program");
+    }
+
+    /// Filters of the operator's own config decide what a clean tree is, also
+    /// when the repository names them too.
+    #[test]
+    fn the_operators_filters_still_apply() {
+        const CHILD: &str = "HADES_GIT_FILTER_TEST_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            assert!(!resolve(Path::new(&root)).unwrap().unwrap().dirty);
+            return;
+        }
+        let tools = tempfile::tempdir().unwrap();
+        let marker = tools.path().join("marker");
+        let run = tools.path().join("run");
+        script(&run, &format!("echo ran >> '{}'\ncat", marker.display()));
+        let global = tools.path().join("gitconfig");
+        std::fs::write(&global, "[filter \"upper\"]\n\tclean = tr a-z A-Z\n").unwrap();
+
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path();
+        fixture_git(root, &["init", "-q"]);
+        std::fs::write(root.join(".gitattributes"), "a.txt filter=upper\n").unwrap();
+        std::fs::write(root.join("a.txt"), "content\n").unwrap();
+        fixture_git(root, &["-c", "filter.upper.clean=tr a-z A-Z", "add", "."]);
+        fixture_git(root, &["commit", "-qm", "fixture"]);
+        fixture_git(
+            root,
+            &["config", "filter.upper.clean", run.to_str().unwrap()],
+        );
+        age(&root.join("a.txt"));
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "source_git::tests::the_operators_filters_still_apply",
+                "--nocapture",
+            ])
+            .env(CHILD, root)
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(!marker.exists(), "the repository's config ran a program");
+    }
+
+    /// A partial clone fetches a missing object through a transport that its
+    /// config names, and a transport can be a command.
+    #[test]
+    fn a_missing_object_is_not_fetched() {
+        let tools = tempfile::tempdir().unwrap();
+        let marker = tools.path().join("marker");
+        let run = tools.path().join("run");
+        script(&run, &format!("echo ran >> '{}'", marker.display()));
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path();
+        fixture_git(root, &["init", "-q"]);
+        std::fs::write(root.join("a.txt"), "content\n").unwrap();
+        fixture_git(root, &["add", "."]);
+        fixture_git(root, &["commit", "-qm", "fixture"]);
+        let id = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "HEAD^{tree}"])
+            .output()
+            .unwrap();
+        let id = String::from_utf8(id.stdout).unwrap();
+        let (folder, name) = id.trim().split_at(2);
+        std::fs::remove_file(root.join(".git/objects").join(folder).join(name)).unwrap();
+        let url = format!("ext::{}", run.display());
+        for (key, value) in [
+            ("core.repositoryformatversion", "1"),
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.url", url.as_str()),
+            ("remote.origin.promisor", "true"),
+            ("protocol.ext.allow", "always"),
+        ] {
+            fixture_git(root, &["config", key, value]);
+        }
+
+        // The state cannot be read, and reading it must not fetch.
+        assert!(resolve(root).is_err());
+        assert!(!marker.exists(), "the repository's transport ran");
     }
 }
