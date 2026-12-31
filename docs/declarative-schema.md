@@ -603,13 +603,12 @@ demonstration any user or evaluator can reproduce in five commands.
 
 ## 14. Connects To
 
-- [Schema as Ontology](memory: project_schema_as_ontology.md) — this is
+- Schema as ontology: this is
   the practical end of the data-driven schema architecture
-- [No Raw AQL for Models](memory: feedback_no_raw_aql.md) — YAML is the
+- No raw AQL for models: YAML is the
   model-friendly authoring format; AQL is internal
-- [Design for Training Distribution](memory: feedback_model_training_distribution.md)
-  — YAML structure can be tuned to match what 24-32B models expect
-- [Agent Memory Architecture](docs/design-agent-memory-and-system-prompt.md)
+- Design for training distribution: YAML structure can be tuned to match what 24-32B models expect
+- [Agent Memory Architecture](design-agent-memory-and-system-prompt.md)
   — `schema apply` is part of how agent memory DBs get provisioned
 
 ---
