@@ -5,6 +5,11 @@ Give one --client NAME=DATABASE=TOKEN_FILE for each client. Each client must be
 served its own database. It must be refused every other client's database and
 every --also-refused database, in the words only a client with an account gets.
 
+A client whose entry lists a certificate also needs --client-cert-file
+NAME=FILE and --client-key-file NAME=FILE, with the name from its --client.
+A retired token is then tried with each client's certificate, because the
+endpoint also answers 401 to a live token with the wrong certificate.
+
 The check calls two tools only, orient and db_collections. It writes nothing to
 the endpoint and runs no embedding. The report holds no URL, path or token.
 The exit code is 0 for a pass, 1 for a failed check and 2 for a bad argument
@@ -16,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import ssl
 import stat
 import sys
 from urllib.parse import urlsplit
@@ -43,6 +49,38 @@ def parse_client(text):
     if len(parts) != 3 or not NAME.fullmatch(parts[0]) or not NAME.fullmatch(parts[1]) or not parts[2]:
         raise ValueError('--client needs NAME=DATABASE=TOKEN_FILE, with plain names')
     return parts[0], parts[1], Path(parts[2])
+
+
+def parse_files(option, values, names):
+    """'NAME=FILE' values -> {name: Path}. No message repeats a value."""
+    files = {}
+    for text in values:
+        name, _, path = text.partition('=')
+        if not NAME.fullmatch(name) or not path:
+            raise ValueError(option + ' needs NAME=FILE, with the name of a --client')
+        if name not in names:
+            raise ValueError(option + ' names no client')
+        if name in files:
+            raise ValueError(option + ' names one client twice')
+        files[name] = Path(path)
+    return files
+
+
+def client_certificates(certs, keys, names):
+    """{name: (certificate, key)} for the clients that have one, each checked."""
+    certs = parse_files('--client-cert-file', certs, names)
+    keys = parse_files('--client-key-file', keys, names)
+    identities = {}
+    for name in names:
+        try:
+            identity = mcp_check.certificate_pair(certs.get(name), keys.get(name))
+            if identity:
+                # Read them now, so a bad file stops the run before any call.
+                mcp_check.load_client_certificate(ssl.create_default_context(), identity)
+                identities[name] = identity
+        except ValueError as error:
+            raise ValueError('client %s: %s' % (name, error)) from None
+    return identities
 
 
 def read_token(path):
@@ -161,9 +199,11 @@ def check_client(client, own, others, want_empty, entry, fail, tokens):
         entry['refused'][database] = refused
 
 
-def run(make_client, clients, also_refused, expect_empty, retired):
+def run(make_client, clients, also_refused, expect_empty, retired, certificates=None):
     """clients: [(name, own_database, token)]. make_client(token) -> a client
-    with connect() and call(). Returns the report dict, with 'success'."""
+    with connect() and call(). `certificates` maps a name to its (certificate,
+    key), and make_client then gets that pair as a second argument. Returns the
+    report dict, with 'success'."""
     # Every test of the arguments comes before the first call. A run that
     # cannot prove a wall must not look like one that did (s36).
     names = [name for name, _, _ in clients]
@@ -178,6 +218,11 @@ def run(make_client, clients, also_refused, expect_empty, retired):
         raise ValueError('--expect-empty names no client')
     if len(clients) < 2 and not also_refused:
         raise ValueError('there is nothing to refuse. Add a client or --also-refused')
+
+    certificates = certificates or {}
+
+    def connect_with(token, identity):
+        return make_client(token) if identity is None else make_client(token, identity)
 
     tokens = [token for _, _, token in clients] + list(retired)
     errors, entries = [], []
@@ -194,23 +239,28 @@ def run(make_client, clients, also_refused, expect_empty, retired):
             errors.append('client %s: %s: %s' % (name, step, describe(error, tokens)))
 
         try:
-            client = make_client(token)
+            client = connect_with(token, certificates.get(name))
             client.connect()
         except Exception as error:
             fail('connect', error)
             continue
         check_client(client, own, others, want_empty, entry, fail, tokens)
 
+    # Each client's certificate in turn, and "none" when a client has none.
+    identities = list(dict.fromkeys(certificates.get(name) for name in names))
     dead = []
     for number, token in enumerate(retired, 1):
-        refused = False
-        try:
-            make_client(token).connect()
-            errors.append('retired token %d: it still connects' % number)
-        except Exception as error:
-            refused = isinstance(error, RuntimeError) and str(error).startswith('MCP HTTP 401')
-            if not refused:
+        refused = True
+        for identity in identities:
+            try:
+                connect_with(token, identity).connect()
+                errors.append('retired token %d: it still connects' % number)
+            except Exception as error:
+                if isinstance(error, RuntimeError) and str(error).startswith('MCP HTTP 401'):
+                    continue
                 errors.append('retired token %d: not a 401: %s' % (number, describe(error, tokens)))
+            refused = False
+            break
         dead.append(refused)
     return {'success': not errors, 'clients': entries, 'retired_tokens_refused': dead, 'errors': errors}
 
@@ -239,6 +289,10 @@ def main(argv=None):
     parser.add_argument('--url', required=True, help='the https MCP endpoint')
     parser.add_argument('--ca-file', type=Path, help='certificate to trust, for a self-signed endpoint')
     parser.add_argument('--client', action='append', required=True, metavar='NAME=DATABASE=TOKEN_FILE')
+    parser.add_argument('--client-cert-file', action='append', default=[], metavar='NAME=FILE',
+                        help="that client's certificate, in PEM form. Needs --client-key-file")
+    parser.add_argument('--client-key-file', action='append', default=[], metavar='NAME=FILE',
+                        help='the key of that certificate. Group and others must not read it')
     parser.add_argument('--also-refused', nargs='+', action='extend', default=[], metavar='DATABASE')
     parser.add_argument('--expect-empty', nargs='+', action='extend', default=[], metavar='NAME')
     parser.add_argument('--retired-token-file', nargs='+', action='extend', default=[], type=Path, metavar='FILE')
@@ -251,6 +305,8 @@ def main(argv=None):
             clients.append((name, database, load_token('--client ' + name, path)))
         if not all(FOREIGN.fullmatch(database) for database in args.also_refused):
             raise ValueError('--also-refused needs plain database names')
+        certificates = client_certificates(args.client_cert_file, args.client_key_file,
+                                           [name for name, _, _ in clients])
         retired = [load_token('--retired-token-file number %d' % number, path)
                    for number, path in enumerate(args.retired_token_file, 1)]
         try:
@@ -263,8 +319,13 @@ def main(argv=None):
             McpClient(args.url, clients[0][2], cafile=args.ca_file)
         except OSError as error:
             raise ValueError('--ca-file: cannot load it (%s)' % type(error).__name__) from None
-        report = run(lambda token: McpClient(args.url, token, cafile=args.ca_file),
-                     clients, args.also_refused, args.expect_empty, retired)
+        def make_client(token, identity=None):
+            if identity is None:
+                return McpClient(args.url, token, cafile=args.ca_file)
+            return McpClient(args.url, token, cafile=args.ca_file, identity=identity)
+
+        report = run(make_client, clients, args.also_refused, args.expect_empty, retired,
+                     certificates)
     except ValueError as error:
         print('error: %s' % error, file=sys.stderr)
         return 2

@@ -815,10 +815,21 @@ mark to the user who has it now.
    For a database that is used on the shared login, name `hades` instead of
    `laptop`.
 2. In the clients file, set the client's `default_db` to `alpha_kb_check`. If the
-   database is named in the settings of the daemon or the viewer
-   (`/etc/hades/daemon.conf`, `/etc/hades/viewer.conf`), change it there.
-3. Restart the daemon, which reads the clients file at startup, and the viewer if
-   you changed its settings:
+   database is named in the settings of the daemon (`/etc/hades/daemon.conf`),
+   change it there.
+3. Only on a host that still runs the old `hades-viewer` unit: stop it, because it
+   would go on serving the damaged database. It reads the name of its database when it
+   starts.
+
+   ```sh
+   systemctl stop hades-viewer
+   ```
+
+   To keep it until it is
+   [removed](../../deploy/systemd/README.md#remove-the-old-viewer-from-the-backend-host),
+   set `HADES_VIEWER_DB` to `alpha_kb_check` in `/etc/hades/viewer.conf` and start it
+   again.
+4. Restart the daemon, which reads the clients file at startup:
 
    ```sh
    systemctl restart hades-daemon

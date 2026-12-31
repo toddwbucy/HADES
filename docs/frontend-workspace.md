@@ -16,6 +16,9 @@ Build the viewer, or install it with `cargo install --path crates/hades-frontend
 cargo build -p hades-frontend
 ```
 
+The whole setup of a new machine, with Claude Code, is in
+[Install the front end on the laptop](../deploy/systemd/README.md#install-the-front-end-on-the-laptop).
+
 It needs two things from the backend's operator: the endpoint's address, and an
 [identity folder](#the-identity-folder). Then:
 

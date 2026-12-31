@@ -42,6 +42,14 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   value, any of some values, not, and a range. `orient` lists the fields as
   `filter_fields`. A filtered search ranks every matching vector exactly.
 - `lookup_fields` of a schema file takes a list field, written as `tags[*]` (g16).
+- The three MCP check scripts present a client certificate (g9 step 4, s46):
+  `check_mcp_workflow.py`, `check_retrieval_eval.py` and `check_mcp_account_wall.py`
+  take `--client-cert-file` and `--client-key-file`. The account check takes one pair
+  for each client, as `NAME=FILE`, and tries a retired token with each of them. A key
+  file that group or others can read is refused. A refusal about the certificate is a
+  plain message. For a client with its own database account, the workflow check and
+  `check_retrieval_eval.py --ingest` stop at their first step and say why.
+
 - Reading the chosen files of a home map into the user's own database (g13 step 3).
   One detached job reads the documents and the code of the kept copies, under keys of
   the home map, so a file that is moved or renamed is not embedded again. Each file has
@@ -333,7 +341,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   of `arangodb`. Setup is one chain that exits 1 at the first failed step. It
   stops the viewer before writing a new password to a `mktemp` file, renames it
   into place only when generation succeeded, then restarts the viewer and waits
-  up to 30 seconds for it to answer on its port.
+  up to 30 seconds for it to answer on its port. The unit and its setup are
+  removed again by g9 step 4, see Removed.
 - A default database per MCP client (s30): an optional `default_db` on a
   clients-file entry. A call runs against the database it names, else its
   client's `default_db`, else `HADES_DATABASE`. A default is readable only by
@@ -826,7 +835,7 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   which opens the page once. After it, every file needs a cookie and every `/api/`
   route a page key as well, and both end with the process. The page sees neither the
   token nor the key of the certificate. A new viewer does not start from the
-  `hades-viewer.service` unit of the backend host: see `deploy/systemd/README.md`.
+  `hades-viewer.service` unit of the backend host, which is removed (see Removed).
 
 - The viewer's page starts empty (g9 step 2). A person opens a document, a code file
   or a search hit, and the map grows from there by the chosen graph. The page can show
@@ -1060,6 +1069,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Removed
 
+- **Breaking:** `deploy/systemd/hades-viewer.service` and the runbook's section on the
+  viewer on the backend host (g9 step 4, s46). `deploy/systemd/README.md` now says how
+  to install the front end on the user's own machine, and how to remove the old viewer
+  from a host that ran it.
 - **Breaking:** what tied `hades-viewer` to the backend host (g9 step 2): the `dump`
   command, `--db`, `--hades-bin`, `--limit`, `--password`, `--password-file`,
   `--reading-socket` and `--reading-db`, the bind to a private network address, the
