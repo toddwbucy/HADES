@@ -592,6 +592,19 @@ async fn home_forget_of_a_gone_file_takes_its_conversation_links() {
         crud::insert_documents(&talk.pool, "home_reading_edges", &[reading], false)
             .await
             .unwrap();
+        // A gone file keeps its row only when its state says that it was read.
+        let aql = "UPDATE @key WITH {state: \"current\"} IN home_files";
+        let bind = json!({"key": key(10)});
+        query::query(
+            &talk.pool,
+            aql,
+            Some(&bind),
+            None,
+            false,
+            ExecutionTarget::Writer,
+        )
+        .await
+        .unwrap();
         apply(&talk.pool, 1, json!([{"op": "gone", "key": key(10)}])).await;
         assert_eq!(of("conversation_file_edges", &talk.everything().await), 2);
 
