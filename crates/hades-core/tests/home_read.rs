@@ -1224,11 +1224,12 @@ async fn a_forget_of_two_files_leaves_one_proposal_that_cites_both() {
     .await;
 }
 
-/// A forget that stops between the entries and the proposals. The entry has the new key
-/// and the copy has the old one, so a commit is refused. The next forget finishes the
-/// names, and the commit goes through.
+/// A forget that stops between the entries and the proposals. The entry has a new key and
+/// the copy has the old one, so a commit is refused. The next forget takes the old key out
+/// of the copy, but with another new key, so the commit is still refused. A revise takes a
+/// new copy of the evidence, and that revision is committed.
 #[tokio::test]
-async fn a_forget_that_stops_at_the_proposals_is_finished_by_the_next() {
+async fn a_forget_that_stops_at_the_proposals_leaves_one_to_revise() {
     with_home("read_forget_half", |pool| async move {
         let code_id = read_with_parts(&pool).await;
         let proposal = pending_note_about(&pool, &[&code_id]).await;
@@ -1264,7 +1265,18 @@ async fn a_forget_that_stops_at_the_proposals_is_finished_by_the_next() {
         assert!(again.get("names_left").is_none(), "{again}");
         let held = json!(all(&pool, "hades_ws_proposals").await).to_string();
         assert!(!held.contains("main_py"), "{held}");
-        of_person(&pool, "c2", commit).await;
+        let refused = try_of_person(&pool, "c2", commit).await.unwrap_err();
+        let refused = refused.to_string();
+        assert!(refused.contains("changed after revision 1"), "{refused}");
+
+        // The same draft, so only the copy of the evidence is new.
+        let row = all(&pool, "hades_ws_proposals").await.remove(0);
+        let revise = json!({"op": "revise", "proposal": proposal, "revision": 1,
+            "draft": row["draft"]});
+        let revised = of_person(&pool, "v1", revise).await;
+        assert_eq!(revised["revision"], 2, "{revised}");
+        let commit = json!({"op": "commit", "proposal": proposal, "revision": 2});
+        of_person(&pool, "c3", commit).await;
     })
     .await;
 }
