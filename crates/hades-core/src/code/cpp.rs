@@ -486,6 +486,22 @@ fn is_allowed_alone(arg: &str) -> bool {
         || ((arg.starts_with("-D") || arg.starts_with("-U")) && arg.len() > 2)
 }
 
+/// A header or header directory, with its path made absolute.
+///
+/// A forced include is handed to the frontend through `-Xclang`. Spelled for
+/// the driver, `-include a.h` loads a precompiled `a.h.pch` or `a.h.gch` from
+/// beside the header when there is one, which is a binary file of the tree's
+/// choosing.
+fn input_path(option: &str, path: &str, cwd: &Path) -> Vec<String> {
+    let path = absolutize(path, cwd);
+    match option {
+        "-include" | "-imacros" => ["-Xclang", option, "-Xclang", &path]
+            .map(str::to_string)
+            .to_vec(),
+        _ => vec![option.to_string(), path],
+    }
+}
+
 fn allowed_compile_arguments(raw: &[String], cwd: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -506,7 +522,7 @@ fn allowed_compile_arguments(raw: &[String], cwd: &Path) -> Vec<String> {
                 && marker == "-Xclang"
                 && !header.starts_with('-')
             {
-                out.extend([option.clone(), absolutize(header, cwd)]);
+                out.extend(input_path(option, header, cwd));
                 i += 3;
             }
             continue;
@@ -530,7 +546,7 @@ fn allowed_compile_arguments(raw: &[String], cwd: &Path) -> Vec<String> {
                     out.extend([arg.to_string(), value.to_string()]);
                 }
                 "-x" | "-target" => {}
-                _ => out.extend([arg.to_string(), absolutize(value, cwd)]),
+                _ => out.extend(input_path(arg, value, cwd)),
             }
             continue;
         }
@@ -540,7 +556,12 @@ fn allowed_compile_arguments(raw: &[String], cwd: &Path) -> Vec<String> {
             let path = arg.strip_prefix(option)?;
             (!path.is_empty() && !path.starts_with('-')).then_some((option, path))
         }) {
-            out.push(format!("{option}{}", absolutize(path, cwd)));
+            // Joined spellings are kept joined, except for a forced include.
+            if matches!(*option, "-include" | "-imacros") {
+                out.extend(input_path(option, path, cwd));
+            } else {
+                out.push(format!("{option}{}", absolutize(path, cwd)));
+            }
             continue;
         }
 
@@ -1094,8 +1115,13 @@ void f(double) {}\n";
                 "--sysroot",
                 "/build/root",
                 "--sysroot=/build/root",
-                "-include/build/a.h",
+                "-Xclang",
                 "-include",
+                "-Xclang",
+                "/build/a.h",
+                "-Xclang",
+                "-include",
+                "-Xclang",
                 "/build/pch.hxx",
             ])
         );
@@ -1174,6 +1200,55 @@ void f(double) {}\n";
             );
             assert!(analysis.symbols.iter().any(|s| s.name == "answer"));
         }
+    }
+
+    /// The driver loads a precompiled header that sits beside a forced
+    /// include, and that binary file is the tree's to choose.
+    #[test]
+    fn a_planted_precompiled_header_is_not_read() {
+        if !libclang_present() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for (header, name) in [("a.h", "A"), ("b.h", "B"), ("c.h", "C"), ("d.h", "D")] {
+            fs::write(dir.join(header), format!("#define {name} 1\n")).unwrap();
+            // Reading any of these fails the parse.
+            fs::write(dir.join(format!("{header}.pch")), "planted").unwrap();
+        }
+        fs::create_dir(dir.join("a.h.gch")).unwrap();
+        fs::write(dir.join("a.h.gch/planted"), "planted").unwrap();
+        fs::write(dir.join("module.modulemap"), "not a module map").unwrap();
+        let source = "#include \"d.h\"\n\
+#ifdef A\nvoid a() {}\n#endif\n\
+#ifdef B\nvoid b() {}\n#endif\n\
+#ifdef C\nvoid c() {}\n#endif\n\
+#ifdef D\nvoid d() {}\n#endif\n";
+        let file = dir.join("main.cpp");
+        fs::write(&file, source).unwrap();
+        let arguments: Vec<String> = [
+            "clang++",
+            "-I.",
+            "-include",
+            "a.h",
+            "-includeb.h",
+            "-Xclang",
+            "-include",
+            "-Xclang",
+            "c.h",
+            "-c",
+            "main.cpp",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        write_database(dir, &file, &arguments);
+
+        let analysis = analyze(source, file.to_str().unwrap(), Some(dir)).unwrap();
+
+        let mut names: Vec<&str> = analysis.symbols.iter().map(|s| s.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["a", "b", "c", "d"]);
     }
 
     /// The flags a normal build writes still decide what the parser sees.
