@@ -14,7 +14,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, BufRead, ErrorKind, IsTerminal, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
@@ -113,15 +113,16 @@ pub fn printed(args: &SetupArgs) -> Result<String> {
     {
         bail!("Claude Code and the front end each need an identity folder of their own");
     }
-    let agent = agent.as_deref().map_or(Ok(AGENT_FOLDER), text_of)?;
-    let person = person.as_deref().map_or(Ok(PERSON_FOLDER), text_of)?;
+    let agent = agent.as_deref().map_or(Ok(AGENT_FOLDER), setting_text)?;
+    let deny = match &person {
+        Some(person) => denied(person)?,
+        None => vec![deny_rule(PERSON_FOLDER)],
+    };
 
     let hooks: serde_json::Map<String, Value> = hook_groups(&args.server_name)
         .into_iter()
         .map(|(event, group)| (event.to_owned(), json!([group])))
         .collect();
-    // A rule names an absolute path with two slashes, and the path brings one.
-    let root = if person.starts_with('/') { "/" } else { "//" };
     let settings = json!({
         "hooks": hooks,
         "env": {
@@ -129,7 +130,7 @@ pub fn printed(args: &SetupArgs) -> Result<String> {
             "CLAUDE_CODE_CLIENT_KEY": format!("{agent}/client.key"),
             "NODE_EXTRA_CA_CERTS": format!("{agent}/endpoint.crt"),
         },
-        "permissions": { "deny": [format!("Read({root}{person}/**)")] },
+        "permissions": { "deny": deny },
     });
     // The helper reads the token when Claude Code connects, so the token is in
     // no settings file (`docs/mcp-deployment.md`, "Client registration").
@@ -162,6 +163,8 @@ fn checked_endpoint(address: &str) -> Result<&str> {
         Some(host)
             if !host.is_empty()
                 && !host.contains('@')
+                // Claude Code would fill `${NAME}` in from the environment.
+                && !address.contains("${")
                 && !address.chars().any(|c| c.is_whitespace() || c.is_control()) =>
         {
             Ok(address)
@@ -188,6 +191,62 @@ fn text_of(folder: &Path) -> Result<&str> {
     folder
         .to_str()
         .context("the path of an identity folder is not text, so no setting can hold it")
+}
+
+/// A path as a setting or a command line holds it. Claude Code fills `${NAME}`
+/// in from the environment, so a path that holds it would not stay the same.
+fn setting_text(folder: &Path) -> Result<&str> {
+    let text = text_of(folder)?;
+    if text.contains("${") || text.chars().any(char::is_control) {
+        bail!(
+            "the path of an identity folder holds `${{` or a control character, which a setting \
+             cannot hold as it is"
+        );
+    }
+    Ok(text)
+}
+
+/// A rule names an absolute path with two slashes, and the path brings one.
+fn deny_rule(folder: &str) -> String {
+    let root = if folder.starts_with('/') { "/" } else { "//" };
+    format!("Read({root}{folder}/**)")
+}
+
+/// Characters that a permission rule reads as a pattern or as its own end. A
+/// rule has no sure way to write one as itself.
+const PATTERN_SIGNS: &[char] = &['*', '?', '[', ']', '{', '}', '!', '(', ')', '\\'];
+
+/// The rules that deny Claude Code the person's folder. A rule is matched as
+/// text, so one that is made from another spelling of the folder can protect
+/// nothing while the person thinks that it does. Hence the folder has to be
+/// there, and the rule names where it leads. Where the given path differs, it
+/// gets a rule too, unless it goes through `..`, which no rule can follow.
+fn denied(given: &Path) -> Result<Vec<String>> {
+    let real = fs::canonicalize(given).context(
+        "your identity folder was not found. The rule that denies it is made from where the \
+         folder leads, so it has to be there",
+    )?;
+    if !real.is_dir() {
+        bail!("your identity folder is not a folder");
+    }
+    let mut folders = vec![real.as_path()];
+    if given != real && !given.components().any(|part| part == Component::ParentDir) {
+        folders.push(given);
+    }
+    folders
+        .into_iter()
+        .map(|folder| {
+            let text = setting_text(folder)?;
+            if text.contains(PATTERN_SIGNS) {
+                bail!(
+                    "the path of your identity folder holds one of * ? [ ] {{ }} ! ( ) \\, which \
+                     a permission rule reads as a pattern. No rule can be made that surely \
+                     denies it, so move the folder to a path without them"
+                );
+            }
+            Ok(deny_rule(text))
+        })
+        .collect()
 }
 
 /// As one word of a shell command. A placeholder stays as it is.
@@ -871,21 +930,99 @@ mod tests {
         }
     }
 
+    /// The deny rules that are printed for this folder of the person's.
+    fn rules(folder: &Path) -> Result<Vec<String>> {
+        let text = printed(&setup(&["--identity-dir", folder.to_str().unwrap()]))?;
+        let [settings, _] = blocks(&text);
+        let rules = settings["permissions"]["deny"].as_array().unwrap();
+        Ok(rules
+            .iter()
+            .map(|rule| rule.as_str().unwrap().to_owned())
+            .collect())
+    }
+
     #[test]
     fn the_deny_rule_names_an_absolute_path() {
-        for more in [
-            &[][..],
-            &["--identity-dir", "relative/folder"],
-            &["--identity-dir", "/a/b/"],
+        let [settings, _] = blocks(&printed(&setup(&[])).unwrap());
+        assert_eq!(
+            settings["permissions"]["deny"],
+            json!(["Read(//<your identity folder>/**)"])
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let person = fs::canonicalize(dir.path()).unwrap().join("person");
+        fs::create_dir(&person).unwrap();
+        let rule = format!("Read(/{}/**)", person.display());
+        assert!(rule.starts_with("Read(//"));
+        let slash = format!("{}/", person.display());
+        assert_eq!(rules(&person).unwrap(), std::slice::from_ref(&rule));
+        assert_eq!(rules(Path::new(&slash)).unwrap(), [rule]);
+    }
+
+    #[test]
+    fn the_deny_rule_names_where_the_folder_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let [person, other] = ["person", "other"].map(|name| root.join(name));
+        fs::create_dir(&person).unwrap();
+        fs::create_dir(&other).unwrap();
+        let rule = |folder: &Path| format!("Read(/{}/**)", folder.display());
+
+        // A rule with `..` in it would match nothing, so there is none.
+        assert_eq!(rules(&other.join("../person")).unwrap(), [rule(&person)]);
+        // Through a link, both spellings are denied.
+        let link = root.join("link");
+        symlink(&person, &link).unwrap();
+        assert_eq!(rules(&link).unwrap(), [rule(&person), rule(&link)]);
+    }
+
+    #[test]
+    fn a_folder_that_no_rule_can_surely_deny_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = |folder: &Path| rules(folder).unwrap_err().to_string();
+        assert!(said(&dir.path().join("none")).contains("was not found"));
+        let file = dir.path().join("file");
+        fs::write(&file, "x").unwrap();
+        assert!(said(&file).contains("not a folder"));
+        for name in [
+            "a[1]", "a*", "a?", "a{b}", "a)", "a(", "!a", "a\\b", "a${HOME}", "a\nb",
         ] {
-            let [settings, _] = blocks(&printed(&setup(more)).unwrap());
-            let rule = settings["permissions"]["deny"][0].as_str().unwrap();
-            assert!(
-                rule.starts_with("Read(//") && rule.ends_with("/**)"),
-                "{rule}"
-            );
-            assert!(!rule.contains("//*"), "{rule}");
+            let folder = dir.path().join(name);
+            fs::create_dir(&folder).unwrap();
+            assert!(rules(&folder).is_err(), "{name:?}");
         }
+        // A link with a plain name to such a folder, and the other way round.
+        let link = dir.path().join("plain");
+        symlink(dir.path().join("a*"), &link).unwrap();
+        assert!(rules(&link).is_err());
+        fs::create_dir(dir.path().join("real")).unwrap();
+        let odd = dir.path().join("b[");
+        symlink(dir.path().join("real"), &odd).unwrap();
+        assert!(rules(&odd).is_err());
+    }
+
+    /// The agent's folder goes into settings and into a command line.
+    #[test]
+    fn an_agent_folder_that_a_setting_would_change_is_refused() {
+        for folder in ["/a/${HOME}", "/a/x\ny"] {
+            let args = setup(&["--agent-identity-dir", folder]);
+            assert!(printed(&args).is_err(), "{folder:?}");
+        }
+        // What a shell would read is inside quotes.
+        let args = setup(&["--agent-identity-dir", "/a/$(x);y `z`"]);
+        let [_, servers] = blocks(&printed(&args).unwrap());
+        let helper = servers["mcpServers"]["hades"]["headersHelper"]
+            .as_str()
+            .unwrap();
+        assert!(
+            helper.ends_with(" '/a/$(x);y `z`/client.token'"),
+            "{helper}"
+        );
+    }
+
+    #[test]
+    fn an_endpoint_that_claude_code_would_fill_in_is_refused() {
+        let args = setup(&["--mcp-endpoint", "https://backend.example/${TOKEN}"]);
+        assert!(printed(&args).is_err());
     }
 
     #[test]
