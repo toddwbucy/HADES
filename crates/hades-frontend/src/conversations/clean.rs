@@ -1194,6 +1194,8 @@ fn without_known_shapes(text: &str) -> (String, u64) {
     static TAG: LazyLock<Regex> = pattern!(&format!(
         r"(?P<keep><[^<>/\r\n]{{0,40}}{WORD}[^<>\r\n]{{0,40}}>)[^<\r\n]+(?P<at></)"
     ));
+    // An address and nothing else. One that stands beside another value keeps nothing.
+    static ADDRESS: LazyLock<Regex> = pattern!(r"^[A-Za-z][A-Za-z0-9+.-]*://\S*$");
     let (text, keys) = without_key_blocks(text);
     let (mut text, addresses) = without_logins(&text);
     let mut count = keys + addresses;
@@ -1221,6 +1223,7 @@ fn without_known_shapes(text: &str) -> (String, u64) {
             let value = &found[0][keep.len()..found[0].len() - at.len()];
             // What an earlier step took out is not counted twice, and an address behind
             // `-u` is no login.
+            let is_address = ADDRESS.is_match(value.trim_matches(MARKS));
             let is_out = value.trim_start_matches(MARKS).starts_with("[secret");
             // `image:v1.2.3@sha256:…` has a version there.
             let is_version = std::ptr::eq(pattern, &BARE_LOGIN)
@@ -1240,7 +1243,7 @@ fn without_known_shapes(text: &str) -> (String, u64) {
                 _ if std::ptr::eq(pattern, &TAG) => is_said(value),
                 _ => value.trim_matches(MARKS).is_empty(),
             };
-            if is_out || is_version || is_none || value.contains("://") {
+            if is_out || is_version || is_none || is_address {
                 return found[0].to_string();
             }
             count += 1;
@@ -2926,6 +2929,18 @@ mod tests {
             "openssl rsa -passin pass:Planted1x",
             "echo Planted1x | sudo -S ls",
             "Cookie: session=Planted1x; b=Planted1x",
+            // An address beside a secret keeps nothing.
+            "Cookie: session=Planted1x; return_to=https://app.example/a",
+            "Set-Cookie: id=Planted1x; Path=/; Report=https://app.example",
+            "Authorization: Digest username=\"a\", response=\"Planted1x\", uri=\"https://h/a\"",
+            "Authorization: OAuth realm=\"https://h/\", oauth_signature=\"Planted1x\"",
+            "curl -u 'ann:Planted1x https://h' host",
+            "curl -u ann:Planted1x://a host",
+            "sshpass -p 'Planted1x https://h' ssh h",
+            "mysql -u ann -p'Planted1x https://h' db",
+            "echo 'Planted1x https://h' | sudo -S ls",
+            "CREATE USER a IDENTIFIED BY 'Planted1x https://h';",
+            "<db-password>Planted1x https://h</db-password>",
             "https://h/a?sig=Planted1x&b=c",
             "_auth=Planted1x",
             "signing_key: Planted1x",
