@@ -6629,9 +6629,18 @@ mod handlers {
         let budget = budget.map_or(PLACES_WAIT, |left| left.min(PLACES_WAIT));
         let hits = results.iter_mut().chain(&mut figures).collect();
         let places = crate::home::place::add_places(pool, hits, profile.metadata);
-        let places_state = tokio::time::timeout(budget, places)
+        let mut places_state = tokio::time::timeout(budget, places)
             .await
             .unwrap_or("failed");
+        // They share the one budget, and make room before anything that was found.
+        let over = (encoded(&results)? + encoded(&figures)?).saturating_sub(1024 * 1024);
+        if over > 0 {
+            let hits = results.iter_mut().chain(&mut figures).collect();
+            crate::home::place::drop_places(hits, over);
+            if places_state == "ok" {
+                places_state = "cut";
+            }
+        }
 
         let mut response = json!({
             "query": text,

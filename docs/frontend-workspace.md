@@ -491,8 +491,10 @@ map, and the next run sends the rest.
   or the mapped folder is empty and the map is not. Likely causes are a disk or network
   folder that is not mounted, a `--root` that is not the folder mapped before, or a large
   folder that was deleted or is ignored now. Nothing is sent. Look with `--dry-run`,
-  which says that a real run would stop. If it is meant, add `--allow-large-removal`.
-  Entries that leave because the settings now make them, or a folder above them, private
+  which says that a real run would stop. When new files have the size of missing ones
+  that were read, only a real run opens them to see whether they are the same. The dry
+  run then says that the stop depends on it (`stop_depends_on_bytes`). If it is meant,
+  add `--allow-large-removal`. Entries that leave because the settings now make them, or a folder above them, private
   or closed are not counted. The half is half of the others. A
   wrong folder that holds half of the old map or more is not noticed.
 - **A folder of the map went away during the walk**, because it was moved, replaced or
@@ -594,7 +596,8 @@ closed or hidden since the file was chosen, nothing more of its files is sent, a
 run says how many it kept back. When the settings are in doubt then, or the file is
 gone after the run has read it once, the run stops. What the run had sent already of
 such a folder is on the backend until the next `hades-viewer map`. That takes its rows
-off the map, and the backend removes the copies and what it read of them right after.
+off the map, and the backend removes the copies right after. For a private or closed
+folder it also removes what it read of them. What it read of a hidden one stays.
 When it could not remove them all, the run says so on
 stderr and its summary has `copies_left: true`. The backend then tries again by itself,
 for about seven hours, and at each of its starts. The ignore files count only for the

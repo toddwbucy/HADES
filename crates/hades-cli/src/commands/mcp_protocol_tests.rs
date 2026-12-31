@@ -569,7 +569,8 @@ async fn the_new_refusals_read_as_a_catalog() {
         "a cursor is the `next` of the call before",
         // `db_figure`, from `home/place.rs`.
         "the backend holds no copy, because its file is gone from the home folder",
-        "the backend holds no copy, and the file is chosen, so the next upload brings one",
+        "the backend holds no copy, though the file is chosen. An upload brings one, for a copy \
+         that was lost only after the next start of the daemon",
         "the backend holds no copy, because no choice covers its file",
         "the file changed since it was read, and the next home_ingest reads it again",
         "this endpoint cannot open the copies of this database's home map",

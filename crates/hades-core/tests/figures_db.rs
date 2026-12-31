@@ -3109,7 +3109,8 @@ async fn each_missing_or_new_copy_says_why() {
         std::fs::remove_file(home.files.home().join(map_key(10))).unwrap();
         refused(
             "missing",
-            "the backend holds no copy, and the file is chosen, so the next upload brings one",
+            "the backend holds no copy, though the file is chosen. An upload brings one, for a copy \
+         that was lost only after the next start of the daemon",
         )
         .await;
         let params = ChooseParams {

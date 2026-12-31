@@ -5,6 +5,7 @@
 //! file is now.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::{Component, Path};
 
 use serde_json::{Value, json};
 
@@ -76,12 +77,16 @@ async fn files_of(
     query::query_fold(pool, &aql, bind, limits, Vec::new(), keep, ()).await
 }
 
-fn joined(folder: &str, name: &str) -> String {
-    if folder.is_empty() {
+/// The place of a file, `None` for one that would lead out of the home folder. No walk
+/// stores such a name, but a row can be written by hand, and agents get this text.
+fn joined(folder: &str, name: &str) -> Option<String> {
+    let place = if folder.is_empty() {
         name.into()
     } else {
         format!("{folder}/{name}")
-    }
+    };
+    let inside = |part| matches!(part, Component::Normal(_) | Component::CurDir);
+    Path::new(&place).components().all(inside).then_some(place)
 }
 
 /// The file that the document `document` was read from. `None` when no file of the map
@@ -106,7 +111,7 @@ pub async fn source_of(pool: &ArangoPool, document: &str) -> Result<Option<Sourc
         ext: text("ext"),
         present: row["present"] == true,
         chosen,
-        place: paths.get(&parent).map(|folder| joined(folder, &name)),
+        place: paths.get(&parent).and_then(|folder| joined(folder, &name)),
         name,
     }))
 }
@@ -117,7 +122,10 @@ impl Source {
         if !self.present {
             "the backend holds no copy, because its file is gone from the home folder"
         } else if self.chosen {
-            "the backend holds no copy, and the file is chosen, so the next upload brings one"
+            // The stamp of a lost copy is taken off at the start of the daemon, and until
+            // then an upload skips the file.
+            "the backend holds no copy, though the file is chosen. An upload brings one, for a \
+             copy that was lost only after the next start of the daemon"
         } else {
             "the backend holds no copy, because no choice covers its file"
         }
@@ -244,7 +252,7 @@ async fn places(
         }
         let name = file["name"].as_str().unwrap_or_default();
         let folder = known.get(&parent).cloned().flatten();
-        let mut place = folder.filter(|_| !cut).map(|path| joined(&path, name));
+        let mut place = folder.filter(|_| !cut).and_then(|path| joined(&path, name));
         if let Some(text) = &place {
             if held + text.len() > PLACE_BYTES {
                 (place, cut) = (None, true);
@@ -256,6 +264,29 @@ async fn places(
         rows[i]["source_rel"] = json!(place);
     }
     Ok(cut)
+}
+
+/// Take places off these rows, the last ones first, until the text of the rows is `over`
+/// bytes shorter. A row keeps its `home_file` as long as that is enough.
+pub(crate) fn drop_places(mut rows: Vec<&mut Value>, mut over: usize) {
+    let size = |row: &Value| row.to_string().len();
+    rows.retain(|row| row.get("home_file").is_some());
+    for whole in [false, true] {
+        for row in rows.iter_mut().rev() {
+            if over == 0 {
+                return;
+            }
+            let before = size(row);
+            match row.as_object_mut() {
+                Some(fields) if whole => {
+                    fields.remove("home_file");
+                    fields.remove("source_rel");
+                }
+                _ => row["source_rel"] = Value::Null,
+            }
+            over = over.saturating_sub(before.saturating_sub(size(row)));
+        }
+    }
 }
 
 /// [`add_places`] for the tests against a real server.
@@ -314,6 +345,70 @@ mod tests {
             let sent = mock.event("POST cursor").await;
             assert_eq!(sent["bindVars"]["ids"], json!([format!("documents/{key}")]));
         }
+    }
+
+    /// A name that was put there by hand can hold what no walk stores.
+    #[test]
+    fn a_place_never_leaves_the_home_folder() {
+        assert_eq!(joined("Papers", "a.md"), Some("Papers/a.md".into()));
+        assert_eq!(joined("", "a..md"), Some("a..md".into()));
+        for (folder, name) in [
+            ("", "/etc/passwd"),
+            ("", ".."),
+            ("Papers", "../../x"),
+            ("..", "x"),
+            ("Papers/../..", "x"),
+        ] {
+            assert_eq!(joined(folder, name), None, "{folder} {name}");
+        }
+    }
+
+    #[test]
+    fn places_make_room_from_the_last_row_on() {
+        let row = |n: usize| {
+            json!({"text": "t", "home_file": format!("{n:032x}"),
+                "source_rel": "\u{1}".repeat(100)})
+        };
+        let other = json!({"text": "of no map", "source_rel": "x/y"});
+        let dropped = |over: usize| {
+            let mut rows = [row(1), other.clone(), row(2)];
+            let size = |rows: &[Value]| json!(rows).to_string().len();
+            let before = size(&rows);
+            drop_places(rows.iter_mut().collect(), over);
+            assert!(before - size(&rows) >= over, "{over}");
+            assert_eq!(rows[1], other);
+            [0, 2].map(|at: usize| {
+                (
+                    rows[at]["source_rel"].is_string(),
+                    rows[at].get("home_file").is_some(),
+                )
+            })
+        };
+        assert_eq!(dropped(0), [(true, true), (true, true)]);
+        // As JSON each of these characters is six bytes.
+        assert_eq!(dropped(500), [(true, true), (false, true)]);
+        assert_eq!(dropped(700), [(false, true), (false, true)]);
+        assert_eq!(dropped(1_250), [(false, true), (false, false)]);
+    }
+
+    /// The row can still say that a lost copy is held, and then an upload skips the file.
+    #[test]
+    fn a_lost_copy_is_not_promised_for_the_next_upload() {
+        let mut source = Source {
+            file: "0a".repeat(16),
+            name: "a.md".into(),
+            ext: "md".into(),
+            present: true,
+            chosen: true,
+            place: None,
+        };
+        let told = source.why_no_copy();
+        assert!(
+            !told.contains("next upload") && told.contains("next start"),
+            "{told}"
+        );
+        source.chosen = false;
+        assert!(source.why_no_copy().contains("no choice"));
     }
 
     #[test]

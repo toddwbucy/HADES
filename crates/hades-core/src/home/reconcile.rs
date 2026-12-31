@@ -472,7 +472,9 @@ mod tests {
 
     #[tokio::test]
     async fn doubt_removes_nothing_and_clears_nothing() {
-        // The replies, whether it is a failure, and how the folder is spoiled.
+        // The replies, one for each query, whether it is a failure, and how the folder is
+        // spoiled.
+        let none = || page(vec![]);
         let half = || Reply::page(json!({"result": [stamped(1, 5), {}], "hasMore": false}));
         let cases: Vec<(Vec<Reply>, bool, &str)> = vec![
             // No map, or one that was never written.
@@ -480,21 +482,33 @@ mod tests {
             (vec![at_revision(0)], false, ""),
             (vec![fails(500, 4)], true, ""),
             // The choices cannot be read, then the rows of the sweep, and then the
-            // rows with a stamp cannot be read or are read in part.
-            (vec![at_revision(4), fails(500, 4), fails(500, 4)], true, ""),
+            // rows with a stamp cannot be read or are read in part. After each of them
+            // the two looks for readings that are to go follow.
             (
-                vec![at_revision(4), chosen(), fails(500, 4), half()],
+                vec![at_revision(4), fails(500, 4), fails(500, 4), none(), none()],
+                true,
+                "",
+            ),
+            (
+                vec![
+                    at_revision(4),
+                    chosen(),
+                    fails(500, 4),
+                    half(),
+                    none(),
+                    none(),
+                ],
                 true,
                 "",
             ),
             // The folder is open to others, and then the folder of all users is gone.
             (
-                vec![at_revision(4), page(vec![stamped(1, 5)])],
+                vec![at_revision(4), page(vec![stamped(1, 5)]), none(), none()],
                 true,
                 "open",
             ),
             (
-                vec![at_revision(4), page(vec![stamped(1, 5)])],
+                vec![at_revision(4), page(vec![stamped(1, 5)]), none(), none()],
                 true,
                 "away",
             ),

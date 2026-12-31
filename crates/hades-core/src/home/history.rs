@@ -115,7 +115,14 @@ async fn clean_logs(
         if !sealed {
             for (rows, of) in [(log.events, log.of), (log.heads, "_key")] {
                 held.extend(
-                    still_held(pool, rows, Some((of, &found)), names, &HashSet::new()).await?,
+                    still_held(
+                        pool,
+                        rows,
+                        Some((of, vec![found.clone()])),
+                        names,
+                        &HashSet::new(),
+                    )
+                    .await?,
                 );
             }
         }

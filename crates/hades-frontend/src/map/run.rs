@@ -136,6 +136,11 @@ pub struct Summary {
     /// too much off the map.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub would_stop: Option<bool>,
+    /// Only in a dry run: a real one would stop, unless enough of the files that it
+    /// opens first are missing ones at a new place. A dry run opens none, so
+    /// `would_stop` is left out then.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stop_depends_on_bytes: bool,
     /// Only in a dry run: how many files that the backend has read would lose what was
     /// read of them, because the settings make them private or closed now.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -384,7 +389,10 @@ async fn passes<B: MapBackend>(
         summary.kept_in = plan.kept;
         summary.gone_and_read = plan.gone_and_read;
         if asked.dry_run {
-            summary.would_stop = Some(stops);
+            // At most each of these files is a missing one at a new place.
+            let fewer = gone.saturating_sub(candidates.len() as u64);
+            summary.stop_depends_on_bytes = stops && !is_large_removal(fewer, others, empty);
+            summary.would_stop = (!summary.stop_depends_on_bytes).then_some(stops);
             summary.would_take_back = Some(plan.taken_back);
             summary.stop_text = stop_text;
             summary.would_send = Some(ops);
@@ -1090,6 +1098,73 @@ pub(super) mod tests {
         let ops = summary.sent.ops;
         assert_eq!((ops.moves, ops.change, ops.back), (1, 1, 0));
         assert_eq!(map(&backend, root).await.hashed, Hashed::default());
+    }
+
+    /// Six files that were read are gone, and there are six new ones.
+    async fn six_replaced(root: &Path, new: impl Fn(usize) -> String) -> InMemory {
+        let text = |n: usize| format!("the text {n}");
+        for n in 0..6 {
+            put(root, &format!("old/{n}.md"), &text(n));
+        }
+        let backend = InMemory::new();
+        map(&backend, root).await;
+        for n in 0..6 {
+            let mut model = backend.model.borrow_mut();
+            model.set_read_of(&format!("old/{n}.md"), &sha(&text(n)));
+        }
+        std::fs::remove_dir_all(root.join("old")).unwrap();
+        for n in 0..6 {
+            put(root, &format!("new/n{n}.md"), &new(n));
+        }
+        backend
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_moved_files_says_that_the_stop_depends_on_their_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = six_replaced(dir.path(), |n| format!("the text {n}")).await;
+        let settings = Settings::default();
+        let walk = walk(dir.path(), &settings);
+        let dry = run(&backend, &walk, &settings, DRY).await.unwrap();
+        assert_eq!((dry.would_stop, dry.stop_depends_on_bytes), (None, true));
+        assert_eq!(dry.hashed, Hashed { files: 6, bytes: 0 });
+        // And a real run finds them again.
+        let real = run(&backend, &walk, &settings, REAL).await.unwrap();
+        assert_eq!((real.sent.ops.moves, real.sent.ops.gone), (6, 1));
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_unrelated_files_says_that_a_real_one_would_stop() {
+        let settings = Settings::default();
+        // Of another size, so no file has to be opened to know it.
+        let dir = tempfile::tempdir().unwrap();
+        let backend = six_replaced(dir.path(), |n| format!("something else {n}")).await;
+        let seen = walk(dir.path(), &settings);
+        let dry = run(&backend, &seen, &settings, DRY).await.unwrap();
+        assert_eq!(
+            (dry.would_stop, dry.stop_depends_on_bytes),
+            (Some(true), false)
+        );
+        assert!(run(&backend, &seen, &settings, REAL).await.is_err());
+
+        // One of the same size cannot make up for the five others. All six could, and
+        // then only their bytes tell.
+        for (same, firm) in [(1, true), (6, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let new = |n| {
+                if n < same {
+                    format!("not that {n}")
+                } else {
+                    "x".into()
+                }
+            };
+            let backend = six_replaced(dir.path(), new).await;
+            let seen = walk(dir.path(), &settings);
+            let dry = run(&backend, &seen, &settings, DRY).await.unwrap();
+            assert_eq!(dry.would_stop, firm.then_some(true), "{same}");
+            assert_eq!(dry.stop_depends_on_bytes, !firm, "{same}");
+            assert!(run(&backend, &seen, &settings, REAL).await.is_err());
+        }
     }
 
     #[tokio::test]

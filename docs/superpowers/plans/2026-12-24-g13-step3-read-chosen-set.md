@@ -597,7 +597,7 @@ CI, in `codebase_lifecycle.rs`. A helper makes a database with `home.yaml`, maps
 
 In `tests/home_read.rs`: `a_dry_run_writes_nothing` compares a dump of every collection and a listing of the folder, with and without `files`. `each_file_that_is_not_read_is_named`: one key for each reason of Task 1 and one to read. The job starts, and `not_read` has the others. `nothing_to_read_starts_no_job`: a `current` file alone. The jobs collection has the same count, and it answers so while another read holds the lock. `a_named_file_is_read_again_when_its_reading_is_older`: with `older_than`, the named file only. `the_counts_name_100_extensions_and_other`. `a_dead_read_is_closed_and_does_not_block`: a job row of another instance is `running`, and `ingest` starts one.
 
-- [ ] **Step 2: See them fail.** Run: `cargo test -p hades-core --lib home::ingest config::snapshot`. Expected: a compile error.
+- [ ] **Step 2: See them fail.** Run: `cargo test -p hades-core --lib home::ingest && cargo test -p hades-core --lib config::snapshot`. Expected: a compile error.
 - [ ] **Step 3: Write it.** The changelog line, under "Added": the chosen files of a home map can be read into the user's own database.
 - [ ] **Step 4: Run.** `cargo test --workspace --lib --bins`. CI: `--cli-lifecycle`, and the contract `home_read`. The tests of Tasks 3 and 4 that waited pass now.
 - [ ] **Step 5: Commit.** `git commit -m "Read the chosen files in one detached job (g13 step 3)"`

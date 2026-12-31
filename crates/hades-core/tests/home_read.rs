@@ -1231,6 +1231,87 @@ async fn a_forgotten_file_whose_name_is_left_is_only_mapped() {
     .await;
 }
 
+/// A proposal that cannot be written holds the old id of a link. Then the link keeps its
+/// key, and so an entry must keep that id too.
+#[tokio::test]
+async fn no_entry_gets_the_new_id_of_a_link_that_stays() {
+    with_home("read_link_waits", |pool| async move {
+        let code_id = read_with_parts(&pool).await;
+        rooted(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        let (waits, moves) = ("cites/waits-f2_main_py", "cites/moves-f2_main_py");
+        for (collection, kind, row) in [
+            (
+                "cites",
+                3,
+                json!({"_key": "waits-f2_main_py", "_from": "documents/paper", "_to": code_id}),
+            ),
+            (
+                "cites",
+                3,
+                json!({"_key": "moves-f2_main_py", "_from": "documents/paper", "_to": code_id}),
+            ),
+            ("hades_ws_entries", 2, json!({"_key": "a", "target": waits})),
+            ("hades_ws_entries", 2, json!({"_key": "b", "target": moves})),
+            (
+                "hades_ws_proposals",
+                2,
+                json!({"_key": "stuck", "target": waits}),
+            ),
+            (
+                "hades_ws_proposals",
+                2,
+                json!({"_key": "free", "target": moves}),
+            ),
+        ] {
+            drop(crud::create_collection(&pool, collection, Some(kind)).await);
+            crud::insert_document(&pool, collection, &row)
+                .await
+                .unwrap();
+        }
+        // No row that names the first link can be written.
+        let schema = |rule: Value| json!({"schema": rule});
+        let rule = json!({"level": "strict", "message": "stuck",
+            "rule": {"properties": {"target": {"not": {"pattern": "waits"}}}}});
+        let place = "collection/hades_ws_proposals/properties";
+        // Its new id holds `waits-` too.
+        pool.writer().put(place, &schema(rule)).await.unwrap();
+
+        let reply = sent(&pool, &files, vec![taken_back(10)]).await;
+        assert_eq!(reply["names_left"], true, "{reply}");
+        let link = get(&pool, "cites", "waits-f2_main_py").await;
+        assert_eq!(link["_to"], json!(code_id), "{link}");
+        assert_eq!(get(&pool, "hades_ws_entries", "a").await["target"], waits);
+        // The other link does not wait for it.
+        assert_eq!(get(&pool, "cites", "moves-f2_main_py").await, Value::Null);
+        let moved = get(&pool, "hades_ws_entries", "b").await["target"].clone();
+        assert!(
+            moved.as_str().unwrap().starts_with("cites/moves-removed_"),
+            "{moved}"
+        );
+        assert_eq!(
+            get(&pool, "hades_ws_proposals", "free").await["target"],
+            moved
+        );
+
+        pool.writer()
+            .put(place, &schema(Value::Null))
+            .await
+            .unwrap();
+        home::reconcile_for_test(&pool, &files).await.unwrap();
+        let moved = get(&pool, "hades_ws_entries", "a").await["target"].clone();
+        let key = moved.as_str().unwrap().strip_prefix("cites/").unwrap();
+        assert!(key.starts_with("waits-removed_"), "{moved}");
+        assert!(get(&pool, "cites", key).await.is_object());
+        assert_eq!(
+            get(&pool, "hades_ws_proposals", "stuck").await["target"],
+            moved
+        );
+        assert_no_name(&pool, &[]).await;
+    })
+    .await;
+}
+
 /// Another project has a file at the same place, and somebody's links are named after the
 /// place. Not one byte of what is about the other file changes. And a run that stopped
 /// before the links is finished by the next one, with the key that it had noted.

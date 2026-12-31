@@ -323,8 +323,9 @@ pub(crate) fn read_runs() -> HandlerError {
     }
 }
 
-/// End the rows of reads whose process has died, and remove their trees. For
-/// whoever holds the user's read lock: no read runs then.
+/// End the rows of reads whose process has died, and remove their trees. And settle the
+/// marks of ended reads whose owner could not: the next read would blame their files.
+/// For whoever holds the user's read lock: no read runs then.
 ///
 /// A read that this service still owns is left alone: its outcome is on its way.
 pub(crate) async fn close_dead_reads(
@@ -333,8 +334,10 @@ pub(crate) async fn close_dead_reads(
 ) -> Result<(), HandlerError> {
     let found = query::query_fold(
         pool,
-        "FOR j IN hades_ingest_jobs FILTER j.kind == @kind AND j.status IN ['starting','running'] \
-           LIMIT 100 RETURN j._key",
+        "FOR j IN hades_ingest_jobs FILTER j.kind == @kind \
+           AND (j.status IN ['starting','running'] OR j.unsettled != null) \
+           LIMIT 100 RETURN {job: j._key, \
+             unsettled: j.status IN ['starting','running'] ? null : j.unsettled}",
         json!({"kind": HOME}),
         query::FoldLimits {
             batch_size: 100,
@@ -343,28 +346,37 @@ pub(crate) async fn close_dead_reads(
             server_memory_bytes: 8 * 1024 * 1024,
         },
         Vec::new(),
-        |keys, key: Value| {
-            keys.extend(key.as_str().map(String::from));
+        |jobs: &mut Vec<(String, Value)>, mut found: Value| {
+            let job = found["job"].as_str().map(String::from);
+            jobs.extend(job.map(|job| (job, found["unsettled"].take())));
             Ok(())
         },
         (),
     )
     .await;
-    let keys = match found {
-        Ok(keys) => keys,
+    let jobs = match found {
+        Ok(jobs) => jobs,
         // No job ever ran here.
         Err(crate::db::ArangoError::Api {
             error_num: 1203, ..
         }) => return Ok(()),
         Err(error) => return Err(service(format!("cannot look for ended reads: {error}"))),
     };
-    for job in keys {
+    for (job, unsettled) in jobs {
         if super::owns(pool.database(), &job) {
             continue;
         }
         // Before its row is closed, so that a failure here is made good the next time.
-        reading::ended_from_outside(pool, &job).await?;
-        let update = failed("the backend stopped while this read was running");
+        if unsettled == ITSELF {
+            reading::ended(pool, &job).await?;
+        } else {
+            reading::ended_from_outside(pool, &job).await?;
+        }
+        let update = if unsettled.is_null() {
+            failed("the backend stopped while this read was running")
+        } else {
+            json!({"unsettled": null})
+        };
         if !persist(pool, &job, &update).await {
             return Err(service("an ended read could not be closed"));
         }
@@ -461,9 +473,16 @@ fn log_end(job: &str, end: End, output: Option<&super::process::Output>) {
     }
 }
 
+/// The values of `unsettled` in the row of a read, by how it ended.
+const ITSELF: &str = "itself";
+const OUTSIDE: &str = "outside";
+
 /// Settle the marks of a home read on the files that it was at when it ended. After a
 /// death they stay: the next read finds them, and names the file.
-async fn end_marks(pool: &ArangoPool, job: &str, end: End) {
+///
+/// The answer is what its row must say in `unsettled` when that failed. Then
+/// [`close_dead_reads`] settles them before another read starts.
+async fn end_marks(pool: &ArangoPool, job: &str, end: End) -> Option<&'static str> {
     let settled = async {
         match end {
             End::Itself => reading::ended(pool, job).await,
@@ -472,7 +491,29 @@ async fn end_marks(pool: &ArangoPool, job: &str, end: End) {
         }
     };
     if !matches!(timeout(WRITE_TIMEOUT, settled).await, Ok(Ok(()))) {
-        tracing::warn!(job, "the marks of an ended read were not settled");
+        tracing::warn!(job, "the marks of an ended read were not settled yet");
+        return Some(if end == End::Itself { ITSELF } else { OUTSIDE });
+    }
+    None
+}
+
+/// Write how a job ended, and free its tree before that: see [`own_start`]. With marks
+/// that are not settled the tree is freed after it, because another read must find
+/// `unsettled` in the row.
+async fn close(
+    pool: &ArangoPool,
+    job: &str,
+    mut update: Value,
+    unsettled: Option<&str>,
+    reservation: &Reservation,
+) {
+    if let Some(end) = unsettled {
+        update["unsettled"] = json!(end);
+        persist(pool, job, &update).await;
+        reservation.release_tree();
+    } else {
+        reservation.release_tree();
+        persist(pool, job, &update).await;
     }
 }
 
@@ -617,14 +658,13 @@ async fn own_start(
         Err(()) => {
             // The child may have checkpointed before confirmation failed. It is
             // reaped by now, so it cannot write the file again after this.
+            let unsettled = match &leftovers {
+                Leftovers::Home { .. } => end_marks(&pool, job, End::Outside).await,
+                Leftovers::Checkpoint(_) => None,
+            };
             leftovers.remove().await;
-            reservation.release_tree();
-            persist(
-                &pool,
-                job,
-                &failed("ingest stopped because running state was not confirmed"),
-            )
-            .await;
+            let update = failed("ingest stopped because running state was not confirmed");
+            close(&pool, job, update, unsettled, &reservation).await;
             let _ = reply.send(Err(service(
                 "ingest running state not confirmed; child stopped",
             )));
@@ -642,10 +682,11 @@ async fn own_start(
     let _ = reply.send(Ok(started));
     let finished = child.finish(shutdown).await;
     // Before another read can start: it looks for the marks that this one left.
+    let mut unsettled = None;
     if let Leftovers::Home { .. } = &leftovers {
         let end = End::of(finished.as_ref().ok());
         log_end(job, end, finished.as_ref().ok());
-        end_marks(&pool, job, end).await;
+        unsettled = end_marks(&pool, job, end).await;
     }
     let update = match finished {
         Ok(output) => leftovers.outcome(output),
@@ -655,8 +696,7 @@ async fn own_start(
     // The child is reaped. A client may read this outcome and start the next job
     // over the same tree before this write returns, so the tree is freed first; the
     // reservation, dropped on return, still holds shutdown drain over the write.
-    reservation.release_tree();
-    persist(&pool, job, &update).await;
+    close(&pool, job, update, unsettled, &reservation).await;
 }
 
 async fn confirm_child_running<E>(
@@ -1174,6 +1214,100 @@ mod tests {
             !checkpoint.exists(),
             "an unconfirmed job left its checkpoint"
         );
+    }
+
+    /// A job that reads the files of a user, with this child.
+    async fn start_read(pool: &ArangoPool, files: UserFiles, script: &str) -> Value {
+        let config = HadesConfig::with_database("fixture");
+        let which = Which::default();
+        start_home_with(pool, &config, files, which, python(script))
+            .await
+            .unwrap_or_else(|error| json!(error.to_string()))
+    }
+
+    fn made_up_folder(dir: &tempfile::TempDir) -> UserFiles {
+        let limits = crate::home::files::FileLimits {
+            max_file: 1,
+            max_user: 1,
+            reserve: 0,
+        };
+        UserFiles::for_database(dir.path(), "fixture", limits).unwrap()
+    }
+
+    /// The next read blames whoever still has a mark, and this service stopped the child.
+    #[tokio::test]
+    async fn a_read_that_was_not_confirmed_blames_no_file() {
+        let _test = super::super::TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let marks = Reply::page(json!({"result": [], "hasMore": false}));
+        let mut mock = Mock::new(vec![ok(), ok(), unavailable(), marks, ok()]).await;
+        let told = start_read(
+            &mock.pool,
+            made_up_folder(&dir),
+            "import time; time.sleep(10)",
+        );
+        assert!(told.await.to_string().contains("not confirmed"));
+        mock.event("POST collection").await;
+        let row = mock.event("POST document/hades_ingest_jobs").await;
+        let job = row["_key"].as_str().unwrap();
+        let place = format!("PATCH document/{COLLECTION}/{job}");
+        mock.event(&place).await;
+        let settled = mock.event("POST cursor").await;
+        assert_eq!(settled["bindVars"]["job"], job);
+        assert_eq!(settled["bindVars"]["stopped"]["doubt"], true);
+        let row = mock.event(&place).await;
+        assert_eq!(
+            (&row["status"], row.get("unsettled")),
+            (&json!("failed"), None)
+        );
+        released(job).await;
+    }
+
+    /// The marks of a stopped read that could not be settled are settled before the next
+    /// read looks for whom to blame.
+    #[tokio::test]
+    async fn marks_that_were_not_settled_are_settled_before_the_next_read() {
+        let _test = super::super::TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let files = made_up_folder(&dir);
+        let mut mock = Mock::new(vec![ok(), ok(), ok(), unavailable(), ok()]).await;
+        let script = "import os; os.kill(os.getpid(), 15)";
+        let started = start_read(&mock.pool, files.clone(), script).await;
+        let job = started["job_id"].as_str().unwrap();
+        let place = format!("PATCH document/{COLLECTION}/{job}");
+        for event in ["POST collection", "POST document/hades_ingest_jobs", &place] {
+            mock.event(event).await;
+        }
+        mock.event("POST cursor").await;
+        let row = mock.event(&place).await;
+        assert_eq!(
+            (&row["status"], &row["unsettled"]),
+            (&json!("failed"), &json!("outside"))
+        );
+        released(job).await;
+
+        let page = |rows: Value| Reply::page(json!({"result": rows, "hasMore": false}));
+        for (unsettled, blamed) in [("outside", true), ("itself", false)] {
+            let found = json!([{"job": job, "unsettled": unsettled}]);
+            let mut mock = Mock::new(vec![page(found), page(json!([])), ok()]).await;
+            close_dead_reads(&mock.pool, &files).await.unwrap();
+            let look = mock.event("POST cursor").await;
+            assert!(
+                look["query"]
+                    .as_str()
+                    .unwrap()
+                    .contains("j.unsettled != null")
+            );
+            let settled = mock.event("POST cursor").await;
+            assert_eq!(settled["bindVars"]["job"], job);
+            assert_eq!(settled["bindVars"].get("stopped").is_some(), blamed);
+            // How it ended stays.
+            assert_eq!(mock.event(&place).await, json!({"unsettled": null}));
+        }
+        // While they cannot be settled, no read starts.
+        let found = json!([{"job": job, "unsettled": "outside"}]);
+        let mock = Mock::new(vec![page(found), unavailable()]).await;
+        assert!(close_dead_reads(&mock.pool, &files).await.is_err());
     }
 
     fn ok() -> Reply {

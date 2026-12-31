@@ -131,7 +131,12 @@ struct ChooseArgs {
 pub async fn command(args: MapArgs, home: Option<&OsStr>) -> anyhow::Result<()> {
     args.check()?;
     let (source, settings) = find_settings(args.settings.as_deref(), home)?;
-    let root = home_root(args.root.as_deref(), home)?;
+    // `map forget` opens nothing in the folder, which can be gone with its files. It is
+    // named then only to keep private paths out of a message.
+    let root = match &args.task {
+        Some(Task::Forget(_)) => named_root(args.root.as_deref(), home)?,
+        _ => home_root(args.root.as_deref(), home)?,
+    };
     let real = root.canonicalize().unwrap_or_else(|_| root.clone());
     // On every way out below, because an error can name a file that lies in a
     // private folder, or a folder with a name that is made for a terminal.
@@ -537,17 +542,22 @@ fn read_capped(file: File) -> io::Result<Vec<u8>> {
 /// `HOME` that the caller passes in. g10's viewer calls this to find a file on
 /// disk.
 pub fn home_root(flag: Option<&Path>, home_env: Option<&OsStr>) -> anyhow::Result<PathBuf> {
-    if let Some(flag) = flag {
-        anyhow::ensure!(flag.is_dir(), "{} is not a folder", flag.display());
-        return Ok(flag.to_path_buf());
+    let root = named_root(flag, home_env)?;
+    if flag.is_some() {
+        anyhow::ensure!(root.is_dir(), "{} is not a folder", root.display());
+    } else {
+        // Its value is not repeated: the user did not type it.
+        anyhow::ensure!(root.is_dir(), "HOME does not name a folder");
     }
-    let home = home_env
-        .filter(|home| !home.is_empty())
+    Ok(root)
+}
+
+/// [`home_root`], also when there is no such folder.
+fn named_root(flag: Option<&Path>, home_env: Option<&OsStr>) -> anyhow::Result<PathBuf> {
+    flag.map(Path::as_os_str)
+        .or(home_env.filter(|home| !home.is_empty()))
         .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("HOME is not set, and no folder was named to map"))?;
-    // Its value is not repeated: the user did not type it.
-    anyhow::ensure!(home.is_dir(), "HOME does not name a folder");
-    Ok(home)
+        .ok_or_else(|| anyhow::anyhow!("HOME is not set, and no folder was named to map"))
 }
 
 /// What the tests of this module's files share.
@@ -848,6 +858,46 @@ mod tests {
         // No test changes the folder that all of them run in.
         let here = std::env::current_dir().unwrap().canonicalize().unwrap();
         assert_eq!(absolute(Path::new("no/id")).unwrap(), here.join("no/id"));
+    }
+
+    /// Its files can be forgotten after the folder itself was deleted.
+    #[tokio::test]
+    async fn forget_needs_no_mapped_folder() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            map: MapArgs,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        testing::put(dir.path(), "map.yaml", "private: []\n");
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let (settings, root, id) = (at("map.yaml"), at("deleted"), at("no-identity"));
+        let told = async |task: &str| {
+            let endpoint = "https://127.0.0.1:1/mcp";
+            let line = [
+                "map",
+                "--settings",
+                &settings,
+                "--root",
+                &root,
+                "--identity-dir",
+                &id,
+                "--mcp-endpoint",
+                endpoint,
+                task,
+            ];
+            let args = Line::parse_from(line).map;
+            format!("{:#}", command(args, None).await.unwrap_err())
+        };
+        // It comes to what a run needs next.
+        let forget = told("forget").await;
+        assert!(!forget.contains("is not a folder"), "{forget}");
+        assert!(forget.contains("no-identity"), "{forget}");
+        for task in ["upload", "ingest"] {
+            let error = told(task).await;
+            assert!(error.contains("is not a folder"), "{error}");
+        }
     }
 
     #[test]

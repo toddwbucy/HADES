@@ -783,7 +783,8 @@ pub async fn plan_within(
         let taken = tally.fit(limit);
         code.extend(taken.into_iter().map(|root| (root, CodeRoot::default())));
         if !code.is_empty() && tally.counts.complete {
-            tally.counts.left += gather(pool, &choices, &asked, &mut code, limit).await?;
+            let room = limit - tally.documents.len();
+            tally.counts.left += gather(pool, &choices, &asked, &mut code, room).await?;
         }
     }
     let code = code
@@ -1279,8 +1280,7 @@ pub async fn ended_from_outside(pool: &ArangoPool, job: &str) -> Result<(), Hand
 /// Blame the file at which the last read died. When that read was at several files, no
 /// one can tell which it was, and each is read alone now. When it made the links of a
 /// project, that is all files of the project, and they are in doubt: a kill proves nothing
-/// of a single one. For whoever holds the read lock, at the
-/// start.
+/// of a single one. For whoever holds the read lock, at the start.
 pub async fn blame_the_last(pool: &ArangoPool) -> Result<(), HandlerError> {
     let found = rows(
         pool,
@@ -1412,6 +1412,33 @@ mod tests {
             row[name] = value.clone();
         }
         row
+    }
+
+    /// A code root that grew after it was counted.
+    #[tokio::test]
+    async fn a_root_that_grew_leaves_the_plan_within_its_limit() {
+        use crate::cursor_mock::{Mock, Reply};
+        let page = |rows: Value| Reply::page(json!({"result": rows, "hasMore": false}));
+        let at_home = |n, name, route| {
+            json!({"row": with(row(n, name, route), json!({"parent": ROOT_KEY})),
+                "reading": null})
+        };
+        let (a, b) = (at_home(1, "a.py", "code"), at_home(2, "b.py", "code"));
+        let paper = at_home(3, "c.md", "document");
+        let chosen = json!([{"key": "root-include", "node": "root", "rule": "include",
+            "patterns": []}]);
+        let mock = Mock::new(vec![
+            page(chosen),
+            page(json!([a, paper])),
+            page(json!([a, b])),
+        ])
+        .await;
+        let plan = plan_within(&mock.pool, &Which::default(), None, 2)
+            .await
+            .unwrap();
+        let code: usize = plan.code.iter().map(|root| root.files.len()).sum();
+        assert_eq!((plan.documents.len(), code), (1, 0));
+        assert_eq!(plan.counts.left, 2);
     }
 
     #[test]

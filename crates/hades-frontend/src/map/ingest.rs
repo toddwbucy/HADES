@@ -176,7 +176,11 @@ pub async fn read<B: MapBackend>(
         summary.not_read += report.not_read.len() as u64;
         summary.needs_bytes = report.needs_bytes;
         summary.left = report.left;
-        // A file that failed is tried again by the next job, so it is counted once.
+        // Each job names all files that fail now, so one that it does not name was read
+        // since. A list that was cut cannot say that.
+        if report.failed.len() as u64 == report.failed_total {
+            failed.clear();
+        }
         for file in report.failed {
             failed.insert(file.key.clone(), file);
         }
@@ -472,6 +476,27 @@ mod tests {
         places.sort_unstable();
         assert_eq!(places, [None, Some("a.md")]);
         assert!(!serde_json::to_string(&summary).unwrap().contains("diary"));
+    }
+
+    /// Its copy got other bytes between two jobs, and the second job read it.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_that_a_later_job_reads_is_not_failed_any_more() {
+        let two = || vec![started(), started()];
+        let backend = backend(two(), vec![ended(3, 1, &["k", "m"]), ended(1, 0, &["m"])]);
+        let (summary, told) = rounds(&backend, None).await;
+        told.unwrap();
+        let keys: Vec<&str> = summary.failed.iter().map(|file| &*file.key).collect();
+        assert_eq!((summary.failed_total, keys), (1, vec!["m"]));
+
+        let backend = self::backend(two(), vec![ended(3, 1, &["k"]), ended(1, 0, &[])]);
+        assert!(rounds(&backend, None).await.0.is_whole());
+
+        // A list that was cut does not say that the others were read.
+        let mut cut = ended(1, 0, &["m"]).unwrap();
+        cut["result"]["data"]["failed_total"] = json!(2);
+        let backend = self::backend(two(), vec![ended(3, 1, &["k", "m"]), Ok(cut)]);
+        let summary = rounds(&backend, None).await.0;
+        assert_eq!((summary.failed_total, summary.failed.len()), (2, 2));
     }
 
     #[tokio::test(start_paused = true)]

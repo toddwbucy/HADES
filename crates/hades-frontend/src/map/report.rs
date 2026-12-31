@@ -305,6 +305,14 @@ pub fn compared(summary: &Summary) -> Vec<String> {
             summary.stop_text
         ));
     }
+    if summary.stop_depends_on_bytes {
+        lines.push(format!(
+            "Whether a real run would stop here depends on the files that it opens first, and a \
+             dry run opens none. When they are not the missing ones at a new place, it would \
+             stop and send nothing, because it would {}.",
+            summary.stop_text
+        ));
+    }
     lines.push(
         "This was a dry run. Nothing was sent, and no run changes a file on this computer.".into(),
     );
@@ -814,6 +822,11 @@ mod tests {
         );
         assert!(lines[6].contains("would stop here"), "{}", lines[6]);
         assert!(lines[6].contains("--allow-large-removal"), "{}", lines[6]);
+        (summary.would_stop, summary.stop_depends_on_bytes) = (None, true);
+        let lines = compared(&summary);
+        assert!(lines[6].contains("depends on the files"), "{}", lines[6]);
+        assert!(!lines[6].contains("would stop here and"), "{}", lines[6]);
+        summary.stop_depends_on_bytes = false;
         summary.would_stop = Some(false);
         assert_eq!(compared(&summary).len(), 7);
         summary.would_take_back = Some(0);

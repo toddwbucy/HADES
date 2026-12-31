@@ -358,7 +358,8 @@ change `results` only.
 A hit or a figure that was read from a file of the home map also has `home_file`, the
 row key of that file, and `source_rel`, its place in the home folder now. A rename
 changes `source_rel` and nothing else. All places of one reply hold at most 256 KiB.
-After that `places_state` is `cut`, and a later row has `source_rel: null`. `absent`
+After that `places_state` is `cut`, and a later row has `source_rel: null`. So it is when
+the reply would pass 1 MiB: the places go before any passage or figure. `absent`
 means that no hit was read from a home map, and then nothing was looked up, or that the
 database has no home map. The search never fails for a place.
 
@@ -1641,7 +1642,9 @@ set while more may follow, also after fewer than 50.
 With its reading, a gone file leaves the map, and so does each gone folder that then
 holds nothing. That raises the map's `revision`. A present file stays with the state
 `mapped`. The call holds the lock of a read, so it is refused with `READ_REFUSED` and
-`busy` while one runs. Its other reasons are `off` and `unavailable`.
+`busy` while one runs. Its other reasons are `off` and `unavailable`. The choices are
+looked at again right before each file. A choice that comes in the moment after that is
+too late for the reading, and the next read makes it again.
 
 ### What the map stores
 

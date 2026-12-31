@@ -21,6 +21,8 @@
 //! stopped in between is finished by the next one with the same keys.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
@@ -255,13 +257,13 @@ pub(super) const HOLDS: &str = "REGEX_TEST(JSON_STRINGIFY(d), @names)";
 /// a new one. `None` when nobody can tell.
 pub(super) type Held = Option<HashSet<String>>;
 
-/// What is still held in a collection, or in the part of it where the field `of` has the
-/// value `which`, but for the links with the ids in `without`. It can name a link too
+/// What is still held in a collection, or in the part of it where the field `of` has one of
+/// the values `which`, but for the links with the ids in `without`. It can name a link too
 /// much, and then the link waits.
 pub(super) async fn still_held(
     pool: &ArangoPool,
     collection: &str,
-    part: Option<(&str, &Value)>,
+    part: Option<(&str, Vec<Value>)>,
     names: &Names,
     without: &HashSet<String>,
 ) -> Held {
@@ -279,8 +281,8 @@ pub(super) async fn still_held(
         bind["without"] = json!(without);
     }
     if let Some((of, which)) = part {
-        only += &format!(" AND d.{of} == @which");
-        bind["which"] = which.clone();
+        only += &format!(" AND d.{of} IN @which");
+        bind["which"] = json!(which);
     }
     let aql = format!(
         "FOR d IN @@rows FILTER {HOLDS}{only} LET t = JSON_STRINGIFY(d) \
@@ -365,6 +367,11 @@ impl Waiting {
         let is_held = |key: &str| held.as_ref().is_none_or(|held| held.contains(key));
         let files = names.files.iter().filter(|key| is_held(key));
         self.files.extend(files.cloned());
+        self.take_links(held, names);
+    }
+
+    fn take_links(&mut self, held: Held, names: &Names) {
+        let is_held = |key: &str| held.as_ref().is_none_or(|held| held.contains(key));
         let of_held = |id: &&String| id.split_once('/').is_some_and(|(_, key)| is_held(key));
         self.links
             .extend(names.links.keys().filter(of_held).cloned());
@@ -423,19 +430,45 @@ async fn clean_all(
         .map(|(id, link)| (id.clone(), link.new.clone()));
     names.links = ids.collect();
 
-    // 2. The history of workspaces and saved readings. This call is all there is of it. It
-    // is first, because it is the likeliest to fail, and then nothing else points at the
-    // new id of a link that must wait.
+    // 2. Whether each such link, and each row that points at one, can be written. One that
+    // cannot keeps its link where it is, and then no other row may get the new id. Only
+    // a database that fails between this and the end of 5 can leave such a row. The next
+    // run finishes it, with the keys that were noted.
     let all: HashSet<String> = moving.keys().cloned().collect();
+    let entries = [workspace::ENTRIES, workspace::PROPOSALS];
+    let entries = entries.into_iter().filter(|name| exists(name));
+    let holders: Vec<&str> = entries.chain(links.iter().copied()).collect();
+    if !names.links.is_empty() {
+        let none = HashSet::new();
+        for &collection in &holders {
+            let mut stuck = Vec::new();
+            let tried = clean_collection(pool, collection, &mut names, &none, Some(&mut stuck));
+            if let Err(error) = tried.await {
+                say_why(error);
+                let held = match stuck.is_empty() {
+                    // It could not even be looked at.
+                    true => None,
+                    false => {
+                        let part = Some(("_key", stuck));
+                        still_held(pool, collection, part, &names, &none).await
+                    }
+                };
+                waiting.take_links(held, &names);
+            }
+        }
+        names.links.retain(|id, _| !waiting.links.contains(id));
+    }
+
+    // 3. The history of workspaces and saved readings. This call is all there is of it. It
+    // comes before the rest, because it is the likeliest to fail, and then no entry points
+    // at the new id of a link that must wait.
     let held = history::clean(pool, &exists, &mut names, tried).await;
     waiting.take(held, &names);
     names.links.retain(|id, _| !waiting.links.contains(id));
 
-    // 3. Everything but those links, so that nothing points at an old id when it goes.
-    let entries = [workspace::ENTRIES, workspace::PROPOSALS];
-    let entries = entries.into_iter().filter(|name| exists(name));
-    for collection in entries.chain(links.iter().copied()) {
-        if let Err(error) = clean_collection(pool, collection, &mut names, &all).await {
+    // 4. Everything but those links, so that nothing points at an old id when it goes.
+    for collection in holders {
+        if let Err(error) = clean_collection(pool, collection, &mut names, &all, None).await {
             say_why(error);
             let held = still_held(pool, collection, None, &names, &all).await;
             waiting.take(held, &names);
@@ -443,13 +476,15 @@ async fn clean_all(
     }
     names.links.retain(|id, _| !waiting.links.contains(id));
 
-    // 4. The links, but for those whose old id is still somewhere.
+    // 5. The links, but for those whose old id is still somewhere.
     let of: HashSet<&str> = all
         .iter()
         .filter_map(|id| id.split_once('/').map(|(collection, _)| collection))
         .collect();
     for collection in links.into_iter().filter(|name| of.contains(name)) {
-        if let Err(error) = clean_collection(pool, collection, &mut names, &waiting.links).await {
+        if let Err(error) =
+            clean_collection(pool, collection, &mut names, &waiting.links, None).await
+        {
             say_why(error);
             let held = still_held(pool, collection, None, &names, &HashSet::new()).await;
             waiting.take(held, &names);
@@ -569,13 +604,17 @@ pub(super) fn unchanged(collection: &str) -> HandlerError {
     ))
 }
 
-/// Clean the rows of a collection, but for the links with the ids in `without`.
+/// Clean the rows of a collection, but for the links with the ids in `without`. With
+/// `stuck` each row is written and taken back, and it gets the keys of those that cannot
+/// be written.
 async fn clean_collection(
     pool: &ArangoPool,
     collection: &str,
     names: &mut Names,
     without: &HashSet<String>,
+    mut stuck: Option<&mut Vec<Value>>,
 ) -> Result<(), HandlerError> {
+    let only_try = stuck.is_some();
     let aql = format!("FOR d IN @@rows FILTER {HOLDS} LIMIT {MAX_ROWS} RETURN d._key");
     for _ in 0..MAX_PASSES {
         let bind = json!({"@rows": collection, "names": names.pattern()});
@@ -594,7 +633,7 @@ async fn clean_collection(
             .collect();
         let (mut changed, mut first) = (0, Ok(()));
         for group in keys.chunks(ROWS_AT_ONCE) {
-            let written = rewrite(pool, collection, group, names).await;
+            let written = rewrite(pool, collection, group, names, only_try).await;
             let alone = match written {
                 Ok(rows) => {
                     changed += rows;
@@ -602,15 +641,23 @@ async fn clean_collection(
                 }
                 Err(error) if group.len() == 1 => {
                     first = first.and(Err(error));
+                    if let Some(stuck) = &mut stuck {
+                        stuck.push(json!(group[0]));
+                    }
                     continue;
                 }
                 // One that cannot be written does not keep the others.
                 Err(_) => group.chunks(1),
             };
             for one in alone {
-                match rewrite(pool, collection, one, names).await {
+                match rewrite(pool, collection, one, names, only_try).await {
                     Ok(rows) => changed += rows,
-                    Err(error) => first = first.and(Err(error)),
+                    Err(error) => {
+                        first = first.and(Err(error));
+                        if let Some(stuck) = &mut stuck {
+                            stuck.push(json!(one[0]));
+                        }
+                    }
                 }
             }
         }
@@ -622,15 +669,19 @@ async fn clean_collection(
     Err(unchanged(collection))
 }
 
-/// Rewrite the rows with these keys that hold a name, and say how many did.
+/// Rewrite the rows with these keys that hold a name, and say how many changed. With
+/// `only_try` none does.
 async fn rewrite(
     pool: &ArangoPool,
     collection: &str,
     keys: &[String],
     names: &mut Names,
+    only_try: bool,
 ) -> Result<usize, HandlerError> {
+    let tried = Arc::new(AtomicBool::new(false));
+    let all_written = tried.clone();
     let (name, keys, mut new) = (collection.to_owned(), keys.to_vec(), names.clone());
-    let (new, count) = in_transaction(
+    let written = in_transaction(
         pool,
         &[collection],
         &[],
@@ -648,10 +699,19 @@ async fn rewrite(
             }
             let count = changed.len();
             write(&db, &name, changed).await?;
+            if only_try {
+                // An error is what takes a transaction back.
+                all_written.store(true, Ordering::Relaxed);
+                return Err(Stop::Refused(HandlerError::Conflict("only tried".into())));
+            }
             Ok::<_, Stop>((new, count))
         },
     )
-    .await?;
+    .await;
+    if tried.load(Ordering::Relaxed) {
+        return Ok(0);
+    }
+    let (new, count) = written?;
     *names = new;
     Ok(count)
 }
@@ -858,7 +918,7 @@ pub(super) mod tests {
         let mut mock = Mock::new(answers).await;
         let (mut names, _) = names_of("salary.py");
         let none = HashSet::new();
-        clean_collection(&mock.pool, "hades_ws_entries", &mut names, &none)
+        clean_collection(&mock.pool, "hades_ws_entries", &mut names, &none, None)
             .await
             .unwrap();
         for event in ["POST cursor", "POST transaction/begin", "POST cursor"] {
@@ -866,6 +926,36 @@ pub(super) mod tests {
         }
         mock.event("PUT transaction/1").await;
         assert!(mock.events.try_recv().is_err());
+    }
+
+    /// Whether a row can be written is told by writing it and taking that back.
+    #[tokio::test]
+    async fn a_row_that_is_only_tried_is_not_changed() {
+        let page = |rows: Value| Reply::page(json!({"result": rows, "hasMore": false}));
+        let step = |status: &str| Reply::page(json!({"result": {"id": "1", "status": status}}));
+        let (mut names, key) = names_of("salary.py");
+        let row = json!({"_key": "a", "target": format!("codebase_files/{key}")});
+        let refused = || Reply {
+            status: 400,
+            ..Reply::page(json!({"error": true, "code": 400, "errorNum": 1620,
+                "errorMessage": "x"}))
+        };
+        let keys = ["a".to_owned()];
+        for (answer, can) in [(page(json!([])), true), (refused(), false)] {
+            let mut mock = Mock::new(vec![
+                step("running"),
+                page(json!([row])),
+                answer,
+                step("aborted"),
+            ])
+            .await;
+            let told = rewrite(&mock.pool, "hades_ws_entries", &keys, &mut names, true);
+            assert_eq!(told.await.ok(), can.then_some(0));
+            for event in ["POST transaction/begin", "POST cursor", "POST cursor"] {
+                mock.event(event).await;
+            }
+            mock.event("DELETE transaction/1").await;
+        }
     }
 
     /// A document has a random key, and a short text would be in every row.

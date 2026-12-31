@@ -47,8 +47,9 @@ struct Loose {
 /// Remove the readings of files that are gone, or that no choice covers, one page of
 /// them. With `dry_run`, say which they are and what hangs on them.
 pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, HandlerError> {
+    // An empty one is the start: the time was over before the first file.
     if let Some(cursor) = &params.cursor
-        && !valid_key(cursor)
+        && !(cursor.is_empty() || valid_key(cursor))
     {
         return Err(HandlerError::InvalidParameter {
             name: "cursor".into(),
@@ -101,6 +102,13 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
         let mut kept = !hang.is_empty() && !params.with_links;
         let mut out_of_graph = Vec::new();
         if !params.dry_run && !kept {
+            // Somebody can have chosen it since the page was read. `choose` does not wait
+            // for this call, so a choice between this look and the removal comes too late
+            // for the reading. The edge goes then too, and the next read reads the file.
+            if loose_now(pool, &one.key).await? != Some(one.why) {
+                last.clone_from(&one.key);
+                continue;
+            }
             for id in &one.readings {
                 match purge_reading(pool, &one.key, id, params.with_links).await? {
                     // Made after they were counted.
@@ -182,25 +190,23 @@ fn no_text() -> String {
     )
 }
 
-/// The first [`FORGET_PAGE`] files after the key `after`, and where to go on.
-async fn page(
-    pool: &ArangoPool,
-    after: &str,
-    gone_only: bool,
-) -> Result<(Vec<Loose>, Option<String>), HandlerError> {
+/// Why the reading of this file may go, by its row and the choices as they are now.
+async fn loose_now(pool: &ArangoPool, file: &str) -> Result<Option<&'static str>, HandlerError> {
     let choices = choices(pool).await?;
-    // A gone file without an edge has nothing left but its name, which goes too. An
-    // edge that is `leaving` goes by itself (see `links::take_out`).
+    let aql = format!("FOR k IN @keys {}", loose_aql());
+    let mut rows = rows_of(pool, &aql, json!({"keys": [file]})).await?;
+    let ways = above(pool, &folders_of(&rows), &choices).await?;
+    let row = rows.pop_front().unwrap_or_default();
+    Ok(why_loose(&row, ways.get(parent_of(&row)), &choices))
+}
+
+/// What decides about the file with the key `k`, and the ids on its edge.
+fn loose_aql() -> String {
     let text = |field: &str, cut: usize| {
         format!("{field}: IS_STRING(d.{field}) ? LEFT(d.{field}, {cut}) : null")
     };
-    let aql = format!(
-        "LET read = (FOR e IN {READING} FILTER e._key > @after AND e.leaving != true \
-             SORT e._key LIMIT {LOOKED_AT} RETURN e._key) \
-         LET gone = (FOR d IN {FILES} FILTER d._key > @after AND d.present != true \
-             SORT d._key LIMIT {LOOKED_AT} RETURN d._key) \
-         FOR k IN UNION_DISTINCT(read, gone) SORT k LIMIT {LOOKED_AT} \
-           LET d = DOCUMENT(CONCAT(\"{FILES}/\", k)) \
+    format!(
+        "LET d = DOCUMENT(CONCAT(\"{FILES}/\", k)) \
            LET e = DOCUMENT(CONCAT(\"{READING}/\", k)) \
            RETURN {{_key: k, there: d != null, present: d.present == true, {}, {}, {}, {}, \
              size: IS_NUMBER(d.size) ? d.size : null, link: d.link != false, \
@@ -210,7 +216,14 @@ async fn page(
         text("parent", 33),
         text("ext", 33),
         text("route", 33),
-    );
+    )
+}
+
+async fn rows_of(
+    pool: &ArangoPool,
+    aql: &str,
+    bind: Value,
+) -> Result<VecDeque<Value>, HandlerError> {
     let limits = FoldLimits {
         batch_size: 100,
         response_bytes: 1024 * 1024,
@@ -221,10 +234,30 @@ async fn page(
         rows.push_back(row);
         Ok(())
     };
-    let bind = json!({"after": after});
-    let mut rows = query::query_fold(pool, &aql, bind, limits, VecDeque::new(), keep, ())
+    query::query_fold(pool, aql, bind, limits, VecDeque::new(), keep, ())
         .await
-        .map_err(read_error)?;
+        .map_err(read_error)
+}
+
+/// The first [`FORGET_PAGE`] files after the key `after`, and where to go on.
+async fn page(
+    pool: &ArangoPool,
+    after: &str,
+    gone_only: bool,
+) -> Result<(Vec<Loose>, Option<String>), HandlerError> {
+    let choices = choices(pool).await?;
+    // A gone file without an edge has nothing left but its name, which goes too. An
+    // edge that is `leaving` goes by itself (see `links::take_out`).
+    let aql = format!(
+        "LET read = (FOR e IN {READING} FILTER e._key > @after AND e.leaving != true \
+             SORT e._key LIMIT {LOOKED_AT} RETURN e._key) \
+         LET gone = (FOR d IN {FILES} FILTER d._key > @after AND d.present != true \
+             SORT d._key LIMIT {LOOKED_AT} RETURN d._key) \
+         FOR k IN UNION_DISTINCT(read, gone) SORT k LIMIT {LOOKED_AT} \
+           {}",
+        loose_aql()
+    );
+    let mut rows = rows_of(pool, &aql, json!({"after": after})).await?;
     let more = rows.len() == LOOKED_AT;
 
     let mut loose: Vec<Loose> = Vec::new();
@@ -323,8 +356,9 @@ async fn let_go(pool: &ArangoPool, file: &str) -> Result<(), HandlerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cursor_mock::Mock;
+    use crate::cursor_mock::{Mock, Reply};
     use crate::home::choice::{Choice, Rule};
+    use crate::home::files::{FileLimits, UserFiles};
 
     #[test]
     fn a_file_in_doubt_is_not_loose() {
@@ -369,5 +403,83 @@ mod tests {
         let reply = include_str!("../../testdata/home/forget_reply.json");
         let reply: Value = serde_json::from_str(reply).unwrap();
         assert_eq!(reply["readings"][0]["why"], "gone");
+    }
+
+    fn page_of(rows: Value) -> Reply {
+        Reply::page(json!({"result": rows, "hasMore": false}))
+    }
+
+    /// `next` is empty when the time was over before the first file.
+    #[tokio::test]
+    async fn the_cursor_of_a_call_that_came_to_no_file_is_taken() {
+        let mock = Mock::new(vec![]).await;
+        let asked = |cursor: &str| {
+            let params = ForgetParams {
+                cursor: Some(cursor.into()),
+                ..ForgetParams::default()
+            };
+            forget(&mock.pool, params)
+        };
+        let error = asked("").await.unwrap_err();
+        assert!(
+            matches!(error, HandlerError::ReadRefused { reason: "off", .. }),
+            "{error}"
+        );
+        let error = asked("x").await.unwrap_err();
+        assert!(
+            matches!(error, HandlerError::InvalidParameter { .. }),
+            "{error}"
+        );
+    }
+
+    /// The person chose the file again after the page was read.
+    #[tokio::test]
+    async fn a_file_that_was_chosen_meanwhile_keeps_its_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(dir.path(), private).unwrap();
+        let limits = FileLimits {
+            max_file: 1_000,
+            max_user: 1 << 20,
+            reserve: 0,
+        };
+        let key = "0a".repeat(16);
+        let id = format!("documents/{key}");
+        let row = json!({"_key": key, "there": true, "present": true, "name": "a.md",
+            "parent": ROOT_KEY, "ext": "md", "route": "document", "size": 5, "link": false,
+            "readings": [id]});
+        let chosen = json!({"key": "root-include", "node": "root", "rule": "include",
+            "patterns": []});
+        let mut mock = Mock::new(vec![
+            page_of(json!([])),
+            page_of(json!([row])),
+            // No collection of links.
+            Reply::page(json!({"result": []})),
+            page_of(json!([chosen])),
+            page_of(json!([row])),
+        ])
+        .await;
+        let params = ForgetParams {
+            files: Some(UserFiles::for_database(dir.path(), "fixture", limits).unwrap()),
+            ..ForgetParams::default()
+        };
+        let told = forget(&mock.pool, params).await.unwrap();
+        assert_eq!(
+            (&told["removed"], &told["readings"]),
+            (&json!(0), &json!([])),
+            "{told}"
+        );
+        assert_eq!(told["next"], Value::Null);
+        for event in [
+            "POST cursor",
+            "POST cursor",
+            "GET collection",
+            "POST cursor",
+        ] {
+            mock.event(event).await;
+        }
+        let again = mock.event("POST cursor").await;
+        assert_eq!(again["bindVars"], json!({"keys": [key]}));
+        assert!(mock.events.try_recv().is_err());
     }
 }

@@ -27,7 +27,7 @@ use super::view::ReadLock;
 use super::{CONTAINS, HOME_SOURCE, READING, ROOT_KEY};
 use crate::db::collections::{CODEBASE, CollectionProfile};
 use crate::db::query::{self, FoldLimits};
-use crate::db::{ArangoError, ArangoPool, crud};
+use crate::db::{ArangoError, ArangoErrorKind, ArangoPool, crud};
 use crate::dispatch::{HandlerError, purge_document};
 
 /// Readings that are handled together: one query for each edge collection covers
@@ -218,6 +218,54 @@ async fn whose(pool: &ArangoPool, file: &str, id: &str) -> Result<Whose, Handler
     Ok(if ours { Whose::Ours } else { Whose::Anothers })
 }
 
+/// The errors of a pass over many files. One that is about a single file is kept for the
+/// end, so that the files behind it have their turn. One that each file would meet ends
+/// the pass.
+#[derive(Default)]
+struct Failures {
+    first: Option<HandlerError>,
+    count: u64,
+    timeouts: u32,
+}
+
+impl Failures {
+    /// A single file can be too large for the time of one request. After so many of them
+    /// it is the database that does not answer.
+    const TIMEOUTS: u32 = 3;
+
+    fn note(&mut self, error: HandlerError) -> Result<(), HandlerError> {
+        if let HandlerError::Query { source, .. } = &error {
+            let timeout = source.is_request_timeout();
+            self.timeouts += u32::from(timeout);
+            // 1228: the database is gone, which is a 404 like a missing collection.
+            let away = matches!(
+                source,
+                ArangoError::Transport(_)
+                    | ArangoError::Config(_)
+                    | ArangoError::Api {
+                        error_num: 1228,
+                        ..
+                    }
+            ) || matches!(
+                source.kind(),
+                ArangoErrorKind::Unavailable
+                    | ArangoErrorKind::Unauthorized
+                    | ArangoErrorKind::Forbidden
+            );
+            if away || (timeout && self.timeouts == Self::TIMEOUTS) {
+                return Err(error);
+            }
+        }
+        self.count += 1;
+        self.first.get_or_insert(error);
+        Ok(())
+    }
+
+    fn end(self) -> Result<(), HandlerError> {
+        self.first.map_or(Ok(()), Err)
+    }
+}
+
 /// What [`purge_old`] left.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct OldLeft {
@@ -237,7 +285,7 @@ pub async fn purge_old(
     only: Option<&[String]>,
     tried: &mut Tried,
 ) -> Result<OldLeft, HandlerError> {
-    let mut out = OldLeft::default();
+    let (mut out, mut failures) = (OldLeft::default(), Failures::default());
     let mut after = String::new();
     let named = if only.is_some() {
         " AND e._key IN @only"
@@ -265,10 +313,12 @@ pub async fn purge_old(
             let (mut gone, mut not_ours) = (Vec::new(), Vec::new());
             for id in row[1].as_array().into_iter().flatten() {
                 let Some(id) = id.as_str() else { continue };
-                match purge_reading(pool, file, id, false).await? {
-                    Purged::Linked(_) => out.kept_for_links += 1,
-                    Purged::Removed(_) | Purged::Absent => gone.push(id.to_owned()),
-                    Purged::NotOurs => not_ours.push(id),
+                match purge_reading(pool, file, id, false).await {
+                    Ok(Purged::Linked(_)) => out.kept_for_links += 1,
+                    Ok(Purged::Removed(_) | Purged::Absent) => gone.push(id.to_owned()),
+                    Ok(Purged::NotOurs) => not_ours.push(id),
+                    // The edge keeps the id for the next try.
+                    Err(error) => failures.note(error)?,
                 }
             }
             removed.push((file.into(), gone));
@@ -287,12 +337,14 @@ pub async fn purge_old(
                     "FOR e IN {READING} FILTER e._key == @key \
                        UPDATE e WITH {{old: MINUS(e.old, @gone)}} IN {READING}"
                 );
-                statement(pool, &aql, json!({"key": file, "gone": gone}))
-                    .await
-                    .map_err(read_error)?;
+                if let Err(error) = statement(pool, &aql, json!({"key": file, "gone": gone})).await
+                {
+                    failures.note(read_error(error))?;
+                }
             }
         }
         if rows.len() < READINGS_AT_ONCE {
+            failures.end()?;
             return Ok(out);
         }
     }
@@ -333,6 +385,9 @@ pub struct TakenOut {
 /// The edge goes last, and only while no read runs. A read that runs can be about to
 /// store what this has just removed, and then the edge is what leads to it.
 ///
+/// A file that fails does not keep the others: its edge stays, and the error comes at the
+/// end. See [`Failures`].
+///
 /// `out` counts while it works, so that a caller that stops waiting knows the numbers.
 pub async fn take_out(
     pool: &ArangoPool,
@@ -353,32 +408,40 @@ pub async fn take_out(
              AND DOCUMENT(CONCAT(\"home_files/\", e._key)) == null"
         }
     };
-    let aql = format!(
-        "FOR e IN {READING} FILTER e._key > @after AND {filter} \
+    let aql = |more: &str| {
+        format!(
+            "FOR e IN {READING} FILTER e._key > @after AND {filter}{more} \
            SORT e._key LIMIT {READINGS_AT_ONCE} \
            RETURN [e._key, UNIQUE(REMOVE_VALUE(UNION([e._to, e.next], NOT_NULL(e.old, [])), null))]"
-    );
+        )
+    };
     let mut quiet_all = true;
+    let mut failures = Failures::default();
     for with_names in [false, true] {
         let mut after = String::new();
         loop {
             if budget.is_some_and(|budget| start.elapsed() >= budget) {
-                return Ok(());
+                return failures.end();
             }
             let mut bind = json!({"after": after});
             if let Leaving::Marked(files) = which {
                 bind["files"] = json!(files);
             }
-            let rows = small_rows(pool, &aql, bind, READINGS_AT_ONCE)
+            let mut rows = small_rows(pool, &aql(""), bind.clone(), READINGS_AT_ONCE)
                 .await
                 .map_err(read_error)?;
             if rows.is_empty() {
                 if after.is_empty() {
-                    out.finished = quiet_all;
-                    return Ok(());
+                    out.finished = quiet_all && failures.first.is_none();
+                    return failures.end();
                 }
                 break;
             }
+            after = rows
+                .last()
+                .and_then(|row| row[0].as_str())
+                .unwrap_or_default()
+                .into();
             // One group at a time, so that a read waits for one at most.
             let lock = match (held, files) {
                 // No folder, so no read can run.
@@ -390,17 +453,30 @@ pub async fn take_out(
                 }
             };
             let quiet = held.is_some() || files.is_none() || lock.is_some();
-            if !quiet && matches!(which, Leaving::Unrecorded) {
-                return Ok(());
+            if matches!(which, Leaving::Unrecorded) {
+                if !quiet {
+                    return failures.end();
+                }
+                // Before this had the lock, a file can have come back and a read can have
+                // recorded it.
+                if lock.is_some() {
+                    bind["again"] = rows.iter().map(|row| row[0].clone()).collect();
+                    let again = aql(" AND e._key IN @again");
+                    rows = small_rows(pool, &again, bind, READINGS_AT_ONCE)
+                        .await
+                        .map_err(read_error)?;
+                }
             }
             // Also in the second round: a read that ran since can have stored it again.
             let mut removed: Vec<(String, Vec<String>)> = Vec::new();
             for row in &rows {
                 let file = row[0].as_str().unwrap_or_default();
-                after = file.into();
-                let (gone, taken) = purge_all(pool, file, &row[1], out).await?;
+                let failed = failures.count;
+                let (gone, taken) = purge_all(pool, file, &row[1], out, &mut failures).await?;
                 out.readings += u64::from(taken);
-                removed.push((file.into(), gone));
+                if failures.count == failed {
+                    removed.push((file.into(), gone));
+                }
             }
             if with_names {
                 quiet_all &= quiet;
@@ -412,16 +488,16 @@ pub async fn take_out(
                     let aql = format!(
                         "FOR k IN @keys REMOVE k IN {READING} OPTIONS {{ignoreErrors: true}}"
                     );
-                    statement(pool, &aql, json!({"keys": done}))
-                        .await
-                        .map_err(read_error)?;
+                    if let Err(error) = statement(pool, &aql, json!({"keys": done})).await {
+                        failures.note(read_error(error))?;
+                    }
                 }
             }
             drop(lock);
         }
     }
-    out.finished = quiet_all;
-    Ok(())
+    out.finished = quiet_all && failures.first.is_none();
+    failures.end()
 }
 
 /// Purge all readings of one file, whatever ends at them. It gives the ids that no row
@@ -431,18 +507,23 @@ async fn purge_all(
     file: &str,
     ids: &Value,
     out: &mut TakenOut,
+    failures: &mut Failures,
 ) -> Result<(Vec<String>, bool), HandlerError> {
     let (mut gone, mut taken) = (Vec::new(), false);
     for id in ids.as_array().into_iter().flatten() {
         let Some(id) = id.as_str() else { continue };
-        match purge_reading(pool, file, id, true).await? {
-            Purged::Removed(links) => {
+        match purge_reading(pool, file, id, true).await {
+            Ok(Purged::Removed(links)) => {
                 out.links_cut += links;
                 taken = true;
             }
             // Perhaps a try before this one removed it, and stopped then.
-            Purged::Absent => {}
-            Purged::NotOurs | Purged::Linked(_) => continue,
+            Ok(Purged::Absent) => {}
+            Ok(Purged::NotOurs | Purged::Linked(_)) => continue,
+            Err(error) => {
+                failures.note(error)?;
+                continue;
+            }
         }
         gone.push(id.to_owned());
     }
@@ -500,6 +581,112 @@ mod tests {
             assert_eq!(purged, Purged::NotOurs, "{id}");
         }
         assert!(mock.events.try_recv().is_err());
+    }
+
+    fn page_of(rows: Value) -> Reply {
+        Reply::page(json!({"result": rows, "hasMore": false}))
+    }
+
+    /// The database's answer to a statement about one file, or to every statement.
+    fn fails(status: u16, number: u32) -> Reply {
+        Reply {
+            status,
+            body: json!({"error": true, "code": status, "errorNum": number,
+                "errorMessage": "no"}),
+            gate: None,
+        }
+    }
+
+    async fn sent(mock: &mut Mock, count: usize) -> Vec<Value> {
+        let mut sent = Vec::new();
+        for _ in 0..count {
+            sent.push(mock.event("POST cursor").await);
+        }
+        assert!(mock.events.try_recv().is_err(), "one more was sent");
+        sent
+    }
+
+    #[tokio::test]
+    async fn a_file_that_fails_keeps_no_other_from_its_removal() {
+        let [bad, good] = ["0a", "0b"].map(|part| part.repeat(16));
+        let id = |file: &str| format!("documents/{file}");
+        let edges = || page_of(json!([[bad, [id(&bad)]], [good, [id(&good)]]]));
+        let none = || page_of(json!([null]));
+
+        // The old readings: the second file is done, and the first one is told at the end.
+        let mut mock = Mock::new(vec![edges(), fails(500, 32), none(), none()]).await;
+        let told = purge_old(&mock.pool, None, &mut Tried::default()).await;
+        assert!(told.is_err());
+        let last = sent(&mut mock, 4).await.pop().unwrap();
+        assert_eq!(last["bindVars"], json!({"key": good, "gone": [id(&good)]}));
+
+        // Those that the settings took back, in both rounds.
+        let round = || [edges(), fails(500, 32), none()];
+        let mut answers: Vec<Reply> = round().into_iter().collect();
+        answers.push(page_of(json!([])));
+        answers.extend(round());
+        answers.extend([none(), page_of(json!([]))]);
+        let mut mock = Mock::new(answers).await;
+        let mut out = TakenOut::default();
+        let (all, mut tried) = (Leaving::AllMarked, Tried::default());
+        let told = take_out(&mock.pool, None, None, all, None, &mut out, &mut tried);
+        assert!(told.await.is_err() && !out.finished);
+        // Its edge stays for the next try.
+        assert_eq!(
+            sent(&mut mock, 9).await[7]["bindVars"],
+            json!({"keys": [good]})
+        );
+
+        // A database that is away says it of each file. The spare answers let a pass that
+        // goes on be seen.
+        for reply in [fails(503, 0), fails(401, 11), fails(404, 1228)] {
+            let mut mock = Mock::new(vec![edges(), reply, none(), none()]).await;
+            let told = purge_old(&mock.pool, None, &mut Tried::default()).await;
+            assert!(told.is_err());
+            sent(&mut mock, 2).await;
+        }
+    }
+
+    /// The file came back and a read recorded it, before this had the lock.
+    #[tokio::test]
+    async fn an_edge_is_looked_at_again_under_the_lock() {
+        use crate::home::files::FileLimits;
+        let dir = tempfile::tempdir().unwrap();
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(dir.path(), private).unwrap();
+        let limits = FileLimits {
+            max_file: 1_000,
+            max_user: 1 << 20,
+            reserve: 0,
+        };
+        let files = UserFiles::for_database(dir.path(), "fixture", limits).unwrap();
+        let file = "0a".repeat(16);
+        let edge = page_of(json!([[file, [format!("documents/{file}")]]]));
+        let none = || page_of(json!([]));
+        let mut mock = Mock::new(vec![edge, none(), none(), none()]).await;
+        let mut out = TakenOut::default();
+        let lost = Leaving::Unrecorded;
+        let mut tried = Tried::default();
+        take_out(
+            &mock.pool,
+            Some(&files),
+            None,
+            lost,
+            None,
+            &mut out,
+            &mut tried,
+        )
+        .await
+        .unwrap();
+        assert_eq!((out.readings, out.finished), (0, true));
+        let sent = sent(&mut mock, 4).await;
+        assert_eq!(sent[1]["bindVars"], json!({"after": "", "again": [file]}));
+        assert!(
+            sent[1]["query"]
+                .as_str()
+                .unwrap()
+                .contains("e.hash == null")
+        );
     }
 
     /// A row that another ingest stored is left alone, whatever its key.
