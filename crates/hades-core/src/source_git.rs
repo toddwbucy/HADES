@@ -11,7 +11,8 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::Arc,
+    sync::{Arc, OnceLock},
+    time::SystemTime,
 };
 use tokio::sync::Mutex;
 
@@ -24,6 +25,11 @@ pub enum Error {
     },
     #[error("git executable not found on PATH")]
     MissingGit,
+    #[error(
+        "source Git state needs Git 2.31 or later: this git ignores GIT_CONFIG_COUNT, \
+         so a repository's own settings would apply"
+    )]
+    OldGit,
     #[error("cannot inspect source Git {0}")]
     Git(&'static str),
     #[error("source Git {0} is not valid UTF-8")]
@@ -259,6 +265,41 @@ fn git(
     })
 }
 
+/// Refuse a git that does not take settings from the environment, because
+/// every override above would be ignored without a word.
+///
+/// It is asked, not judged by its version. Only success is remembered, so a
+/// failure with another cause is tried again.
+fn require_environment_config(directory: &Path) -> Result<()> {
+    static HONORED: OnceLock<()> = OnceLock::new();
+    if HONORED.get().is_some() {
+        return Ok(());
+    }
+    // A repository's config cannot guess the value.
+    let expected = format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos())
+    );
+    let answer = git(
+        directory,
+        &["config", "--get", "hades.probe"],
+        None,
+        &[("hades.probe".to_owned(), expected.clone())],
+    )?;
+    // Status 1 means that the key is not set.
+    match answer.status.code() {
+        Some(0) if answer.stdout.trim_ascii_end() == expected.as_bytes() => {
+            let _ = HONORED.set(());
+            Ok(())
+        }
+        Some(0 | 1) => Err(Error::OldGit),
+        _ => Err(Error::Git("config")),
+    }
+}
+
 /// The repository and every submodule `git status` would enter.
 fn work_trees(repository: &Path) -> Result<Vec<PathBuf>> {
     let mut trees = vec![repository.to_owned()];
@@ -294,16 +335,30 @@ fn work_trees(repository: &Path) -> Result<Vec<PathBuf>> {
     Ok(trees)
 }
 
+/// The `lfs.*` settings that a repository may have without steering what
+/// git-lfs writes or runs. `git lfs install --local` and a clone write them.
+/// Any other key counts as steering, such as `lfs.storage`, `lfs.extension.*`
+/// and `lfs.customtransfer.*`.
+fn is_harmless_lfs_key(key: &str) -> bool {
+    matches!(
+        key,
+        "lfs.repositoryformatversion" | "lfs.url" | "lfs.pushurl" | "lfs.locksverify"
+    ) || (!key.starts_with("lfs.extension.")
+        && !key.starts_with("lfs.customtransfer.")
+        && (key.ends_with(".access") || key.ends_with(".locksverify")))
+}
+
 /// Overrides for the filters that the repository's own config defines.
 ///
 /// A filter from the operator's system or global config stays as it is, so a
 /// tree that uses one (git-lfs, say) reads as before. Where the repository
 /// redefines a filter, the operator's definition is restored, and a filter only
-/// the repository defines is switched off.
+/// the repository defines is switched off. git-lfs also reads the repository's
+/// `lfs.*` settings, so one outside the harmless ones switches its filter off.
 fn filter_overrides(repository: &Path) -> Result<Vec<(String, String)>> {
     let mut operators = HashMap::new();
     let mut redefined: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut lfs_extension = false;
+    let mut lfs_settings = false;
     for tree in work_trees(repository)? {
         let listed = git(
             &tree,
@@ -312,7 +367,7 @@ fn filter_overrides(repository: &Path) -> Result<Vec<(String, String)>> {
                 "--show-scope",
                 "-z",
                 "--get-regexp",
-                r"^(filter\.|lfs\.extension\.)",
+                r"^(filter|lfs)\.",
             ],
             None,
             &[],
@@ -338,14 +393,13 @@ fn filter_overrides(repository: &Path) -> Result<Vec<(String, String)>> {
                 } else {
                     operators.insert(key.to_owned(), value.to_owned());
                 }
-            } else if own {
-                lfs_extension = true;
+            } else if own && key.starts_with("lfs.") && !is_harmless_lfs_key(key) {
+                lfs_settings = true;
             }
         }
     }
-    // git-lfs runs the extensions its config names, so a repository that adds
-    // one gets no lfs filter at all.
-    if lfs_extension {
+    // No lfs filter at all for a repository that steers git-lfs.
+    if lfs_settings {
         redefined
             .entry("lfs".to_owned())
             .or_default()
@@ -354,7 +408,7 @@ fn filter_overrides(repository: &Path) -> Result<Vec<(String, String)>> {
     let mut overrides = Vec::new();
     for (name, variables) in redefined {
         let trusted = |variable: &str| {
-            if lfs_extension && name == "lfs" {
+            if lfs_settings && name == "lfs" {
                 return None;
             }
             operators.get(&format!("filter.{name}.{variable}")).cloned()
@@ -412,6 +466,7 @@ fn locate(input: &Path) -> Result<Location> {
     })
 }
 fn observe(repository: &Path, checkpoint: Option<&Path>) -> Result<SourceGit> {
+    require_environment_config(repository)?;
     let head = git(repository, &["rev-parse", "--verify", "HEAD"], None, &[])?;
     let commit = if head.status.success() {
         Some(
@@ -783,18 +838,31 @@ mod tests {
         );
         age(&root.join("a.txt"));
 
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "source_git::tests::the_operators_filters_still_apply",
-                "--nocapture",
-            ])
-            .env(CHILD, root)
-            .env("GIT_CONFIG_GLOBAL", &global)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
+        // From the global file, then from the environment alone.
+        let from_file = [
+            ("GIT_CONFIG_GLOBAL", global.to_str().unwrap()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ];
+        let from_environment = [
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "filter.upper.clean"),
+            ("GIT_CONFIG_VALUE_0", "tr a-z A-Z"),
+        ];
+        for environment in [&from_file[..], &from_environment[..]] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "source_git::tests::the_operators_filters_still_apply",
+                    "--nocapture",
+                ])
+                .env(CHILD, root)
+                .envs(environment.iter().copied())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
         assert!(!marker.exists(), "the repository's config ran a program");
     }
 
@@ -835,5 +903,122 @@ mod tests {
         // The state cannot be read, and reading it must not fetch.
         assert!(resolve(root).is_err());
         assert!(!marker.exists(), "the repository's transport ran");
+    }
+
+    /// Git before 2.31 ignores settings passed in the environment, so the
+    /// repository's own settings would apply.
+    #[test]
+    fn a_git_that_ignores_the_overrides_is_refused() {
+        const CHILD: &str = "HADES_GIT_OLD_TEST_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let error = resolve(Path::new(&root)).unwrap_err().to_string();
+            assert!(error.contains("2.31"), "{error}");
+            return;
+        }
+        let tools = tempfile::tempdir().unwrap();
+        let marker = tools.path().join("marker");
+        let run = tools.path().join("run");
+        script(&run, &format!("echo ran >> '{}'\ncat", marker.display()));
+        let path = std::env::var_os("PATH").unwrap();
+        let real = std::env::split_paths(&path)
+            .map(|dir| dir.join("git"))
+            .find(|git| git.is_file())
+            .unwrap();
+        script(
+            &tools.path().join("git"),
+            &format!("unset GIT_CONFIG_COUNT\nexec '{}' \"$@\"", real.display()),
+        );
+
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path();
+        fixture_git(root, &["init", "-q"]);
+        std::fs::write(root.join(".gitattributes"), "a.txt filter=own\n").unwrap();
+        std::fs::write(root.join("a.txt"), "content\n").unwrap();
+        fixture_git(root, &["add", "."]);
+        fixture_git(root, &["commit", "-qm", "fixture"]);
+        fixture_git(root, &["config", "filter.own.clean", run.to_str().unwrap()]);
+        // A repository cannot answer the check for git.
+        fixture_git(root, &["config", "hades.probe", "1"]);
+        age(&root.join("a.txt"));
+
+        let mut wrapped = vec![tools.path().to_owned()];
+        wrapped.extend(std::env::split_paths(&path));
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "source_git::tests::a_git_that_ignores_the_overrides_is_refused",
+                "--nocapture",
+            ])
+            .env(CHILD, root)
+            .env("PATH", std::env::join_paths(wrapped).unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(!marker.exists(), "the repository's config ran a program");
+    }
+
+    /// git-lfs reads the repository's `lfs.*` settings, some of which say
+    /// where it writes or what it runs.
+    #[test]
+    fn a_repositorys_lfs_settings_switch_the_lfs_filter_off() {
+        const CHILD: &str = "HADES_GIT_LFS_TEST_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            resolve(Path::new(&root)).unwrap();
+            return;
+        }
+        let tools = tempfile::tempdir().unwrap();
+        let marker = tools.path().join("marker");
+        // Stands in for the operator's git-lfs.
+        let lfs = tools.path().join("lfs");
+        script(&lfs, &format!("echo ran >> '{}'\ncat", marker.display()));
+        let global = tools.path().join("gitconfig");
+        std::fs::write(
+            &global,
+            format!("[filter \"lfs\"]\n\tclean = {}\n", lfs.display()),
+        )
+        .unwrap();
+
+        let harmless: [(&str, &str); 3] = [
+            ("lfs.repositoryformatversion", "0"),
+            ("lfs.https://example.invalid/r.git/info/lfs.access", "basic"),
+            ("lfs.url", "https://example.invalid/r.git"),
+        ];
+        let unsafe_keys = [
+            ("lfs.storage", "elsewhere"),
+            ("lfs.extension.x.clean", "tool"),
+            ("lfs.customtransfer.x.path", "tool"),
+            ("lfs.anythingelse", "1"),
+        ];
+        let cases = harmless
+            .iter()
+            .map(|c| (*c, true))
+            .chain(unsafe_keys.iter().map(|c| (*c, false)));
+        for ((key, value), runs) in cases {
+            let tree = tempfile::tempdir().unwrap();
+            let root = tree.path();
+            fixture_git(root, &["init", "-q"]);
+            std::fs::write(root.join(".gitattributes"), "a.txt filter=lfs\n").unwrap();
+            std::fs::write(root.join("a.txt"), "content\n").unwrap();
+            fixture_git(root, &["add", "."]);
+            fixture_git(root, &["commit", "-qm", "fixture"]);
+            fixture_git(root, &["config", key, value]);
+            age(&root.join("a.txt"));
+            let _ = std::fs::remove_file(&marker);
+
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "source_git::tests::a_repositorys_lfs_settings_switch_the_lfs_filter_off",
+                    "--nocapture",
+                ])
+                .env(CHILD, root)
+                .env("GIT_CONFIG_GLOBAL", &global)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(marker.exists(), runs, "{key}");
+        }
     }
 }

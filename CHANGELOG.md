@@ -499,6 +499,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   another flag may show more diagnostics or fewer symbols. Reading a tree's Git
   state ignores the programs its own Git config names. A filter that only the
   repository's config defines is off, so files that need it can read as dirty.
+  This needs Git 2.31 or later, and an older Git is refused. A source file can
+  still make libclang leave empty `.pcm` files in the temporary folder.
 
 - `scripts/verify_workspace_backup.py` gives the HADES CLI a random password on each
   run in place of a fixed one. The private server it starts checks no password, so
