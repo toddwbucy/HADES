@@ -50,13 +50,15 @@ pub fn document_key(conversation: &str, part: &str) -> String {
     format!("cv_{conversation}_{part}")
 }
 
-/// Remove the links from parts to files whose rows leave the map.
+/// Remove the links from parts to files whose rows leave the map. A file whose row is
+/// present, which it can be again since it was found gone, keeps its links.
 pub(crate) async fn cut_file_links(db: &ArangoPool, files: &[&str]) -> Result<(), ArangoError> {
     if files.is_empty() {
         return Ok(());
     }
     let aql = format!(
-        "FOR k IN @files FOR e IN {PART_FILES} FILTER e._to == CONCAT(\"{FILES}/\", k) \
+        "FOR k IN @files FILTER DOCUMENT(CONCAT(\"{FILES}/\", k)).present != true \
+           FOR e IN {PART_FILES} FILTER e._to == CONCAT(\"{FILES}/\", k) \
            REMOVE e IN {PART_FILES}"
     );
     statement(db, &aql, json!({"files": files})).await?;

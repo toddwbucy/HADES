@@ -575,6 +575,57 @@ async fn a_map_without_conversations_takes_a_private_file_off() {
     .await;
 }
 
+/// A gone file whose reading stayed keeps its row and the links to it, until the person
+/// forgets the reading. Then the row goes, and no edge may lead to where it was (g16).
+#[tokio::test]
+async fn home_forget_of_a_gone_file_takes_its_conversation_links() {
+    with_talk("talk_gone_read", |talk| async move {
+        let sent = body("First.", json!([link(10), link(11)]), json!([]));
+        talk.put(ONE, "t0001", &sent).await;
+        // A reading of file 10, as the reader of the map leaves it.
+        let document = json!({"_key": key(10), "source": "home_map", "full_text": "Read."});
+        crud::insert_documents(&talk.pool, "documents", &[document], false)
+            .await
+            .unwrap();
+        let reading = json!({"_key": key(10), "_from": format!("home_files/{}", key(10)),
+            "_to": format!("documents/{}", key(10))});
+        crud::insert_documents(&talk.pool, "home_reading_edges", &[reading], false)
+            .await
+            .unwrap();
+        apply(&talk.pool, 1, json!([{"op": "gone", "key": key(10)}])).await;
+        assert_eq!(of("conversation_file_edges", &talk.everything().await), 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let limits = FileLimits {
+            max_file: 1_000,
+            max_user: 1 << 20,
+            reserve: 0,
+        };
+        let files = UserFiles::for_database(dir.path(), talk.pool.database(), limits).unwrap();
+        let params = home::model::ForgetParams {
+            files: Some(files),
+            ..Default::default()
+        };
+        let told = home::forget(&talk.pool, params).await.unwrap();
+        assert_eq!(told["removed"], 1, "{told}");
+        assert!(talk.get(&format!("home_files/{}", key(10))).await.is_null());
+        let rows = talk.everything().await;
+        // The link to the other file and the part itself stay.
+        assert_eq!(of("conversation_file_edges", &rows), 1);
+        assert!(
+            rows.values()
+                .all(|row| row["_to"] != format!("home_files/{}", key(10)))
+        );
+        assert_eq!(talk.holding("First.").await.len(), 2);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_home_read_and_home_forget_leave_conversations_alone() {
     with_talk("talk_home", |talk| async move {

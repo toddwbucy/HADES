@@ -23,8 +23,8 @@ use super::{
     CONTAINS, FILES, FOLDERS, MAX_NAME_BYTES, READING, ROOT_KEY, database_error, in_transaction,
 };
 use crate::conversations;
-use crate::db::ArangoPool;
 use crate::db::query::{self, FoldLimits};
+use crate::db::{ArangoPool, crud};
 use crate::dispatch::HandlerError;
 use crate::ingest_jobs::records;
 
@@ -130,9 +130,6 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
             // The edge is all that knows the old names, so it stays until they are out.
             let out_of_graph = [(one.key.clone(), out_of_graph)];
             if names_left(pool, &out_of_graph, &mut tried).await.is_empty() {
-                if one.why == "gone" {
-                    no_talk_links(pool, &one.key).await?;
-                }
                 let_go(pool, &one.key).await?;
             } else {
                 only_names(pool, &one.key).await?;
@@ -161,17 +158,6 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
         reply["names_left"] = json!(true);
     }
     Ok(reply)
-}
-
-/// Take the links of conversations off a file whose row goes (g16). The parts stay. A
-/// database that is older than conversations has none.
-async fn no_talk_links(pool: &ArangoPool, file: &str) -> Result<(), HandlerError> {
-    match conversations::cut_file_links(pool, &[file]).await {
-        Err(error) if !conversations::has_no_collection(&error) => {
-            Err(database_error(error, "forgetting a file of the home map"))
-        }
-        _ => Ok(()),
-    }
 }
 
 /// Say on the edge of a file whose reading is out that no text is there. It keeps the ids
@@ -322,10 +308,20 @@ fn why_loose(
 /// A gone one leaves the map, and so do the gone folders that held nothing else: a name
 /// that leads to nothing is only a name.
 async fn let_go(pool: &ArangoPool, file: &str) -> Result<(), HandlerError> {
+    // A database that is older than conversations has no links of theirs, and a
+    // transaction cannot lock a collection that is not there.
+    let collections = crud::list_collections(pool, true)
+        .await
+        .map_err(|error| database_error(error, "looking for the links of conversations"))?;
+    let talk = collections
+        .iter()
+        .any(|one| one.name == conversations::PART_FILES);
+    let mut written = vec![FOLDERS, FILES, CONTAINS, READING];
+    written.extend(talk.then_some(conversations::PART_FILES));
     let file = file.to_owned();
     in_transaction(
         pool,
-        &[FOLDERS, FILES, CONTAINS, READING],
+        &written,
         &[],
         "forgetting a file of the home map",
         move |db| async move {
@@ -333,6 +329,11 @@ async fn let_go(pool: &ArangoPool, file: &str) -> Result<(), HandlerError> {
             let edge = format!("REMOVE @key IN {READING} OPTIONS {{ignoreErrors: true}}");
             statement(&db, &edge, key.clone()).await?;
             statement(&db, &no_text(), key.clone()).await?;
+            // Under the lock that `conversation.put` takes too, so that no link can be
+            // made between this cut and the removal of the row (g16). The parts stay.
+            if talk {
+                conversations::cut_file_links(&db, &[&file]).await?;
+            }
             let remove = |rows: &str, more: &str| {
                 format!(
                     "FOR d IN {rows} FILTER d._key == @key AND d.present != true {more} \
@@ -447,6 +448,45 @@ mod tests {
             matches!(error, HandlerError::InvalidParameter { .. }),
             "{error}"
         );
+    }
+
+    /// A put of a conversation that runs between a cut outside the transaction and the
+    /// removal of the row would leave a link to a row that is gone (g16).
+    #[tokio::test]
+    async fn the_links_of_conversations_are_cut_in_the_transaction_that_removes_the_row() {
+        let older = [FILES, READING];
+        let newer = [FILES, READING, conversations::PART_FILES];
+        for there in [&older[..], &newer[..]] {
+            let talk = there.contains(&conversations::PART_FILES);
+            let listed: Vec<Value> = (there.iter())
+                .map(|name| json!({"name": name, "type": 3}))
+                .collect();
+            // The edge, the state, the cut where there is one, and no row to remove.
+            let statements = 3 + usize::from(talk);
+            let mut replies = vec![
+                Reply::page(json!({"result": listed})),
+                Reply::page(json!({"result": {"id": "123"}})),
+            ];
+            replies.extend((0..statements).map(|_| page_of(json!([]))));
+            replies.push(Reply::page(json!({"result": {"status": "committed"}})));
+            let mut mock = Mock::new(replies).await;
+            let_go(&mock.pool, &"0a".repeat(16)).await.unwrap();
+
+            mock.event("GET collection").await;
+            let begun = mock.event("POST transaction/begin").await;
+            let locked = begun["collections"]["exclusive"].as_array().unwrap();
+            assert_eq!(locked.contains(&json!(conversations::PART_FILES)), talk);
+            let mut sent = Vec::new();
+            for _ in 0..statements {
+                let statement = mock.event("POST cursor").await;
+                sent.push(statement["query"].as_str().unwrap().to_owned());
+            }
+            let cuts = sent
+                .iter()
+                .filter(|aql| aql.contains(conversations::PART_FILES));
+            assert_eq!(cuts.count(), usize::from(talk), "{sent:?}");
+            mock.event("PUT transaction/123").await;
+        }
     }
 
     /// The person chose the file again after the page was read.
