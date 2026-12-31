@@ -1,6 +1,6 @@
 # Design: conversations from a claude.ai export (g16)
 
-Status: draft for the owner. Step s67. It adds a second source to the [conversations design](2026-12-29-g16-conversations-design.md) (s63, built in s64). What is not named here stays as it is there.
+Status: draft for the owner. Step s67. The question of section 2 is decided. It adds a second source to the [conversations design](2026-12-29-g16-conversations-design.md) (s63, built in s64). What is not named here stays as it is there.
 
 ## Why
 
@@ -33,9 +33,16 @@ The format is not a promise. As in s63, unknown kinds are counted and left out, 
 
 ### 2. Which conversations go in
 
-In Claude Code, a private folder keeps a conversation out. Here there is no folder, and a personal conversation looks like any other. So the person decides on conversations and not on folders.
+The owner decided on 2026-12-31: **all go in, but those that the person takes off.** In Claude Code, a private folder keeps a conversation out. Here there is no folder, so the person takes off conversations.
 
-The first command writes a list on the person's own computer, one line for each conversation: a mark, the date, the size, the title and the id. The person sets the marks in an editor, or many at once by a word in the title or by a range of dates. Only a conversation marked `yes` is sent. A new one in a later export starts as `new` and is not sent until it is marked. Changing `yes` to `no` removes the conversation with the next run.
+- `--list` writes a list on the person's own computer, one line for each conversation: a mark, the date, the size, the title and the id. Each line starts with the mark `yes`. The person changes a mark to `no` in an editor, or many at once by a word in the title or by a range of dates.
+- **The first run sends nothing without a list.** It writes the list, says so and stops. So there is one chance to take conversations off before anything leaves the computer.
+- A new conversation in a later export goes in by itself. The run names the count and the titles of the new ones, and `--dry-run` shows them before.
+- Changing `yes` to `no` removes the conversation with the next run. It stays out until `--again <id>`, also when the list is lost.
+- A rule stays for later exports: `no` for a word in the title also holds for new conversations with that word.
+- A damaged line, or two marks for one id, stops the run by line number. An unclear mark never counts as `yes`.
+
+A personal conversation that the person misses goes in too. The guide says this first, and says how `forget` takes it out.
 
 The list holds titles, so it stays beside the state file with the same rights and is never sent.
 
@@ -58,7 +65,7 @@ No new collection. A conversation has `source: claude_ai`. The parts, the search
 ```bash
 hades-viewer conversations --export <folder> --list      # write or update the list
 hades-viewer conversations --export <folder> --dry-run   # what would be sent
-hades-viewer conversations --export <folder>             # send what is marked yes
+hades-viewer conversations --export <folder>             # send all that is not marked no
 ```
 
 The folder is the unpacked export. The reader takes one conversation at a time into memory, and not the whole file. The export itself is never sent. The guide says to keep it in a private folder and to list that folder as `private` in the settings, so that the map does not carry it.
@@ -73,18 +80,15 @@ The folder is the unpacked export. The reader takes one conversation at a time i
 
 - A planted password in a message, a title and an attachment name is in no collection, log or state file.
 - A second run over the same export sends nothing.
-- A conversation marked `no`, or not marked, is not sent. One that changes to `no` leaves no row, chunk, vector or edge.
+- The first run without a list sends nothing. A conversation marked `no`, or named by a `no` rule, is not sent. One that changes to `no` leaves no row, chunk, vector or edge, and a lost list does not bring it back.
 - A left branch is not found by a search. A new branch replaces the parts behind it.
 - An export of 500 MB is read with less than 500 MB of memory.
 - Tool output, inner notes and added prompts of a made-up export are in no collection.
 - The runs over Claude Code sessions send nothing new because of this step.
 
-## Decision for the owner
+## Decided by the owner
 
-**How do conversations get in?** Section 2 is written for the first answer.
-
-1. **Only those that you mark.** Nothing personal goes in by accident. You mark the first list once, by words and dates. I recommend this one: it is your rule for files, "map everything, ingest by choice".
-2. **All, but those that you take off.** Less work, and new ones go in by themselves. A personal conversation that you miss goes in too.
+"All, but those that I take off" was picked on 2026-12-31. The other option was to send only marked conversations, which I had recommended. It asks for more work with each export.
 
 ## Not verified
 
