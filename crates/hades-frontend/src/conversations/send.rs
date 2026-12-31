@@ -512,7 +512,7 @@ impl<B: TalkBackend> Run<'_, B> {
             ));
         }
         self.mark_folders(&clean);
-        self.mark_parts(&built, no_map.is_none());
+        self.mark_parts(&built);
         let unknown = stored.values().filter(|names| !names.is_empty()).count();
         let swept = self.sweep(&built, stored).await;
         self.save_and_take_out(&mut failed).await?;
@@ -651,10 +651,9 @@ impl<B: TalkBackend> Run<'_, B> {
     }
 
     /// Mark the stored parts that are not made any more, or that can hold what the
-    /// settings take out since. Without the map each link is missing, so a part that
-    /// differs says little: then only the ones that something was taken out of are
-    /// marked, and nothing is noted, so that the next run finds the rest.
-    fn mark_parts(&mut self, built: &Built, has_map: bool) {
+    /// settings take out since. Without the map each link is missing, so there a part can
+    /// go that differs by its links alone. The next run sends it again.
+    fn mark_parts(&mut self, built: &Built) {
         for (session, parts) in &built.talks {
             let key = conversation_key(&session.id);
             if !self.state.conversations.contains_key(&key)
@@ -668,11 +667,9 @@ impl<B: TalkBackend> Run<'_, B> {
             // become private when the file is gone.
             known.cwd.extend(session.cwds.iter().cloned());
             known.last = last_of(session);
-            if has_map {
-                known
-                    .cuts
-                    .extend(parts.iter().flat_map(|part| part.cuts.clone()));
-            }
+            known
+                .cuts
+                .extend(parts.iter().flat_map(|part| part.cuts.clone()));
             let made: BTreeMap<&str, &Part> =
                 parts.iter().map(|part| (&*part.part, part)).collect();
             // A text that shrinks moves what is behind it into earlier parts. So of what
@@ -686,7 +683,6 @@ impl<B: TalkBackend> Run<'_, B> {
                 match made.get(name.as_str()) {
                     // Made anew by the settings of now, and the same as what is stored.
                     Some(part) if part.sha256 == held.sha256 => held.goes = false,
-                    Some(part) if !has_map => held.goes |= part.newly_cut,
                     Some(_) => {
                         let mut from = cut_from.iter().flatten();
                         held.goes |=
@@ -2752,7 +2748,8 @@ mod tests {
         });
         assert_eq!(home.run().await.sent.parts, 1);
 
-        // A part whose text is the same differs without the map by its links alone.
+        // Without the map a part differs by its links. It goes too when it stands behind
+        // a new cut, and otherwise it stays.
         home.row("f0", "root", "demo", "folder");
         home.row("k1", "f0", "a.md", "file");
         let long = "word ".repeat(LONG / 5);
@@ -2769,10 +2766,44 @@ mod tests {
         home.backend.told();
         let now = settings_of(&serde_yaml_of(&home.settings));
         home.run_as(Asked::default(), now).await.0.unwrap_err();
-        assert_eq!(home.backend.told(), ["-t0001"]);
+        assert_eq!(home.backend.told(), ["-t0001,t0002"]);
         *home.backend.on.borrow_mut() = None;
         home.run().await;
         assert_eq!(home.backend.parts(THREE), 2);
+    }
+
+    /// The map cannot be read in the run that takes the value out, and the setting is gone
+    /// after it. The text gets shorter, so the second value moves into the first part, and the
+    /// part that is stored with it has nothing to take out any more.
+    #[tokio::test(start_paused = true)]
+    async fn what_was_taken_out_without_a_map_stays_out() {
+        let mut home = Home::new();
+        let long = "word ".repeat(LONG / 5);
+        let one = "planted-value-1-".repeat(6);
+        let first = format!("{one} ").repeat(LONG / 97);
+        let said = [
+            (1, "user", "demo", &*first),
+            (2, "user", "demo", "And planted-value-2"),
+            (3, "assistant", "demo", &*long),
+            (4, "user", "demo", "Behind it"),
+        ];
+        home.session(ONE, &said);
+        home.run().await;
+        assert_eq!(home.backend.parts(ONE), 3);
+        assert!(home.backend.text(ONE, "t0002").contains("planted-value-2"));
+        home.name_secrets(&format!("A={one}\nB=planted-value-2\n"));
+        home.backend
+            .fails(|tool, _| (tool == "map").then(|| error("SERVICE_ERROR")));
+        let now = settings_of(&serde_yaml_of(&home.settings));
+        home.run_as(Asked::default(), now).await.0.unwrap_err();
+        let held = json!(home.backend.held.borrow().values().collect::<Vec<_>>());
+        assert!(!held.to_string().contains("planted"), "{held}");
+        *home.backend.on.borrow_mut() = None;
+        home.settings.secrets.clear();
+        home.run().await;
+        assert_eq!(home.backend.parts(ONE), 2);
+        let held = json!(home.backend.held.borrow().values().collect::<Vec<_>>());
+        assert!(!held.to_string().contains("planted"), "{held}");
     }
 
     /// Of a private folder, a secret and a file of secrets, in each place of a session.
