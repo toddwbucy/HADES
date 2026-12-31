@@ -177,3 +177,44 @@ test('pairing that is off says why', async () => {
   await page.pass(10);
   assert.equal(page.text('pairing-state'), 'Pairing is off: another hades-viewer already holds the pairing.');
 });
+
+// With two windows, one that nobody touched must not take the view back.
+test('a tool call makes an untouched page post nothing and keeps the reader', async () => {
+  const page = await open();
+  await page.select(); await page.pass(1100);
+  const posts = page.sent('/api/view').length;
+  page.run('workspace.notice("kept")');
+  page.$('reader-body').textContent = 'as the person sees it';
+  page.held.refresh = 1; await page.pass(2000);
+  assert.equal(page.sent('/api/view').length, posts);
+  assert.equal(page.text('reader-body'), 'as the person sees it');
+  assert.equal(page.text('notice'), 'kept');
+  await page.fire('focus'); await page.pass(200);
+  assert.equal(page.sent('/api/view').length, posts + 1, 'the person came back to it');
+  await page.fire('pagehide'); await page.fire('pageshow'); await page.pass(200);
+  assert.equal(page.sent('/api/view').at(-1).body.view.node.id, PAPER.id);
+});
+
+test('a change that a tool call made is shown', async () => {
+  let paper = PAPER;
+  const page = await open({routes:{'/api/node':() => paper}});
+  await page.select(); await page.pass(1100);
+  paper = {...PAPER, attrs:{text:'new words'}};
+  page.held.refresh = 1; await page.pass(1000);
+  assert.match(page.text('inspect-body'), /new words/);
+});
+
+test('a change does not take the text that the person selected', async () => {
+  let paper = PAPER;
+  const page = await open({routes:{'/api/node':() => paper}});
+  await page.select(); await page.pass(1100);
+  page.run('var picked = ""');
+  page.run('getSelection = () => picked ? {rangeCount:1, toString:() => picked, getRangeAt:() => ({commonAncestorContainer:document.getElementById("reader-body")})} : null');
+  page.$('reader-body').textContent = 'as the person sees it';
+  page.run('picked = "person"');
+  paper = {...PAPER, attrs:{text:'new words'}};
+  page.held.refresh = 1; await page.pass(1000);
+  assert.equal(page.text('reader-body'), 'as the person sees it');
+  assert.match(page.text('notice'), /changed/);
+  assert.match(page.text('inspect-body'), /new words/);
+});

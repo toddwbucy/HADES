@@ -79,9 +79,15 @@ pub fn command(args: SetupArgs) -> Result<()> {
         writeln!(out, "{HOOKS_ONLY}")?;
     } else {
         write!(out, "{}", printed(&args)?)?;
-        if !on_path(std::env::var_os("PATH").as_deref()) {
-            eprintln!("{NOT_ON_PATH}");
-        }
+    }
+    warn_off_path(std::env::var_os("PATH").as_deref(), &mut io::stderr())?;
+    Ok(())
+}
+
+/// Hooks that name a program which is not found do nothing, and say nothing.
+fn warn_off_path(path: Option<&OsStr>, err: &mut dyn Write) -> Result<()> {
+    if !on_path(path) {
+        writeln!(err, "{NOT_ON_PATH}")?;
     }
     Ok(())
 }
@@ -1042,6 +1048,21 @@ mod tests {
             let error = printed(&args).unwrap_err().to_string();
             assert!(!error.contains("marker"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_program_that_is_not_on_the_path_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = || {
+            let mut err = Vec::new();
+            warn_off_path(Some(dir.path().as_os_str()), &mut err).unwrap();
+            String::from_utf8(err).unwrap()
+        };
+        assert_eq!(said(), format!("{NOT_ON_PATH}\n"));
+        let program = dir.path().join("hades-viewer");
+        fs::write(&program, "").unwrap();
+        fs::set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(said(), "");
     }
 
     #[test]

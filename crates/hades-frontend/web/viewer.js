@@ -214,14 +214,30 @@ function focusNode(id) {
   selectNode(id);
 }
 
+/// What the reader shows of a node, to tell whether a new answer changes it.
+function shownOf(id) {
+  const a = graph.getNodeAttributes(id);
+  return JSON.stringify([a.label, a.attrs, graph.edges(id).sort()]);
+}
+
+/// Whether the person holds a selection in the reader, which drawing it anew
+/// would take away.
+function selecting() {
+  const selection = window.getSelection();
+  return Boolean(selection?.rangeCount && String(selection) &&
+    document.getElementById("reader").contains(selection.getRangeAt(0).commonAncestorContainer));
+}
+
 /// Ask again for what is open, because an agent may have changed it. The view
-/// does not move, and nothing is opened that was not.
+/// does not move, and nothing is opened that was not. The reader is drawn anew
+/// only for a change, and never under a selection.
 async function refreshSelected() {
   const id = state.selected;
   if (!id || !graph.hasNode(id)) return;
   try {
     const node = await api("/api/node", { id });
     if (!graph.hasNode(id)) return;
+    const before = shownOf(id);
     graph.setNodeAttribute(id, "label", node.label);
     graph.setNodeAttribute(id, "attrs", node.attrs);
     full.add(id);
@@ -232,9 +248,17 @@ async function refreshSelected() {
       if (!graph.hasNode(id)) return;
       mergeDelta(delta, { x: graph.getNodeAttribute(id, "x"), y: graph.getNodeAttribute(id, "y") });
     }
+    if (shownOf(id) === before) return;
     changed();
     // The person may have gone on to something else meanwhile.
-    if (state.selected === id && !state.selectedEdge) selectNode(id, true);
+    if (state.selected !== id || state.selectedEdge) return;
+    if (!selecting()) { selectNode(id, true); return; }
+    // The map and the details follow. The reader keeps the text that the
+    // selection is in, and says why it is behind.
+    graph.forEachNeighbor(id, (n) => state.neighbors.add(n));
+    inspectNode(id);
+    renderer.refresh();
+    window.workspace?.notice("This object changed. Select it again to read the new text.");
   } catch (error) {
     window.workspace?.notice(error.message);
   }

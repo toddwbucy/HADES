@@ -14,6 +14,10 @@
   const FOOT = "A picked session gets the ids and names of what is open here with its next prompt. What was sent stays in that session. A cleared session shows as a new one.";
 
   let waiting = null, sending = false, again = false, closed = false;
+  // What this page posted last. The same view is not posted again unless the
+  // person came back to the page: a window that nobody touched must not take
+  // the view from the one in use.
+  let posted = null;
   let asking = false, asked = false, shown = "", seen = null, behind = false, reading = false;
   const after = [];
 
@@ -33,10 +37,14 @@
   async function send() {
     if (closed) return;
     if (sending) { again = true; return; }
-    sending = true;
-    try { await post("/api/view", {tab:TAB, view:current()}); }
-    catch (_) { /* The next change or focus sends it, and the list says what is wrong. */ }
-    sending = false;
+    const view = current(), text = JSON.stringify(view);
+    if (text !== posted) {
+      sending = true;
+      posted = text;
+      try { await post("/api/view", {tab:TAB, view}); }
+      catch (_) { posted = null; /* The next change sends it, and the list says what is wrong. */ }
+      sending = false;
+    }
     if (again) { again = false; await send(); }
   }
 
@@ -131,8 +139,9 @@
   }
   $("pairing").append(el("p", FOOT, "hint"));
 
-  window.addEventListener?.("focus", viewChanged);
-  window.addEventListener?.("pageshow", () => { closed = false; viewChanged(); });
+  const cameBack = () => { closed = false; posted = null; viewChanged(); };
+  window.addEventListener?.("focus", cameBack);
+  window.addEventListener?.("pageshow", cameBack);
   window.addEventListener?.("pagehide", () => {
     if (!state.db) return;
     closed = true; again = false;
