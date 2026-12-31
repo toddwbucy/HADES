@@ -1082,10 +1082,6 @@ impl<B: TalkBackend> Run<'_, B> {
                 }
                 known.files.insert(path.clone(), changes);
             }
-            // Each part can be stored from here on without an answer that says so, and no
-            // other conversation may take its messages then.
-            let uuids = new.iter().flat_map(|part| &part.uuids);
-            known.uuids.extend(uuids.cloned());
             self.save()?;
             let mut sent = 0;
             let mut went_through = false;
@@ -1147,7 +1143,7 @@ impl<B: TalkBackend> Run<'_, B> {
 
     /// Store one part. The answer says whether it was new to the database. When this
     /// computer is `unsure` whether it is there, it asks first.
-    async fn one(&self, part: &Part, unsure: bool) -> anyhow::Result<Result<bool, Ended>> {
+    async fn one(&mut self, part: &Part, unsure: bool) -> anyhow::Result<Result<bool, Ended>> {
         // Someone can have made a folder private while the run goes on.
         let now = (self.place.now)()?;
         anyhow::ensure!(
@@ -1155,12 +1151,23 @@ impl<B: TalkBackend> Run<'_, B> {
             "the settings file changed while the run went on. Nothing more was sent, and the \
              next run goes by the new settings"
         );
-        if unsure {
-            match self.is_stored(part).await {
-                Ok(true) => return Ok(Ok(false)),
-                Ok(false) => {}
+        let is_there = match unsure {
+            true => match self.is_stored(part).await {
+                Ok(is_there) => is_there,
                 Err(why) => return Ok(Err(why)),
-            }
+            },
+            false => false,
+        };
+        // It can be stored from here on without an answer that says so, and no other
+        // conversation may take its messages then. A part that has no turn claims none.
+        let known = self.state.known(&part.conversation);
+        let before = known.uuids.len();
+        known.uuids.extend(part.uuids.iter().cloned());
+        if is_there {
+            return Ok(Ok(false));
+        }
+        if known.uuids.len() > before {
+            self.save()?;
         }
         let mut whole = asked_of(part);
         whole["body"] = part.body.clone();
@@ -2288,6 +2295,28 @@ mod tests {
         let stored = home.backend.text(TWO, "t0001");
         assert!(stored.contains("Hello"));
         assert!(!stored.contains("Shared"));
+    }
+
+    /// The run ends at the first of two new parts. What the second one holds was sent
+    /// nowhere, so it stays here with a session that is private by then.
+    #[tokio::test]
+    async fn a_part_that_had_no_turn_claims_no_message() {
+        let mut home = Home::new();
+        let long = "Hello ".repeat(3_000);
+        let said = [(2, "user", "demo", &*long), (3, "user", "demo", "Shared")];
+        home.session(TWO, &said);
+        home.backend
+            .fails(|_, call| call["body"].is_object().then(|| error("ACCESS_DENIED")));
+        let (told, ..) = home.run_as(Asked::default(), Settings::default()).await;
+        told.unwrap_err();
+        let claimed = home.state().known(&conversation_key(TWO)).uuids.clone();
+        assert_eq!(claimed.into_iter().collect::<Vec<_>>(), ["uuid-2"]);
+        *home.backend.on.borrow_mut() = None;
+        home.session(THREE, &[said[1], (4, "user", "Secret", "Hide me")]);
+        home.make_private("Secret");
+        home.run().await;
+        assert_eq!(home.backend.parts(TWO), 1);
+        assert!(!home.backend.text(TWO, "t0001").contains("Shared"));
     }
 
     /// Wherever the run ends, the next one leaves the database as it was.
