@@ -876,7 +876,8 @@ fn values_of(path: &Path) -> anyhow::Result<Vec<String>> {
         let decoded: Vec<String> = cores.iter().filter_map(|core| from_percent(core)).collect();
         // A word such as `password` has to stay: the rules behind this one look for it.
         more.retain(|value| !short(value) && !names_a_secret(value.trim_matches([':', '='])));
-        listed.retain(|value| !short(value));
+        // Nor is the name of a secret, which those rules look for too.
+        listed.retain(|value| !short(value) && !has_the_form_of_a_name(value));
         values.extend(cores.into_iter().chain(decoded).chain(listed).chain(more));
     }
     anyhow::ensure!(!values.is_empty(), "it holds no value");
@@ -990,6 +991,18 @@ fn names_a_secret(name: &str) -> bool {
     static HAS: LazyLock<Regex> = pattern!(WORD);
     let letters = |c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '-' | ' ' | '"' | '\'');
     is_announcing(name) || name.chars().all(letters) && HAS.is_match(name)
+}
+
+/// Whether a word has the form of the name of a secret, as `DB_PASSWORD` or `api_token`:
+/// all capitals, or parts joined by `_`, with a secret word at its end.
+fn has_the_form_of_a_name(word: &str) -> bool {
+    static NAME: LazyLock<Regex> = pattern!(concat!(
+        r"^(?:[A-Z0-9_]*(?:PASSWORD|PASSWD|PASSPHRASE|PASSCODE|SECRET|TOKEN|CREDENTIAL|_KEY",
+        r"|APIKEY|PWD|_PSK|_PASS|_AUTH)S?",
+        r"|(?:[A-Za-z0-9]+_)+(?i:password|passwd|passphrase|passcode|secret|token|credential",
+        r"|key|pwd|psk|pass|auth)(?i:s)?)$",
+    ));
+    NAME.is_match(word)
 }
 
 /// A value as it is, as JSON, HTML, a shell and an address write it, in hexadecimal and in
@@ -3159,6 +3172,15 @@ mod tests {
             let (cleaned, _) = cleaner.clean(&format!("I typed {secret} there"));
             assert_eq!(cleaned, format!("I typed {REMOVED} there"), "{line}");
         }
+    }
+
+    /// The name of a secret in a list is no value. Taken out, it would leave the rule
+    /// that looks for what stands behind it with nothing to hold on to.
+    #[test]
+    fn a_name_in_a_list_stays() {
+        let cleaner = knowing("KEYS=[\"DB_PASSWORD\", \"madeupvalue123\"]").unwrap();
+        let (cleaned, _) = cleaner.clean("DB_PASSWORD=Zq8vT3mKp9xW and madeupvalue123");
+        assert_eq!(cleaned, format!("DB_PASSWORD={REMOVED} and {REMOVED}"));
     }
 
     /// A password can hold the signs of a call, and be words.
