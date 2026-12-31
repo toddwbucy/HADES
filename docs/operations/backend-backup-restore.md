@@ -885,6 +885,17 @@ user's database, `hades user list` does that, and `differs` must be empty for th
 user. After "Keep the copy" it names the owner's grant on the damaged database until
 you have closed that one.
 
+**The last step is the owner's.** The backup can hold conversations that the owner took
+out or made private since. Their computer does not notice the restore. So the owner runs
+this once, with their usual options, whichever way you took:
+
+```sh
+hades-viewer conversations --recheck
+```
+
+It removes what must stay away, and sends what is missing
+([After a restore](../frontend-workspace.md#after-a-restore)).
+
 ### Remove a database by hand
 
 This is a root action on ArangoDB's own socket. HADES has no command for it, on
@@ -1123,6 +1134,8 @@ databases could take a name before its restore.
      keep ([What is kept](#what-is-kept)).
 
    Copy out first whatever of these you want to keep.
+10. **Each user runs `hades-viewer conversations --recheck` once,** as at the end of
+    [4.5](#45-swap).
 
 ## 6. The drill
 

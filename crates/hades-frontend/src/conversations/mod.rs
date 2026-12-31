@@ -53,6 +53,10 @@ pub struct ConversationsArgs {
     /// before, whole or in part.
     #[arg(long, value_name = "ID")]
     again: Option<String>,
+    /// Ask the database again about every conversation: after a restore or when it was
+    /// emptied. What must stay away is removed, and what is missing is sent.
+    #[arg(long, conflicts_with = "show")]
+    recheck: bool,
 }
 
 /// What `conversations` does in place of sending.
@@ -115,8 +119,9 @@ impl ConversationsArgs {
     /// task and the task exclude each other.
     fn check(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.task.is_none() || !(self.dry_run || self.show.is_some() || self.again.is_some()),
-            "`conversations forget` takes no --dry-run, --show or --again. Without --yes it \
+            self.task.is_none()
+                || !(self.dry_run || self.show.is_some() || self.again.is_some() || self.recheck),
+            "`conversations forget` takes no --dry-run, --show, --again or --recheck. Without --yes it \
              removes nothing"
         );
         Ok(())
@@ -192,7 +197,10 @@ async fn sent(
         true => None,
         false => Some(StateFile::lock(&folder)?),
     };
-    let mut state = state::read(&folder, client.database())?;
+    let mut state = match args.recheck {
+        true => state::read_in_doubt(&folder, client.database())?,
+        false => state::read(&folder, client.database())?,
+    };
     let mut summary = Summary::default();
     let asked = Asked {
         dry_run: args.dry_run,
@@ -319,8 +327,9 @@ async fn forgotten(
         let file = StateFile::lock(&folder)?;
         let mut state = state::read(&folder, client.database())?;
         // Its messages are noted, so that no session that repeats them brings them back.
-        let session = send::one_session(sessions, &key);
-        if session.is_none() && !state.conversations.contains_key(&key) {
+        let found = send::read_sessions(sessions).unwrap_or_default().sessions;
+        let is_here = found.iter().any(|one| conversation_key(&one.id) == key);
+        if !is_here && !state.conversations.contains_key(&key) {
             eprintln!(
                 "{}",
                 safe(
@@ -329,9 +338,9 @@ async fn forgotten(
                 )
             );
         }
-        send::forget(&client, &key, session.as_ref(), Some((&mut state, &file))).await?
+        send::forget(&client, &key, &found, Some((&mut state, &file))).await?
     } else {
-        send::forget(&client, &key, None, None).await?
+        send::forget(&client, &key, &[], None).await?
     };
     let parts = reply["parts"].as_u64().unwrap_or(0);
     let links = send::links_in(&reply);
@@ -377,6 +386,7 @@ mod tests {
             dry_run: false,
             show: None,
             again: None,
+            recheck: false,
         }
     }
 

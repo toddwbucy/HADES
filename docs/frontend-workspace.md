@@ -929,9 +929,11 @@ removes the text, the passages, the vectors and the links. It does not ask again
 [it is permanent](#deleting-is-permanent). Later runs leave the conversation out. It comes
 back only with `--again`, and only while its session file is there.
 
-A session that goes on from it holds the same messages again. The next run takes that one
-out too, and names it. `--again` with its id sends the rest of it. When the file of such a
-session is gone, the program cannot see that, and you have to use `forget` for it.
+A session that goes on from it holds the same messages again, up to the last one. The next
+run takes that one out too, and names it. `--again` with its id sends the rest of it. When
+the file of such a session is gone, the program cannot see that, and you have to use
+`forget` for it. A session that branched off earlier stays, and so does one that was there
+before.
 
 Claude Code deletes old session files by itself after some time. That removes nothing from
 your database, which then holds the last copy.
@@ -956,7 +958,24 @@ are lost with the record:
   make private after that does not take them out. Use `forget`.
 - Links to files that were renamed since. Their parts are sent again without them.
 
+After that, a link of yours to a part can lead to other text of the same talk.
+
 The record belongs to one database. With another database, use another identity folder.
+
+### After a restore
+
+The record on this computer knows nothing of a restore. When your database came back from
+a backup, or was emptied, run this once:
+
+```bash
+hades-viewer conversations --recheck
+```
+
+It asks the database about every conversation. What you took out or made private since the
+backup is removed again, and what is missing is sent. A session whose file is gone cannot
+be sent. The run says how many parts it cannot check. Nothing does this by itself.
+
+`--recheck` also works when the database came back under a new name.
 
 ### When something goes wrong
 

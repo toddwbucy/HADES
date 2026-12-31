@@ -27,7 +27,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   A run sends only what is new, `--dry-run` and `--show` look first, and `forget` takes a
   conversation out for good. A folder that is made private later takes its conversations
   out at the next run. What the settings held back once stays held back when they
-  change, until `--again` names the conversation.
+  change, until `--again` names the conversation. `--recheck` follows a restore of
+  the database.
 - `conversation_put` and `conversation_forget`, two MCP tools and daemon commands (g16).
   Both need the user's own login. `config/schemas/home.yaml` has five more collections for
   them, and a database that holds an older version needs

@@ -52,10 +52,15 @@ pub(crate) struct Known {
     /// of the first message that means this file. A renamed file keeps its key, and
     /// another file can be at its old place since.
     pub(crate) files: BTreeMap<String, BTreeMap<String, String>>,
+    /// The id of the last message that its file had.
+    pub(crate) last: String,
     pub(crate) mark: Mark,
-    /// Whether the database was asked what it holds of this conversation, or the removal
-    /// of all of it was confirmed. Until then it can hold parts that are not known here.
+    /// Whether the database was asked what it holds of this conversation. Until then it
+    /// can hold parts that are not known here.
     pub(crate) looked: bool,
+    /// Whether an answer confirmed that all of it was removed. Until then the removal of
+    /// what is held back is due.
+    pub(crate) away: bool,
     /// What the settings took out, by the id of the message. That of a title or a name
     /// is by its own hash.
     pub(crate) cuts: BTreeMap<String, Cut>,
@@ -111,6 +116,25 @@ impl Known {
         self.parts.clear();
         self.files.clear();
         self.looked = true;
+        self.away = true;
+    }
+
+    /// Whatever was known to be stored or removed can be otherwise.
+    pub(crate) fn doubt(&mut self) {
+        self.looked = false;
+        self.away = false;
+        for part in self.parts.values_mut() {
+            part.sha256.clear();
+        }
+    }
+
+    /// The id of its session, or its key.
+    pub(crate) fn named<'a>(&'a self, key: &'a str) -> &'a str {
+        if self.session.is_empty() {
+            key
+        } else {
+            &self.session
+        }
     }
 }
 
@@ -183,9 +207,18 @@ pub(crate) fn read(folder: &Path, database: &str) -> anyhow::Result<State> {
     anyhow::ensure!(
         state.database == database,
         "{} is about another database than the one of this login. An identity folder is for \
-         one login",
+         one login. When a restore gave your database a new name, use --recheck",
         folder.join(NAME).display()
     );
+    Ok(state)
+}
+
+/// The state for a run that trusts nothing of what it says is stored. A restore can bring
+/// the database back under another name, and what is held back holds there too.
+pub(crate) fn read_in_doubt(folder: &Path, database: &str) -> anyhow::Result<State> {
+    let mut state = read_any(folder)?;
+    state.database = database.into();
+    state.conversations.values_mut().for_each(Known::doubt);
     Ok(state)
 }
 
@@ -260,6 +293,18 @@ mod tests {
         StateFile::lock(dir.path()).unwrap().write(&some()).unwrap();
         let error = read(dir.path(), "reader_kb").unwrap_err().to_string();
         assert!(error.contains("another database"), "{error}");
+        // After a restore under a new name nothing of it is trusted but the marks.
+        let mut before = some();
+        let known = before.known("k");
+        (known.looked, known.mark) = (true, Mark::Forgotten);
+        known.parts.get_mut("t0001").unwrap().sha256 = "x".into();
+        let file = StateFile::lock(dir.path()).unwrap();
+        file.write(&before).unwrap();
+        let mut after = read_in_doubt(dir.path(), "reader_kb").unwrap();
+        assert_eq!(after.database, "reader_kb");
+        let known = after.known("k");
+        assert_eq!((known.looked, known.mark), (false, Mark::Forgotten));
+        assert_eq!(known.parts["t0001"], KnownPart::default());
     }
 
     #[test]
