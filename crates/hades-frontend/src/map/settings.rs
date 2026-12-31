@@ -326,7 +326,7 @@ fn real_folder(root: &Path, path: &str) -> anyhow::Result<Folder> {
             Ok(meta) => meta,
             Err(error) if error.kind() == ErrorKind::NotFound => anyhow::bail!(
                 "{part} is not there. Correct the entry, or take it off the list if \
-                 the folder is gone"
+                 the folder is gone. What a run of `conversations` held back stays held back"
             ),
             Err(error) if error.kind() == ErrorKind::PermissionDenied && parts.peek().is_none() => {
                 return Ok(Folder::Refused(error));

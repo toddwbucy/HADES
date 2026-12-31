@@ -1,10 +1,12 @@
 //! What this computer knows about the conversations it has sent (g16): a file in the
 //! identity folder.
 //!
-//! It holds hashes, ids of messages, folders and file paths, and pieces of clean text
-//! that name a path. It never holds a value of a secret file. With it a second run sends
-//! nothing, and a folder that becomes private later takes its conversations out, also
-//! when the session file is gone.
+//! It holds hashes, ids of messages, folders and file paths, pieces of clean text that
+//! name a path, and the places in a message that the settings took out. It never holds a
+//! value of a secret file. With it a second run sends nothing, and a folder that becomes
+//! private later takes its conversations out, also when the session file is gone. And
+//! what was held back once stays so when the settings change, until the person asks for
+//! it by name.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -16,6 +18,7 @@ use anyhow::Context;
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 
+use super::clean::Cut;
 use crate::mcp_client::{check_folder, check_owner, effective_user, read_checked};
 
 const NAME: &str = "conversations.json";
@@ -31,8 +34,6 @@ pub(crate) struct State {
     version: u32,
     /// The database that the rest is about.
     pub(crate) database: String,
-    /// Whether what the database held before this file was made has been looked at.
-    pub(crate) swept: bool,
     /// By the key of the conversation.
     pub(crate) conversations: BTreeMap<String, Known>,
 }
@@ -51,9 +52,27 @@ pub(crate) struct Known {
     /// of the first message that means this file. A renamed file keeps its key, and
     /// another file can be at its old place since.
     pub(crate) files: BTreeMap<String, BTreeMap<String, String>>,
-    /// The person took it out, and it stays out.
-    #[serde(default)]
-    pub(crate) forgotten: bool,
+    pub(crate) mark: Mark,
+    /// Whether the database was asked what it holds of this conversation, or the removal
+    /// of all of it was confirmed. Until then it can hold parts that are not known here.
+    pub(crate) looked: bool,
+    /// What the settings took out, by the id of the message. That of a title or a name
+    /// is by its own hash.
+    pub(crate) cuts: BTreeMap<String, Cut>,
+}
+
+/// Whether a conversation stays away.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Mark {
+    #[default]
+    Open,
+    /// The settings held it back once.
+    Withheld,
+    /// The person took it out, or it repeats one that they took out.
+    Forgotten,
+    /// The person asked for it by name.
+    Again,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -64,8 +83,9 @@ pub(crate) struct KnownPart {
     /// See [`Finds::folders`](super::clean::Finds::folders).
     pub(crate) folders: BTreeSet<String>,
     /// The last try to send it failed.
-    #[serde(default)]
     pub(crate) failed: bool,
+    /// What is stored must go, and no answer has confirmed that it did.
+    pub(crate) goes: bool,
 }
 
 impl State {
@@ -73,9 +93,24 @@ impl State {
         Self {
             version: VERSION,
             database: database.into(),
-            swept: false,
             conversations: BTreeMap::new(),
         }
+    }
+}
+
+impl State {
+    /// What is known of this conversation, also when that is nothing yet.
+    pub(crate) fn known(&mut self, key: &str) -> &mut Known {
+        self.conversations.entry(key.to_owned()).or_default()
+    }
+}
+
+impl Known {
+    /// An answer said that the database holds nothing of it.
+    pub(crate) fn is_away(&mut self) {
+        self.parts.clear();
+        self.files.clear();
+        self.looked = true;
     }
 }
 

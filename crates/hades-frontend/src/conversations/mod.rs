@@ -49,7 +49,8 @@ pub struct ConversationsArgs {
     /// and send nothing.
     #[arg(long, value_name = "ID", conflicts_with_all = ["dry_run", "again"])]
     show: Option<String>,
-    /// Send a conversation again that `forget` took out.
+    /// Send a conversation again that `forget` took out, or that the settings held back
+    /// before, whole or in part.
     #[arg(long, value_name = "ID")]
     again: Option<String>,
 }
@@ -192,12 +193,6 @@ async fn sent(
         false => Some(StateFile::lock(&folder)?),
     };
     let mut state = state::read(&folder, client.database())?;
-    if args.dry_run && !state.swept {
-        eprintln!(
-            "This computer has no record of a whole run, so parts that the database may hold \
-             already are counted too."
-        );
-    }
     let mut summary = Summary::default();
     let asked = Asked {
         dry_run: args.dry_run,
@@ -236,7 +231,11 @@ fn shown(
     };
     let clean = Cleaner::new(root, settings)?;
     let found = send::read_sessions(sessions)?;
-    let built = send::build(&found.sessions, &state, &clean, &MapFiles::default());
+    let built = {
+        let mut built = send::sort_out(&found.sessions, &state, &clean);
+        built.make_parts(&state, &clean, &MapFiles::default(), &[]);
+        built
+    };
     let refused = found
         .refused
         .iter()
@@ -246,11 +245,17 @@ fn shown(
     }
     anyhow::ensure!(
         !built.withheld(&key),
-        "the settings keep this conversation on this computer, and nothing of it is sent"
+        "the settings keep this conversation on this computer, or did so once, and nothing of \
+         it is sent"
     );
     anyhow::ensure!(
         !built.forgotten(&key),
-        "this conversation was taken out, and nothing of it is sent"
+        "this conversation was taken out, or it repeats one that was, and nothing of it is sent"
+    );
+    anyhow::ensure!(
+        !built.is_shorter(&key),
+        "its file no longer holds messages that are in the database. What is stored stays as it \
+         is, and nothing of it is sent"
     );
     let talk = built
         .talks
@@ -353,6 +358,8 @@ async fn forgotten(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::map::testing::put;
 
@@ -413,6 +420,8 @@ mod tests {
             uuids: Vec::new(),
             folders: Default::default(),
             finds: Default::default(),
+            cuts: Default::default(),
+            newly_cut: false,
         };
         let shown = as_shown(&part);
         assert!(shown.starts_with("=== t0001 (talk) 2026-12-24\nTitle: A\\u{1b}[2J\n"));
@@ -474,6 +483,19 @@ mod tests {
             );
         };
         line(ID, "demo");
+        // Its file lost a message that the database holds.
+        let short = ID.replace('1', "4");
+        line(&short, "demo");
+        let identity = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(identity.path(), PermissionsExt::from_mode(0o700)).unwrap();
+        let mut state = State::new("laptop_kb");
+        let known = state.known(&conversation_key(&short));
+        known.uuids.insert("lost".into());
+        known.parts.insert("t0001".into(), Default::default());
+        let file = StateFile::lock(identity.path()).unwrap();
+        file.write(&state).unwrap();
+        let mut named = args();
+        named.endpoint.identity_dir = Some(identity.path().into());
         let other = ID.replace('1', "2");
         line(&other, "Secret");
         std::fs::create_dir_all(home.path().join("Secret")).unwrap();
@@ -482,7 +504,9 @@ mod tests {
             ..Settings::default()
         };
         let sessions = home.path().join(".claude/projects");
-        let show = |id: &str| shown(&args(), id, home.path(), &sessions, &settings);
+        let show = |id: &str| shown(&named, id, home.path(), &sessions, &settings);
+        let lost = show(&short).unwrap_err().to_string();
+        assert!(lost.contains("no longer holds messages"), "{lost}");
         show(ID).unwrap();
         assert!(
             show(&other)

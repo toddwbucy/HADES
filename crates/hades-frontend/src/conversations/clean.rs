@@ -15,6 +15,8 @@ use anyhow::Context;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use regex::{Captures, Regex};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::map::settings::Settings;
 use crate::mcp_client::{check_not_writable, check_owner, effective_user, read_checked};
@@ -38,6 +40,8 @@ const NEAR: usize = 40;
 const MAX_PATH: usize = 4096;
 /// How many bytes beside a path are kept with it.
 pub(crate) const AROUND_PATH: usize = 500;
+/// How often the rules go over one text at the most.
+const MAX_ROUNDS: u32 = 4;
 /// Signs that quote a path or a value.
 const MARKS: [char; 3] = ['"', '\'', '`'];
 
@@ -63,6 +67,106 @@ impl AddAssign for Finds {
         self.random += other.random;
         self.private_paths += other.private_paths;
         self.folders.extend(other.folders);
+    }
+}
+
+/// What the settings took out of one text: places in it, and never what stood there. It
+/// is kept, so that a secret that is rotated or a folder that is gone does not bring the
+/// words back.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Cut {
+    /// Hash over the length and what is left of the text. So it says nothing about what
+    /// was taken out, also when that was the whole text.
+    pub(crate) rest: String,
+    /// Offset and length in bytes, in order.
+    private: Vec<(usize, usize)>,
+    secrets: Vec<(usize, usize)>,
+}
+
+impl Cut {
+    /// `found` says of each place whether it is a private path. Places that overlap are
+    /// one.
+    fn new(text: &str, mut found: Vec<(Range<usize>, bool)>) -> Self {
+        found.sort_by_key(|(place, _)| place.start);
+        let mut whole: Vec<(Range<usize>, bool)> = Vec::new();
+        for (place, private) in found {
+            match whole.last_mut() {
+                Some((last, is_private)) if place.start < last.end => {
+                    last.end = last.end.max(place.end);
+                    *is_private |= private;
+                }
+                _ => whole.push((place, private)),
+            }
+        }
+        let mut cut = Self::default();
+        for (place, private) in whole {
+            let list = if private {
+                &mut cut.private
+            } else {
+                &mut cut.secrets
+            };
+            list.push((place.start, place.len()));
+        }
+        if !cut.is_empty() {
+            cut.rest = cut.rest_of(text).unwrap_or_default();
+        }
+        cut
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.private.is_empty() && self.secrets.is_empty()
+    }
+
+    fn places(&self) -> Vec<(Range<usize>, bool)> {
+        let of = |list: &[(usize, usize)], private: bool| {
+            let place = |&(at, length): &(usize, usize)| (at..at.saturating_add(length), private);
+            list.iter().map(place).collect::<Vec<_>>()
+        };
+        let mut places = of(&self.private, true);
+        places.extend(of(&self.secrets, false));
+        places.sort_by_key(|(place, _)| place.start);
+        places
+    }
+
+    /// The pieces between the places, or `None` when the text has no such places.
+    fn pieces<'a>(&self, text: &'a str) -> Option<Vec<&'a str>> {
+        let mut at = 0;
+        let mut pieces = Vec::new();
+        for (place, _) in self.places() {
+            pieces.push(text.get(at..place.start)?);
+            text.get(place.clone())?;
+            at = place.end;
+        }
+        pieces.push(text.get(at..)?);
+        Some(pieces)
+    }
+
+    fn rest_of(&self, text: &str) -> Option<String> {
+        let mut hash = Sha256::new();
+        hash.update(text.len().to_be_bytes());
+        for piece in self.pieces(text)? {
+            hash.update(piece.len().to_be_bytes());
+            hash.update(piece);
+        }
+        Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Whether this is about the text as it is now.
+    pub(crate) fn fits(&self, text: &str) -> bool {
+        self.rest_of(text).is_some_and(|rest| rest == self.rest)
+    }
+
+    fn apply(&self, text: &str) -> String {
+        let mut left = String::with_capacity(text.len());
+        let mut at = 0;
+        for (place, private) in self.places() {
+            left.push_str(&text[at..place.start]);
+            left.push_str(if private { PRIVATE_FILE } else { REMOVED });
+            at = place.end;
+        }
+        left.push_str(&text[at..]);
+        left
     }
 }
 
@@ -147,17 +251,48 @@ impl Cleaner {
     }
 
     /// The text without private paths and without the secrets that are recognized.
+    #[cfg(test)]
     pub(crate) fn clean(&self, text: &str) -> (String, Finds) {
-        let mut finds = Finds::default();
-        let (mut text, private_paths) = self.without_private(text);
-        finds.private_paths = private_paths;
+        let (text, finds, _) = self.clean_again(text, None);
+        (text, finds)
+    }
+
+    /// The same with what an earlier run took out of this text, and what the settings
+    /// take out of it by now. A `held` that does not fit the text is for the caller.
+    pub(crate) fn clean_again(&self, text: &str, held: Option<&Cut>) -> (String, Finds, Cut) {
+        let mut found = held.map(Cut::places).unwrap_or_default();
+        found.extend(self.private_places(text).into_iter().map(|at| (at, true)));
         for value in &self.values {
-            let count = text.matches(value.as_str()).count() as u64;
-            if count > 0 {
-                finds.named += count;
-                text = text.replace(value.as_str(), REMOVED);
-            }
+            let places = text.match_indices(value.as_str());
+            found.extend(places.map(|(at, value)| (at..at + value.len(), false)));
         }
+        let mut cut = Cut::new(text, found);
+        let mut rounds = 0;
+        loop {
+            rounds += 1;
+            let (cleaned, mut finds, late) = self.without_shapes(cut.apply(text));
+            finds.private_paths += cut.private.len() as u64;
+            finds.named = cut.secrets.len() as u64;
+            // A private path that stood alone only after something else went. Its place is
+            // kept too, and the rules go over the text once more, so that the next run
+            // comes to the same text.
+            let mut more = cut.places();
+            for name in &late {
+                let places = text.match_indices(name.as_str());
+                more.extend(places.map(|(at, name)| (at..at + name.len(), true)));
+            }
+            let more = Cut::new(text, more);
+            if more == cut || rounds == MAX_ROUNDS {
+                return (cleaned, finds, cut);
+            }
+            cut = more;
+        }
+    }
+
+    /// What needs no settings, and the private paths that show only then: how many are in
+    /// the finds, and their names are given back.
+    fn without_shapes(&self, mut text: String) -> (String, Finds, Vec<String>) {
+        let mut finds = Finds::default();
         for step in [
             without_known_shapes,
             without_values_below,
@@ -168,20 +303,32 @@ impl Cleaner {
             finds.shapes += count;
         }
         (text, finds.random) = without_random_strings(&text);
-        // What went can leave a private path standing alone that was a part of a word.
-        let (mut text, more) = self.without_private(&text);
-        if more > 0 {
-            finds.private_paths += more;
-            text = self.without_private(&text).0;
+        let mut late = Vec::new();
+        for _ in 0..2 {
+            let places = self.private_places(&text);
+            if places.is_empty() {
+                break;
+            }
+            finds.private_paths += places.len() as u64;
+            let names = places.iter().map(|place| &text[place.clone()]);
+            let names = names.flat_map(|name| name.split(REMOVED));
+            let names = names.flat_map(|name| name.split(PRIVATE_FILE));
+            late.extend(
+                names
+                    .filter(|name| self.names_private(name))
+                    .map(str::to_owned),
+            );
+            let places = places.into_iter().map(|place| (place, true)).collect();
+            text = Cut::new(&text, places).apply(&text);
         }
         let pieces = self.pieces_with_a_path(&text);
         finds.folders = pieces.into_iter().map(|at| text[at].to_string()).collect();
-        (text, finds)
+        (text, finds, late)
     }
 
     /// Whether a text names a private or closed folder by one of its spellings.
     pub(crate) fn names_private(&self, text: &str) -> bool {
-        self.without_private(text).1 > 0
+        !self.private_places(text).is_empty()
     }
 
     /// Whether nothing of a conversation in this folder is sent: the folder is private
@@ -259,9 +406,10 @@ impl Cleaner {
         hidden
     }
 
-    fn without_private(&self, text: &str) -> (String, u64) {
+    /// Where private paths stand in a text. They can overlap.
+    fn private_places(&self, text: &str) -> Vec<Range<usize>> {
         let Some(paths) = &self.paths else {
-            return (text.to_string(), 0);
+            return Vec::new();
         };
         let mut found: Vec<Range<usize>> = Vec::new();
         let mut quotes = Quotes::default();
@@ -285,19 +433,7 @@ impl Cleaner {
                 at = all.start() + text[all.start()..].chars().next().map_or(1, char::len_utf8);
             }
         }
-        found.sort_by_key(|range| range.start);
-        let mut left = String::with_capacity(text.len());
-        let (mut done, mut count) = (0, 0);
-        for range in found {
-            if range.start >= done {
-                left.push_str(&text[done..range.start]);
-                left.push_str(PRIVATE_FILE);
-                count += 1;
-            }
-            done = done.max(range.end);
-        }
-        left.push_str(&text[done..]);
-        (left, count)
+        found
     }
 
     /// Whether a way with `..` in it leads to a private folder, and then whether it goes
@@ -2913,6 +3049,44 @@ mod tests {
     }
 
     /// One line of a few MB, of everything that a rule begins with.
+    /// Also when the settings no longer know what they took out.
+    #[test]
+    fn what_was_cut_once_is_cut_again() {
+        let value = made_up(20);
+        let text =
+            format!("é It is {value} in\n~/Diary/a.md\nand {value} and password: hunter2zz.");
+        let mut knowing = private(&["Diary"]);
+        knowing.values.push(value.clone());
+        let (cleaned, finds, cut) = knowing.clean_again(&text, None);
+        assert_eq!((finds.named, finds.private_paths), (2, 1));
+        let kept = serde_json::to_string(&cut).unwrap();
+        assert!(!kept.contains(&value) && !kept.contains("Diary"), "{kept}");
+        let (again, _, same) = plain().clean_again(&text, Some(&cut));
+        assert_eq!((&again, &same), (&cleaned, &cut));
+        // Another text, also one that is shorter or cut inside a sign.
+        assert!(cut.fits(&text));
+        for other in [text.replace("It", "Is"), "é".into(), String::new()] {
+            assert!(!cut.fits(&other));
+        }
+        // The hash of a text that is a value says nothing about it.
+        let (_, _, one) = knowing.clean_again(&value, None);
+        let mut other = plain();
+        other.values.push(made_up(21)[1..].to_string());
+        let (_, _, two) = other.clean_again(&made_up(21)[1..], None);
+        assert_eq!(one, two);
+    }
+
+    /// One that shows only when a secret beside it is gone.
+    #[test]
+    fn a_path_that_shows_late_is_kept_too() {
+        let secret = ["gh", "p_", &"a1b2c3d4".repeat(4)].concat();
+        let text = format!("See {secret}Diary/a.md now");
+        let (cleaned, _, cut) = private(&["Diary"]).clean_again(&text, None);
+        assert!(!cleaned.contains("Diary"), "{cleaned}");
+        let (again, ..) = plain().clean_again(&text, Some(&cut));
+        assert_eq!(again, cleaned);
+    }
+
     #[test]
     fn a_long_line_is_cleaned_in_good_time() {
         let begin = ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat();

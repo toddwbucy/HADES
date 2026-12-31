@@ -11,8 +11,9 @@ use std::path::Path;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::clean::{AROUND_PATH, Cleaner, Finds, widened};
+use super::clean::{AROUND_PATH, Cleaner, Cut, Finds, widened};
 use super::record::{From, Message, Pull, Session};
+use super::state::Known;
 
 /// A part ends after the exchange that reaches so many characters.
 pub(crate) const PART_CHARS: usize = 8_000;
@@ -42,6 +43,52 @@ pub(crate) struct Part {
     /// See [`Finds::folders`].
     pub(crate) folders: BTreeSet<String>,
     pub(crate) finds: Finds,
+    /// What the settings took out, as [`Known::cuts`] keeps it.
+    pub(crate) cuts: BTreeMap<String, Cut>,
+    /// The settings took out something that the database can hold.
+    pub(crate) newly_cut: bool,
+}
+
+/// Cleans the texts of one session, with what earlier runs took out of them.
+struct Texts<'a> {
+    clean: &'a Cleaner,
+    known: Option<&'a Known>,
+    /// Some part has no answer, so any text can be stored.
+    unsure: bool,
+}
+
+/// What the settings took out of the texts of a part.
+#[derive(Default)]
+struct Cuts {
+    all: BTreeMap<String, Cut>,
+    newly: bool,
+}
+
+impl Texts<'_> {
+    fn message(&self, message: &Message, cuts: &mut Cuts) -> (String, Finds) {
+        let held = self.known.and_then(|known| known.cuts.get(&message.uuid));
+        let (text, finds, cut) = self.clean.clean_again(&message.text, held);
+        let is_known = |known: &Known| self.unsure || known.uuids.contains(&message.uuid);
+        if !cut.is_empty() {
+            cuts.newly |= held != Some(&cut) && self.known.is_some_and(is_known);
+            cuts.all.insert(message.uuid.clone(), cut);
+        }
+        (text, finds)
+    }
+
+    /// A title or a name. It has no id, so what is kept of it is found by its hash.
+    fn label(&self, text: &str, cuts: &mut Cuts) -> (String, Finds) {
+        let held = self.known.and_then(|known| {
+            let labels = known.cuts.iter().filter(|(name, cut)| **name == cut.rest);
+            labels.map(|(_, cut)| cut).find(|cut| cut.fits(text))
+        });
+        let (text, finds, cut) = self.clean.clean_again(text, held);
+        if !cut.is_empty() {
+            cuts.newly |= held != Some(&cut) && self.known.is_some();
+            cuts.all.insert(cut.rest.clone(), cut);
+        }
+        (text, finds)
+    }
 }
 
 /// The key of a conversation. It holds nothing that can be read back.
@@ -89,9 +136,11 @@ struct Open<'a> {
     /// Where its last message stands in the session.
     last: usize,
     finds: Finds,
+    cuts: Cuts,
 }
 
 /// The parts of a session, without the messages that another session `owned` before.
+/// `known` is what this computer keeps of the conversation.
 ///
 /// `key_of` gives the key of a file on the map. A file that is withheld is not asked
 /// for.
@@ -99,8 +148,15 @@ pub(crate) fn parts_of(
     session: &Session,
     owned: &dyn Fn(&str) -> bool,
     clean: &Cleaner,
+    known: Option<&Known>,
     key_of: &dyn Fn(&Message, &Path) -> Option<String>,
 ) -> Vec<Part> {
+    let mut parts = known.into_iter().flat_map(|known| known.parts.values());
+    let texts = Texts {
+        clean,
+        known,
+        unsure: parts.any(|part| part.sha256.is_empty()),
+    };
     let mut talk: Vec<Open> = Vec::new();
     let mut reports: Vec<Open> = Vec::new();
     let mut repeats = false;
@@ -122,7 +178,8 @@ pub(crate) fn parts_of(
             list.push(Open::default());
         }
         // Whole, before any cut: a cut could hide the half of a secret.
-        let (text, mut finds) = clean.clean(&message.text);
+        let mut cuts = Cuts::default();
+        let (text, mut finds) = texts.message(message, &mut cuts);
         // Which of them a part names is found below, for each part alone.
         finds.folders.clear();
         let named = clean.pieces_with_a_path(&text);
@@ -148,6 +205,8 @@ pub(crate) fn parts_of(
             }
             part.messages.push(message);
             part.last = index;
+            part.cuts.newly |= cuts.newly;
+            part.cuts.all.append(&mut cuts.all);
             part.finds += std::mem::take(&mut finds);
             let first = named.partition_point(|named| named.end <= place.start);
             let here = named[first..]
@@ -164,8 +223,9 @@ pub(crate) fn parts_of(
     talk.retain(|part| !part.text.is_empty());
     reports.retain(|part| !part.text.is_empty());
 
-    let project = project_of(session, clean);
-    let mut pulls = pulls_of(session, &talk, repeats, clean);
+    let mut names = Cuts::default();
+    let project = project_of(session, &texts, &mut names);
+    let mut pulls = pulls_of(session, &talk, repeats, &texts, &mut names);
     let mut parts = Vec::new();
     for (letter, list) in [('t', talk), ('h', reports)] {
         let lasts: Vec<usize> = list.iter().map(|part| part.last).collect();
@@ -186,8 +246,12 @@ pub(crate) fn parts_of(
                 project: &project,
                 pulls,
             };
-            parts.push(close(session, open, about, clean, key_of));
+            parts.push(close(session, open, about, &texts, key_of));
         }
+    }
+    if let Some(first) = parts.first_mut() {
+        first.newly_cut |= names.newly;
+        first.cuts.append(&mut names.all);
     }
     parts
 }
@@ -204,12 +268,13 @@ fn close(
     session: &Session,
     open: Open,
     about: About,
-    clean: &Cleaner,
+    texts: &Texts,
     key_of: &dyn Fn(&Message, &Path) -> Option<String>,
 ) -> Part {
     let mut finds = open.finds;
+    let mut cuts = open.cuts;
     let mut label = |text: &str| {
-        let (text, found) = clean.clean(text);
+        let (text, found) = texts.label(text, &mut cuts);
         finds += found;
         short(&text)
     };
@@ -232,7 +297,7 @@ fn close(
         uuids.push(message.uuid.clone());
         for file in &message.files {
             let path = Path::new(&file.path);
-            let Some(key) = (!clean.is_withheld(path))
+            let Some(key) = (!texts.clean.is_withheld(path))
                 .then(|| key_of(message, path))
                 .flatten()
             else {
@@ -289,20 +354,22 @@ fn close(
         uuids,
         folders: std::mem::take(&mut finds.folders),
         finds,
+        cuts: cuts.all,
+        newly_cut: cuts.newly,
     }
 }
 
 /// The name of the folder that the session was started in. The home folder bears the
 /// name of its user, so it is `home`.
-fn project_of(session: &Session, clean: &Cleaner) -> String {
+fn project_of(session: &Session, texts: &Texts, cuts: &mut Cuts) -> String {
     let started = session
         .messages
         .first()
         .map(|message| Path::new(&message.cwd));
     let name = started
-        .filter(|cwd| !clean.is_home(cwd))
+        .filter(|cwd| !texts.clean.is_home(cwd))
         .and_then(Path::file_name)
-        .map(|name| short(&clean.clean(&name.to_string_lossy()).0));
+        .map(|name| short(&texts.label(&name.to_string_lossy(), cuts).0));
     name.filter(|name| !name.is_empty())
         .unwrap_or_else(|| "home".into())
 }
@@ -313,7 +380,8 @@ fn pulls_of(
     session: &Session,
     talk: &[Open],
     repeats: bool,
-    clean: &Cleaner,
+    texts: &Texts,
+    cuts: &mut Cuts,
 ) -> Vec<BTreeSet<(String, u64)>> {
     let mut pulls = vec![BTreeSet::new(); talk.len()];
     let starts: Vec<&str> = talk
@@ -339,7 +407,7 @@ fn pulls_of(
             && repository
                 .split('/')
                 .all(|name| !name.is_empty() && name.chars().all(plain));
-        if !is_name || clean.clean(repository).0 != *repository {
+        if !is_name || texts.label(repository, cuts).0 != *repository {
             continue;
         }
         if let Some(part) = pulls.get_mut(before.saturating_sub(1)) {
@@ -487,7 +555,9 @@ mod tests {
     }
 
     fn cut(session: &Session) -> Vec<Part> {
-        parts_of(session, &|_| false, &cleaner(), &|_, path| key_of(path))
+        parts_of(session, &|_| false, &cleaner(), None, &|_, path| {
+            key_of(path)
+        })
     }
 
     fn text(part: &Part) -> &str {
@@ -701,14 +771,14 @@ mod tests {
         };
         again.pulls = vec![pull(1, 1), pull(3, 2)];
         let owned = |uuid: &str| matches!(uuid, "u0" | "u1");
-        let parts = parts_of(&again, &owned, &cleaner(), &|_, path| key_of(path));
+        let parts = parts_of(&again, &owned, &cleaner(), None, &|_, path| key_of(path));
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].uuids, ["u2", "u3"]);
         assert_eq!(
             parts[0].body["pulls"],
             json!([{"number": 2, "repository": "example/demo"}])
         );
-        assert!(parts_of(&again, &|_| true, &cleaner(), &|_, path| key_of(path)).is_empty());
+        assert!(parts_of(&again, &|_| true, &cleaner(), None, &|_, path| key_of(path)).is_empty());
     }
 
     #[test]

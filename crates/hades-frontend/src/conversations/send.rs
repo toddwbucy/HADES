@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use super::clean::{Cleaner, Finds};
 use super::parts::{Part, conversation_key, parts_of};
 use super::record::{Message, Session, open_session, read_session};
-use super::state::{Known, KnownPart, State, StateFile};
+use super::state::{Known, KnownPart, Mark, State, StateFile};
 use crate::map::settings::Settings;
 use crate::map::wire::{ROOT_KEY, RowKind, Stored};
 use crate::mcp_client::{McpClient, TRANSPORT, ToolError};
@@ -71,14 +71,16 @@ pub(crate) struct Summary {
     pub(crate) dry_run: bool,
     /// The session files that are there.
     pub(crate) sessions: u64,
-    /// Of these, the ones that the settings keep on this computer.
+    /// Of these, the ones that the settings keep on this computer, or kept once.
     pub(crate) withheld: u64,
-    /// Of these, the ones that the person took out before.
+    /// Of these, the ones that the person took out before, and what repeats them.
     pub(crate) forgotten: u64,
     /// Of these, the ones that could not be read.
     pub(crate) refused: u64,
     /// Folders of sessions that could not be looked into.
     pub(crate) unread_folders: u64,
+    /// Messages that differ from the ones out of which something was taken.
+    pub(crate) withheld_messages: u64,
     /// Records that this version does not know, and left out.
     pub(crate) unknown_records: u64,
     pub(crate) unchanged_parts: u64,
@@ -86,6 +88,9 @@ pub(crate) struct Summary {
     pub(crate) sent: Sent,
     /// Parts that the database held already, as an answer said.
     pub(crate) held_parts: u64,
+    /// Parts in the database that are not made any more and that this computer has no
+    /// record of. They stay.
+    pub(crate) unchecked_parts: u64,
     pub(crate) removed_parts: u64,
     /// Links of the person or an agent that ended at a removed part.
     pub(crate) links_to_removed: u64,
@@ -144,7 +149,7 @@ impl Summary {
 #[derive(Default)]
 pub(crate) struct Asked {
     pub(crate) dry_run: bool,
-    /// The key of a conversation that was taken out and is to come back.
+    /// The key of a conversation that was held back or taken out, and is to come back.
     pub(crate) again: Option<String>,
 }
 
@@ -263,79 +268,63 @@ fn is_kept_back(cwds: &BTreeSet<String>, clean: &Cleaner) -> bool {
     cwds.iter().any(|cwd| clean.is_withheld(Path::new(cwd)))
 }
 
-/// The conversations of the sessions that may be sent, each with its parts.
+/// What becomes of each session, and the parts of those that may be sent.
+#[derive(Default)]
 pub(crate) struct Built<'a> {
     pub(crate) talks: Vec<(&'a Session, Vec<Part>)>,
-    /// The keys of what the settings or the person keep here.
+    /// The keys of what the settings or the person keep here, or kept once.
     withheld: BTreeSet<String>,
     forgotten: BTreeSet<String>,
+    /// The ids of sessions that repeat a forgotten one, and were not forgotten yet.
+    repeating: Vec<String>,
     /// The ids of sessions whose file lost messages that the database holds.
     shorter: Vec<String>,
+    withheld_messages: u64,
+    /// By their keys: the sessions that may be sent, and the ones that may not.
+    open: Vec<(String, &'a Session)>,
+    back: Vec<(String, &'a Session)>,
 }
 
-pub(crate) fn build<'a>(
-    sessions: &'a [Session],
-    state: &State,
-    clean: &Cleaner,
-    files: &MapFiles,
-) -> Built<'a> {
-    let mut withheld: BTreeSet<String> = BTreeSet::new();
-    let mut forgotten: BTreeSet<String> = BTreeSet::new();
+/// Which sessions may be sent. No part is made yet.
+pub(crate) fn sort_out<'a>(sessions: &'a [Session], state: &State, clean: &Cleaner) -> Built<'a> {
+    let mut built = Built::default();
+    let mut taken_out: HashSet<&String> = HashSet::new();
     for (key, known) in &state.conversations {
-        if known.forgotten {
-            forgotten.insert(key.clone());
-        } else if is_kept_back(&known.cwd, clean) {
-            withheld.insert(key.clone());
+        if known.mark == Mark::Forgotten {
+            built.forgotten.insert(key.clone());
+            taken_out.extend(&known.uuids);
+        } else if known.mark == Mark::Withheld || is_kept_back(&known.cwd, clean) {
+            built.withheld.insert(key.clone());
         }
     }
-    let mut open = Vec::new();
-    let mut back = Vec::new();
-    let mut shorter = Vec::new();
     for session in sessions {
         let key = conversation_key(&session.id);
-        if !forgotten.contains(&key) && is_kept_back(&session.cwds, clean) {
-            withheld.insert(key.clone());
+        let known = state.conversations.get(&key);
+        let asked_for = known.is_some_and(|known| known.mark == Mark::Again);
+        let mut uuids = session.messages.iter().map(|message| &message.uuid);
+        if !built.forgotten.contains(&key) {
+            if !asked_for && uuids.any(|uuid| taken_out.contains(uuid)) {
+                built.repeating.push(session.id.clone());
+                built.withheld.remove(&key);
+                built.forgotten.insert(key.clone());
+            } else if is_kept_back(&session.cwds, clean) {
+                built.withheld.insert(key.clone());
+            }
         }
-        if forgotten.contains(&key) || withheld.contains(&key) {
-            back.push((key, session));
-        } else if state.conversations.get(&key).is_some_and(|known| {
+        if built.keeps(&key) {
+            built.back.push((key, session));
+        } else if known.is_some_and(|known| {
             let there: HashSet<&String> = session.messages.iter().map(|m| &m.uuid).collect();
             !known.parts.is_empty() && !known.uuids.iter().all(|uuid| there.contains(uuid))
         }) {
             // Parts made of what is left would replace the ones that hold more. As when
             // the file is gone, what is stored stays.
-            shorter.push(session.id.clone());
+            built.shorter.push(session.id.clone());
         } else {
-            open.push((key, session));
+            built.open.push((key, session));
         }
     }
-    // A message belongs to one conversation: to the one that this computer knows it by,
-    // else to one that is kept here, so that no other session that repeats it sends it,
-    // and else to the earliest.
-    let mut owners: HashMap<&str, &str> = HashMap::new();
-    for (key, known) in &state.conversations {
-        for uuid in &known.uuids {
-            owners.entry(uuid).or_insert(key);
-        }
-    }
-    for (key, session) in back.iter().chain(&open) {
-        for message in &session.messages {
-            owners.entry(&message.uuid).or_insert(key);
-        }
-    }
-    let talks = open.iter().map(|(key, session)| {
-        let known = state.conversations.get(key);
-        let owned = |uuid: &str| owners.get(uuid).is_some_and(|owner| owner != key);
-        let key_of = |message: &Message, path: &Path| files.key_of(message, path, known);
-        (*session, parts_of(session, &owned, clean, &key_of))
-    });
-    let talks = talks.collect();
-    Built {
-        talks,
-        withheld,
-        forgotten,
-        shorter,
-    }
+    built
 }
 
 /// The files of the map, by their place.
@@ -364,20 +353,29 @@ impl MapFiles {
         files
     }
 
+    fn parts_of(
+        &self,
+        session: &Session,
+        left_out: &dyn Fn(&str) -> bool,
+        clean: &Cleaner,
+        known: Option<&Known>,
+    ) -> Vec<Part> {
+        let key_of = |message: &Message, path: &Path| self.key_of(message, path, known);
+        parts_of(session, left_out, clean, known, &key_of)
+    }
+
     /// The key of the file that a message names. A message that is in the database keeps
     /// the file it was linked to, also when that was renamed since, as long as the map
-    /// holds it. Another one takes the file that is at the place now.
+    /// holds it. Another one takes the file that is at the place now. When there is none,
+    /// the map can be older than the talk, and a later run finds it.
     fn key_of(&self, message: &Message, path: &Path, known: Option<&Known>) -> Option<String> {
         let before = || {
             let files = known?.files.get(path.to_str()?)?;
             let (_, key) = files.range(..=message.at.clone()).next_back()?;
             self.keys.contains(key).then(|| key.clone())
         };
-        if known.is_some_and(|known| known.uuids.contains(&message.uuid)) {
-            before().or_else(|| self.at(path))
-        } else {
-            self.at(path).or_else(before)
-        }
+        let is_known = known.is_some_and(|known| known.uuids.contains(&message.uuid));
+        is_known.then(before).flatten().or_else(|| self.at(path))
     }
 
     /// The key of the file at this place.
@@ -423,8 +421,8 @@ fn ended(error: ToolError) -> Ended {
     }
 }
 
-/// One call, tried again as long as the backend is busy. Both calls can be made twice.
-async fn patiently(call: impl AsyncFn() -> Result<Value, ToolError>) -> Result<Value, Ended> {
+/// One call, tried again as long as the backend is busy. Each of them can be made twice.
+async fn patiently<T>(call: impl AsyncFn() -> Result<T, ToolError>) -> Result<T, Ended> {
     // `CONFLICT`: another call held a lock or wrote the same rows.
     let busy = |error: &ToolError| {
         matches!(
@@ -473,56 +471,111 @@ impl<B: TalkBackend> Run<'_, B> {
         let found = read_sessions(self.place.sessions)?;
         self.told_of(&found);
         if let Some(key) = &asked.again {
-            let known = self.state.conversations.get_mut(key);
-            let known = known.filter(|known| known.forgotten);
-            let known = known.context("this conversation is not one that was taken out")?;
-            let is_there = |session: &Session| conversation_key(&session.id) == *key;
-            anyhow::ensure!(
-                found.sessions.iter().any(is_there),
-                "the session file of this conversation is gone or cannot be read"
-            );
-            known.forgotten = false;
+            self.release(key, &found, &clean)?;
         }
-        let files = self
-            .backend
-            .map()
-            .await
-            .context("the map of the home folder")?;
-        let files = MapFiles::new(self.place.root, files);
-        let built = build(&found.sessions, self.state, &clean, &files);
-        let is_here = |keys: &BTreeSet<String>| {
+        let mut built = sort_out(&found.sessions, self.state, &clean);
+        let map = async || self.backend.map().await.map_err(without_context);
+        let (files, no_map) = match patiently(map).await {
+            Ok(stored) => (MapFiles::new(self.place.root, stored), None),
+            Err(Ended::Failed(error) | Ended::Run(error)) => (MapFiles::default(), Some(error)),
+        };
+        let mut stored = BTreeMap::new();
+        let mut first = Vec::new();
+        if no_map.is_none() {
+            stored = self.look(&built).await?;
+            first = self.first_ones(&built, &stored, &clean, &files).await?;
+        }
+        built.make_parts(self.state, &clean, &files, &first);
+        self.told_of_kept(&found, &built, &clean);
+        // Before the first removal: a run that is killed goes on with these marks.
+        self.mark(&built, &clean);
+        let unknown = stored.values().filter(|names| !names.is_empty()).count();
+        self.sweep(&built, stored).await?;
+        if asked.dry_run {
+            if unknown > 0 {
+                (self.tell)(&format!(
+                    "The database holds parts of {unknown} conversations that this computer has \
+                     no record of, so parts that are there already are counted too."
+                ));
+            }
+            self.would_do(&built).await?;
+        } else {
+            self.save()?;
+            self.take_out().await?;
+        }
+        // What needs no map is done by now.
+        if let Some(error) = no_map {
+            return Err(anyhow::Error::new(error).context("the map of the home folder"));
+        }
+        if asked.dry_run {
+            return Ok(());
+        }
+        self.send(&built, &files).await
+    }
+
+    /// The person asks by its name for what was held back of a conversation.
+    fn release(&mut self, key: &str, found: &Found, clean: &Cleaner) -> anyhow::Result<()> {
+        let known = self.state.conversations.get_mut(key);
+        let is_held = |known: &&mut Known| {
+            matches!(known.mark, Mark::Withheld | Mark::Forgotten) || !known.cuts.is_empty()
+        };
+        let known = known.filter(is_held);
+        let known = known.context("nothing of this conversation was held back or taken out")?;
+        let is_it = |session: &&Session| conversation_key(&session.id) == key;
+        let session = found.sessions.iter().find(is_it);
+        let session =
+            session.context("the session file of this conversation is gone or cannot be read")?;
+        anyhow::ensure!(
+            !is_kept_back(&session.cwds, clean) && !is_kept_back(&known.cwd, clean),
+            "the settings of now keep this conversation on this computer"
+        );
+        known.mark = Mark::Again;
+        known.cuts.clear();
+        Ok(())
+    }
+
+    fn told_of_kept(&mut self, found: &Found, built: &Built, clean: &Cleaner) {
+        let here = |keys: &BTreeSet<String>| {
             let here = |session: &&Session| keys.contains(&conversation_key(&session.id));
             found.sessions.iter().filter(here).count() as u64
         };
-        self.summary.withheld = is_here(&built.withheld);
-        self.summary.forgotten = is_here(&built.forgotten);
+        self.summary.withheld = here(&built.withheld);
+        self.summary.forgotten = here(&built.forgotten);
         self.summary.refused += built.shorter.len() as u64;
+        self.summary.withheld_messages = built.withheld_messages;
         for id in &built.shorter {
             (self.tell)(&format!(
                 "Not read: {id}: its file no longer holds messages that are in the database. What \
                  is stored stays as it is"
             ));
         }
-        let removals = self.removals(&built, &clean);
-        if asked.dry_run {
-            self.would_do(&built, &removals);
-            return Ok(());
+        for id in &built.repeating {
+            (self.tell)(&format!(
+                "Kept out: {id}: it repeats messages of a conversation that was taken out. \
+                 `conversations --again {id}` sends the rest of it"
+            ));
         }
-        // Before the first call: a run that is killed goes on with these marks.
-        for session in &found.sessions {
-            let key = conversation_key(&session.id);
-            // Also when nothing new is sent of it: a folder that it went to since can
-            // become private when the file is gone.
-            if let Some(known) = self.state.conversations.get_mut(&key) {
-                known.cwd.extend(session.cwds.iter().cloned());
-            }
-            if built.forgotten.contains(&key) {
-                claim(self.state, &key, session);
-            }
+        let still = built.back.iter().filter(|(key, session)| {
+            let known = self.state.conversations.get(key);
+            let cwds = known.map(|known| &known.cwd);
+            built.withheld(key)
+                && !is_kept_back(&session.cwds, clean)
+                && !cwds.is_some_and(|cwds| is_kept_back(cwds, clean))
+        });
+        let still = still.count();
+        if still > 0 {
+            (self.tell)(&format!(
+                "{still} conversations stay on this computer, because the settings held them back \
+                 before. `conversations --again <id>` sends one"
+            ));
         }
-        self.save()?;
-        self.take_out(&built, removals).await?;
-        self.send(&built, &files).await
+        if built.withheld_messages > 0 {
+            (self.tell)(&format!(
+                "{} messages are left out: something was taken out of them before, and their text \
+                 is another one now",
+                built.withheld_messages
+            ));
+        }
     }
 
     fn told_of(&mut self, found: &Found) {
@@ -550,37 +603,197 @@ impl<B: TalkBackend> Run<'_, B> {
         self.file.map_or(Ok(()), |file| file.write(self.state))
     }
 
-    /// What this computer knows to be in the database and must go: by conversation, and
-    /// `None` for all of it.
-    fn removals(
-        &self,
-        built: &Built,
+    /// Note what is held back, and which stored parts must go.
+    fn mark(&mut self, built: &Built, clean: &Cleaner) {
+        claim(self.state, &built.back);
+        let marks = [
+            (&built.withheld, Mark::Withheld),
+            (&built.forgotten, Mark::Forgotten),
+        ];
+        for (keys, mark) in marks {
+            for key in keys {
+                self.state.known(key).mark = mark;
+            }
+        }
+        for known in self.state.conversations.values_mut() {
+            for part in known.parts.values_mut() {
+                part.goes |= part.folders.iter().any(|text| clean.names_private(text));
+            }
+        }
+        for (session, parts) in &built.talks {
+            let key = conversation_key(&session.id);
+            if !self.state.conversations.contains_key(&key)
+                && parts.iter().all(|part| part.cuts.is_empty())
+            {
+                continue;
+            }
+            let known = self.state.known(&key);
+            known.session.clone_from(&session.id);
+            // Also when nothing new is sent of it: a folder that it went to since can
+            // become private when the file is gone.
+            known.cwd.extend(session.cwds.iter().cloned());
+            known
+                .cuts
+                .extend(parts.iter().flat_map(|part| part.cuts.clone()));
+            let made: BTreeMap<&str, &Part> =
+                parts.iter().map(|part| (&*part.part, part)).collect();
+            // A text that shrinks moves what is behind it into earlier parts. So of what
+            // was stored, each changed part from the first new cut on can hold it.
+            let cut_from = |letter: &str| {
+                let of_letter = |part: &&Part| part.newly_cut && part.part.starts_with(letter);
+                parts.iter().find(of_letter).map(|part| &*part.part)
+            };
+            let cut_from = [cut_from("t"), cut_from("h")];
+            for (name, held) in &mut known.parts {
+                match made.get(name.as_str()) {
+                    // Made anew by the settings of now, and the same as what is stored.
+                    Some(part) if part.sha256 == held.sha256 => held.goes = false,
+                    Some(_) => {
+                        let mut from = cut_from.iter().flatten();
+                        held.goes |=
+                            from.any(|from| name.get(..1) == from.get(..1) && **from <= **name);
+                    }
+                    None => held.goes = true,
+                }
+            }
+        }
+    }
+
+    /// What the database holds of each conversation that may be sent and that it was not
+    /// asked about: the record on this computer is new, or it was lost.
+    async fn look(&mut self, built: &Built<'_>) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
+        let mut stored = BTreeMap::new();
+        for (key, session) in &built.open {
+            if self.has_looked(key) {
+                continue;
+            }
+            match self.held(key).await {
+                Ok(reply) => {
+                    stored.insert(key.clone(), names_in(&reply));
+                }
+                Err(why) => self.failed(why, &session.id)?,
+            }
+        }
+        Ok(stored)
+    }
+
+    fn has_looked(&self, key: &str) -> bool {
+        let known = self.state.conversations.get(key);
+        known.is_some_and(|known| known.looked)
+    }
+
+    /// After a lost state: the conversations that had the messages which they share with
+    /// others, as the database shows it. One whose first part is stored as it is made
+    /// alone comes before one of which only something is stored.
+    async fn first_ones(
+        &mut self,
+        built: &Built<'_>,
+        stored: &BTreeMap<String, Vec<String>>,
         clean: &Cleaner,
-    ) -> BTreeMap<String, Option<BTreeSet<String>>> {
+        files: &MapFiles,
+    ) -> anyhow::Result<Vec<String>> {
+        let is_stored = |key: &String| stored.get(key).is_some_and(|names| !names.is_empty());
+        let open: Vec<_> = built
+            .open
+            .iter()
+            .filter(|(key, _)| is_stored(key))
+            .collect();
+        let mut first = Vec::new();
+        for (key, session) in &open {
+            let Some(begin) = session.messages.first().map(|message| &message.uuid) else {
+                continue;
+            };
+            let repeats = |(other, session): &(String, &Session)| {
+                other != key
+                    && session
+                        .messages
+                        .iter()
+                        .any(|message| message.uuid == *begin)
+            };
+            if !built.open.iter().any(repeats) {
+                continue;
+            }
+            let known = self.state.conversations.get(key);
+            let alone = files.parts_of(session, &|_| false, clean, known);
+            let Some(part) = alone.first() else { continue };
+            match self.is_stored(part).await {
+                Ok(true) => first.push(key.clone()),
+                Ok(false) => {}
+                Err(why) => self.failed(why, &session.id)?,
+            }
+        }
+        first.extend(open.into_iter().map(|(key, _)| key.clone()));
+        Ok(first)
+    }
+
+    /// Of what `look` found, mark what the settings of now would not send. A part that is
+    /// not made any more cannot be checked, and it can be the last copy, so it stays.
+    async fn sweep(
+        &mut self,
+        built: &Built<'_>,
+        mut stored: BTreeMap<String, Vec<String>>,
+    ) -> anyhow::Result<()> {
+        for (session, parts) in &built.talks {
+            let key = conversation_key(&session.id);
+            let Some(mut names) = stored.remove(&key) else {
+                continue;
+            };
+            let known = self.state.conversations.get(&key);
+            names.retain(|name| known.is_none_or(|known| !known.parts.contains_key(name)));
+            let mut whole = true;
+            for part in parts {
+                let count = names.len();
+                names.retain(|name| *name != part.part);
+                if names.len() == count || part.cuts.is_empty() {
+                    continue;
+                }
+                match self.is_stored(part).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let known = self.state.known(&key);
+                        known.parts.entry(part.part.clone()).or_default().goes = true;
+                    }
+                    Err(why) => {
+                        self.failed(why, &session.id)?;
+                        whole = false;
+                    }
+                }
+            }
+            if !names.is_empty() {
+                self.summary.unchecked_parts += names.len() as u64;
+                (self.tell)(&format!(
+                    "{}: the database holds {} parts that this computer has no record of and \
+                     cannot check. They stay. `forget --yes` and then `--again` replace them",
+                    session.id,
+                    names.len()
+                ));
+            }
+            let known = self.state.known(&key);
+            known.session.clone_from(&session.id);
+            known.looked = whole;
+        }
+        Ok(())
+    }
+
+    /// Whether the database holds this part as it is.
+    async fn is_stored(&self, part: &Part) -> Result<bool, Ended> {
+        let asked = asked_of(part);
+        let ask = async || self.backend.put(asked.clone()).await;
+        Ok(question(ask).await?["held"] == true)
+    }
+
+    /// What is marked to go: by conversation, and `None` for all of it.
+    fn removals(&self) -> BTreeMap<String, Option<BTreeSet<String>>> {
         let mut removals = BTreeMap::new();
-        let parts = built.names();
         for (key, known) in &self.state.conversations {
-            if built.keeps(key) {
-                if !known.parts.is_empty() {
+            if matches!(known.mark, Mark::Withheld | Mark::Forgotten) {
+                if !known.looked || !known.parts.is_empty() {
                     removals.insert(key.clone(), None);
                 }
                 continue;
             }
-            let goes = |(name, part): &(&String, &KnownPart)| {
-                let now = parts.get(key).map(|names| names.get(name.as_str()));
-                // Made anew by the settings of now, and the same as what is stored.
-                if now.flatten().is_some_and(|sha256| *sha256 == part.sha256) {
-                    return false;
-                }
-                now.is_some_and(|now| now.is_none())
-                    || part.folders.iter().any(|text| clean.names_private(text))
-            };
-            let names: BTreeSet<String> = known
-                .parts
-                .iter()
-                .filter(goes)
-                .map(|(name, _)| name.clone())
-                .collect();
+            let names = known.parts.iter().filter(|(_, part)| part.goes);
+            let names: BTreeSet<String> = names.map(|(name, _)| name.clone()).collect();
             if !names.is_empty() {
                 removals.insert(key.clone(), Some(names));
             }
@@ -588,10 +801,19 @@ impl<B: TalkBackend> Run<'_, B> {
         removals
     }
 
-    fn would_do(&mut self, built: &Built, removals: &BTreeMap<String, Option<BTreeSet<String>>>) {
-        for (key, names) in removals {
-            let known = &self.state.conversations[key];
-            let count = names.as_ref().map_or(known.parts.len(), BTreeSet::len);
+    async fn would_do(&mut self, built: &Built<'_>) -> anyhow::Result<()> {
+        for (key, names) in self.removals() {
+            let count = match names {
+                Some(names) => names.len(),
+                None if self.has_looked(&key) => self.state.known(&key).parts.len(),
+                None => match self.held(&key).await {
+                    Ok(reply) => names_in(&reply).len(),
+                    Err(why) => {
+                        self.failed(why, &key)?;
+                        continue;
+                    }
+                },
+            };
             self.summary.removed_parts += count as u64;
         }
         for (session, parts) in &built.talks {
@@ -621,6 +843,7 @@ impl<B: TalkBackend> Run<'_, B> {
             self.summary.sent.parts += sent.parts;
             self.summary.sent.bytes += sent.bytes;
         }
+        Ok(())
     }
 
     fn is_known(&self, part: &Part) -> bool {
@@ -645,48 +868,8 @@ impl<B: TalkBackend> Run<'_, B> {
 
     /// Everything that must go, before anything is sent. A removal that fails keeps no
     /// other from its turn, however many they are.
-    async fn take_out(
-        &mut self,
-        built: &Built<'_>,
-        mut removals: BTreeMap<String, Option<BTreeSet<String>>>,
-    ) -> anyhow::Result<()> {
-        let mut whole = true;
-        // This file is new, or it was lost. Then the database can hold what is not known
-        // here: a conversation that became private, or more parts than there are now.
-        if !self.state.swept {
-            for key in built.withheld.iter().chain(&built.forgotten) {
-                removals.insert(key.clone(), None);
-            }
-            let names = built.names();
-            for (session, _) in &built.talks {
-                let key = conversation_key(&session.id);
-                let held = match self.held(&key).await {
-                    Ok(reply) => reply,
-                    Err(why) => {
-                        self.failed(why, &session.id)?;
-                        whole = false;
-                        continue;
-                    }
-                };
-                let held = held["keys"].as_array().into_iter().flatten();
-                let old: BTreeSet<String> = held
-                    .filter_map(Value::as_str)
-                    .filter(|name| {
-                        names
-                            .get(&key)
-                            .is_some_and(|names| !names.contains_key(name))
-                    })
-                    .map(str::to_owned)
-                    .collect();
-                if !old.is_empty() {
-                    let all = removals.entry(key).or_insert_with(|| Some(BTreeSet::new()));
-                    if let Some(names) = all {
-                        names.extend(old);
-                    }
-                }
-            }
-        }
-        for (key, names) in removals {
+    async fn take_out(&mut self) -> anyhow::Result<()> {
+        for (key, names) in self.removals() {
             let calls: Vec<Value> = match &names {
                 None => vec![json!({"conversation": key, "dry_run": false})],
                 Some(names) => {
@@ -699,34 +882,30 @@ impl<B: TalkBackend> Run<'_, B> {
                 let reply = match self.remove(&key, &call).await {
                     Ok(reply) => reply,
                     Err(why) => {
-                        let known = self.state.conversations.get(&key);
-                        let id = known.map_or(&key, |known| &known.session).clone();
+                        let known = self.state.known(&key);
+                        let is_named = !known.session.is_empty();
+                        let id = if is_named {
+                            known.session.clone()
+                        } else {
+                            key.clone()
+                        };
                         self.failed(why, &id)?;
-                        whole = false;
                         continue;
                     }
                 };
                 self.summary.removed_parts += reply["parts"].as_u64().unwrap_or(0);
                 self.summary.links_to_removed += links_in(&reply);
-                if let Some(known) = self.state.conversations.get_mut(&key) {
-                    match call["parts"].as_array() {
-                        None => {
-                            known.parts.clear();
-                            known.files.clear();
-                        }
-                        Some(names) => {
-                            for name in names.iter().filter_map(Value::as_str) {
-                                known.parts.remove(name);
-                            }
+                let known = self.state.known(&key);
+                match call["parts"].as_array() {
+                    None => known.is_away(),
+                    Some(names) => {
+                        for name in names.iter().filter_map(Value::as_str) {
+                            known.parts.remove(name);
                         }
                     }
                 }
                 self.save()?;
             }
-        }
-        if whole && !self.state.swept {
-            self.state.swept = true;
-            self.save()?;
         }
         Ok(())
     }
@@ -757,6 +936,10 @@ impl<B: TalkBackend> Run<'_, B> {
         };
         let mut talks = Vec::new();
         for (session, parts) in &built.talks {
+            // No answer said what the database holds of it, so its turn is the next run.
+            if !self.has_looked(&conversation_key(&session.id)) {
+                continue;
+            }
             let mut new: Vec<&Part> = parts.iter().filter(|part| !self.is_known(part)).collect();
             new.sort_by_key(|part| failed_before(part));
             talks.push((session, parts, new));
@@ -779,9 +962,14 @@ impl<B: TalkBackend> Run<'_, B> {
                 let there: HashSet<&String> = session.messages.iter().map(|m| &m.uuid).collect();
                 known.uuids.retain(|uuid| there.contains(uuid));
             }
+            let mut unsure: BTreeSet<&str> = BTreeSet::new();
             for part in &new {
                 let held = known.parts.entry(part.part.clone()).or_default();
                 held.folders.extend(part.folders.iter().cloned());
+                // Until an answer comes, either text can be stored.
+                if std::mem::take(&mut held.sha256).is_empty() {
+                    unsure.insert(&part.part);
+                }
             }
             let before = known.clone();
             let linked: BTreeSet<&str> = new
@@ -794,12 +982,15 @@ impl<B: TalkBackend> Run<'_, B> {
             let mut named: BTreeMap<&String, BTreeMap<&String, String>> = BTreeMap::new();
             for message in &session.messages {
                 for file in &message.files {
-                    let Some(key) = files.key_of(message, Path::new(&file.path), Some(&before))
-                    else {
+                    let held = before.files.get(&file.path);
+                    let key = files.key_of(message, Path::new(&file.path), Some(&before));
+                    // Without a file here, the one before it must not count for this
+                    // message either.
+                    let Some(key) = key.or_else(|| held.map(|_| String::new())) else {
                         continue;
                     };
-                    let held = before.files.get(&file.path);
-                    if linked.contains(key.as_str())
+                    if key.is_empty()
+                        || linked.contains(key.as_str())
                         || held.is_some_and(|held| held.values().any(|held| *held == key))
                     {
                         named
@@ -823,7 +1014,7 @@ impl<B: TalkBackend> Run<'_, B> {
             let mut went_through = false;
             let mut failed_parts = 0;
             for part in new {
-                let stored = match self.one(part).await? {
+                let stored = match self.one(part, unsure.contains(&*part.part)).await? {
                     Ok(stored) => stored,
                     Err(why) => {
                         let name = format!("{} {}", session.id, part.part);
@@ -863,6 +1054,7 @@ impl<B: TalkBackend> Run<'_, B> {
                     sha256: part.sha256.clone(),
                     folders: part.folders.clone(),
                     failed: false,
+                    goes: false,
                 };
                 known.parts.insert(part.part.clone(), now);
                 self.save()?;
@@ -877,8 +1069,9 @@ impl<B: TalkBackend> Run<'_, B> {
         Ok(())
     }
 
-    /// Store one part. The answer says whether it was new to the database.
-    async fn one(&self, part: &Part) -> anyhow::Result<Result<bool, Ended>> {
+    /// Store one part. The answer says whether it was new to the database. When this
+    /// computer is `unsure` whether it is there, it asks first.
+    async fn one(&self, part: &Part, unsure: bool) -> anyhow::Result<Result<bool, Ended>> {
         // Someone can have made a folder private while the run goes on.
         let now = (self.place.now)()?;
         anyhow::ensure!(
@@ -886,20 +1079,14 @@ impl<B: TalkBackend> Run<'_, B> {
             "the settings file changed while the run went on. Nothing more was sent, and the \
              next run goes by the new settings"
         );
-        let asked = json!({
-            "conversation": part.conversation, "part": part.part, "sha256": part.sha256,
-        });
-        let ask = async || self.backend.put(asked.clone()).await;
-        let known = self.state.conversations.get(&part.conversation);
-        let known = known.and_then(|known| known.parts.get(&part.part));
-        if known.is_none_or(|known| known.sha256.is_empty()) {
-            match question(&ask).await {
-                Ok(reply) if reply["held"] == true => return Ok(Ok(false)),
-                Ok(_) => {}
+        if unsure {
+            match self.is_stored(part).await {
+                Ok(true) => return Ok(Ok(false)),
+                Ok(false) => {}
                 Err(why) => return Ok(Err(why)),
             }
         }
-        let mut whole = asked.clone();
+        let mut whole = asked_of(part);
         whole["body"] = part.body.clone();
         let put = async || self.backend.put(whole.clone()).await;
         Ok(match patiently(put).await {
@@ -911,17 +1098,62 @@ impl<B: TalkBackend> Run<'_, B> {
             })),
             // No answer: the part can be stored all the same, or only this one takes too
             // long, or the way is cut.
-            Err(Ended::Failed(error)) if error.code == TRANSPORT => match question(&ask).await {
-                Ok(reply) if reply["held"] == true => Ok(true),
-                Err(Ended::Run(lost)) => Err(Ended::Run(lost)),
-                _ => Err(Ended::Failed(error)),
-            },
+            Err(Ended::Failed(error)) if error.code == TRANSPORT => {
+                match self.is_stored(part).await {
+                    Ok(true) => Ok(true),
+                    Err(Ended::Run(lost)) => Err(Ended::Run(lost)),
+                    _ => Err(Ended::Failed(error)),
+                }
+            }
             Err(why) => Err(why),
         })
     }
 }
 
 impl Built<'_> {
+    /// Make the parts. The keys in `first` had the messages that they share before.
+    pub(crate) fn make_parts(
+        &mut self,
+        state: &State,
+        clean: &Cleaner,
+        files: &MapFiles,
+        first: &[String],
+    ) {
+        // A message belongs to one conversation: to the one that this computer knows it
+        // by, else to one that is kept here, so that no other session that repeats it
+        // sends it, else to one that the database holds, and else to the earliest.
+        let mut owners: HashMap<&str, &str> = HashMap::new();
+        for (key, known) in &state.conversations {
+            for uuid in &known.uuids {
+                owners.entry(uuid).or_insert(key);
+            }
+        }
+        let held = first
+            .iter()
+            .filter_map(|key| self.open.iter().find(|(open, _)| open == key));
+        for (key, session) in self.back.iter().chain(held).chain(&self.open) {
+            for message in &session.messages {
+                owners.entry(&message.uuid).or_insert(key);
+            }
+        }
+        for (key, session) in &self.open {
+            let known = state.conversations.get(key);
+            // Something was taken out of such a message, and nobody knows where it is now.
+            let has_changed = |message: &&Message| {
+                let cut = known.and_then(|known| known.cuts.get(&message.uuid));
+                cut.is_some_and(|cut| !cut.fits(&message.text))
+            };
+            let changed = session.messages.iter().filter(has_changed);
+            let changed: HashSet<&str> = changed.map(|message| &*message.uuid).collect();
+            self.withheld_messages += changed.len() as u64;
+            let left_out = |uuid: &str| {
+                changed.contains(uuid) || owners.get(uuid).is_some_and(|owner| owner != key)
+            };
+            let parts = files.parts_of(session, &left_out, clean, known);
+            self.talks.push((session, parts));
+        }
+    }
+
     pub(crate) fn withheld(&self, key: &str) -> bool {
         self.withheld.contains(key)
     }
@@ -930,22 +1162,32 @@ impl Built<'_> {
         self.forgotten.contains(key)
     }
 
+    pub(crate) fn is_shorter(&self, key: &str) -> bool {
+        self.shorter.iter().any(|id| conversation_key(id) == key)
+    }
+
     fn keeps(&self, key: &str) -> bool {
         self.withheld(key) || self.forgotten(key)
     }
+}
 
-    /// The names of the parts of each conversation, with their hashes.
-    fn names(&self) -> HashMap<String, BTreeMap<&str, &str>> {
-        let mut names = HashMap::new();
-        for (session, parts) in &self.talks {
-            let of = parts
-                .iter()
-                .map(|part| (part.part.as_str(), part.sha256.as_str()))
-                .collect();
-            names.insert(conversation_key(&session.id), of);
-        }
-        names
-    }
+/// The question whether the database holds this part.
+fn asked_of(part: &Part) -> Value {
+    json!({"conversation": part.conversation, "part": part.part, "sha256": part.sha256})
+}
+
+/// The names of the parts in an answer about a conversation.
+fn names_in(reply: &Value) -> Vec<String> {
+    let names = reply["keys"].as_array().into_iter().flatten();
+    names.filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+/// The call that failed below an error of the map.
+fn without_context(error: anyhow::Error) -> ToolError {
+    error.downcast().unwrap_or_else(|error| ToolError {
+        code: "MAP".into(),
+        message: format!("{error:#}"),
+    })
 }
 
 /// The links that somebody made to what a removal took.
@@ -954,21 +1196,24 @@ pub(crate) fn links_in(reply: &Value) -> u64 {
     links.map_or(0, |links| links.values().filter_map(Value::as_u64).sum())
 }
 
-/// Note the messages of a session as the ones of this conversation, without those that
+/// Note the messages of each session as the ones of its conversation, without those that
 /// another one has already.
-fn claim(state: &mut State, key: &str, session: &Session) {
-    let others = state
-        .conversations
-        .iter()
-        .filter(|(other, _)| *other != key);
-    let others: HashSet<&String> = others.flat_map(|(_, known)| &known.uuids).collect();
-    let uuids = session.messages.iter().map(|message| &message.uuid);
-    let own: Vec<String> = uuids
-        .filter(|uuid| !others.contains(uuid))
-        .cloned()
-        .collect();
-    let known = state.conversations.entry(key.to_owned()).or_default();
-    known.uuids.extend(own);
+fn claim(state: &mut State, sessions: &[(String, &Session)]) {
+    let mut owners: HashMap<String, String> = HashMap::new();
+    for (key, known) in &state.conversations {
+        for uuid in &known.uuids {
+            owners.insert(uuid.clone(), key.clone());
+        }
+    }
+    for (key, session) in sessions {
+        let known = state.known(key);
+        for message in &session.messages {
+            let owner = owners.entry(message.uuid.clone());
+            if owner.or_insert_with(|| key.clone()) == key {
+                known.uuids.insert(message.uuid.clone());
+            }
+        }
+    }
 }
 
 /// Take one conversation out for good, or say what would go.
@@ -990,19 +1235,17 @@ pub(crate) async fn forget<B: TalkBackend>(
     let Some((state, file)) = write else {
         return patiently(make).await.map_err(told);
     };
-    let known = state.conversations.entry(key.to_owned()).or_default();
-    known.forgotten = true;
+    let known = state.known(key);
+    known.mark = Mark::Forgotten;
+    known.looked = false;
     if let Some(session) = session {
         known.session.clone_from(&session.id);
         known.cwd.extend(session.cwds.iter().cloned());
-        claim(state, key, session);
+        claim(state, &[(key.to_owned(), session)]);
     }
     file.write(state)?;
     let reply = patiently(make).await.map_err(told)?;
-    if let Some(known) = state.conversations.get_mut(key) {
-        known.parts.clear();
-        known.files.clear();
-    }
+    state.known(key).is_away();
     file.write(state)?;
     Ok(reply)
 }
@@ -1135,6 +1378,15 @@ mod tests {
         }
 
         async fn map(&self) -> anyhow::Result<Stored> {
+            // Not among the calls that `told` gives.
+            if let Some(error) = self
+                .on
+                .borrow_mut()
+                .as_mut()
+                .and_then(|on| on("map", &json!({})))
+            {
+                return Err(error.into());
+            }
             Ok(Stored {
                 revision: 1,
                 rows: self.rows.borrow().clone(),
@@ -1263,6 +1515,24 @@ mod tests {
             std::fs::remove_file(file).unwrap();
         }
 
+        /// Name `app/secrets.env` as a file of secrets, with this text.
+        fn name_secrets(&mut self, text: &str) {
+            write(self.root(), "app/secrets.env", text);
+            let path = self.root().join("app/secrets.env");
+            std::fs::set_permissions(path, PermissionsExt::from_mode(0o600)).unwrap();
+            self.settings.secrets = vec!["app/secrets.env".into()];
+        }
+
+        /// The run of `--again`.
+        async fn again(&self, id: &str) -> anyhow::Result<()> {
+            let asked = Asked {
+                again: Some(conversation_key(id)),
+                ..Asked::default()
+            };
+            let now = settings_of(&serde_yaml_of(&self.settings));
+            self.run_as(asked, now).await.0
+        }
+
         fn make_private(&mut self, folder: &str) {
             std::fs::create_dir_all(self.root().join(folder)).unwrap();
             self.settings.private.push(folder.into());
@@ -1342,12 +1612,10 @@ mod tests {
         assert_eq!((summary.withheld, summary.sessions), (1, 2));
         assert!(!lines.contains(ONE) && !lines.contains("Secret"), "{lines}");
         assert_eq!((home.backend.parts(ONE), home.backend.parts(TWO)), (0, 1));
-        assert!(
-            !home
-                .state()
-                .conversations
-                .contains_key(&conversation_key(ONE))
-        );
+        // Its key is kept, and not where it was held.
+        let state = home.identity.path().join("conversations.json");
+        let state = std::fs::read_to_string(state).unwrap();
+        assert!(state.contains(&conversation_key(ONE)) && !state.contains("Secret"));
         // Only the first run asks for a removal of what it does not know.
         home.backend.told();
         home.run().await;
@@ -1394,9 +1662,16 @@ mod tests {
             assert_eq!((home.backend.parts(ONE), home.backend.parts(TWO)), (0, 1));
             home.run().await;
             assert!(home.backend.told().is_empty());
-            // Open again: it comes back when its file is there.
+            // The folder is gone, and so is its entry. What was held back stays so, until
+            // the person asks for it by name.
             home.settings = Settings::default();
-            home.run().await;
+            let (told, summary, lines) = home.run_as(Asked::default(), Settings::default()).await;
+            told.unwrap();
+            assert!(home.backend.told().is_empty());
+            assert_eq!(summary.withheld, u64::from(!file_is_gone));
+            assert_eq!(lines.contains("--again"), !file_is_gone, "{lines}");
+            assert!(!lines.contains(ONE), "{lines}");
+            assert_eq!(home.again(ONE).await.is_ok(), !file_is_gone);
             assert_eq!(home.backend.parts(ONE), usize::from(!file_is_gone));
         }
     }
@@ -1486,17 +1761,19 @@ mod tests {
         home.make_private("Secret");
         home.backend.told();
         home.run().await;
-        // The two removals come in the order of the keys, which are hashes.
-        let mut told = home.backend.told();
-        told[1..3].sort();
-        assert_eq!(told, ["dall", "-all", "-t0002,t0003", "?t0001", "+t0001"]);
-        assert_eq!((home.backend.parts(ONE), home.backend.parts(TWO)), (1, 0));
+        // What this computer cannot check stays.
+        assert_eq!(home.backend.told(), ["dall", "-all", "?t0001", "+t0001"]);
+        assert_eq!((home.backend.parts(ONE), home.backend.parts(TWO)), (3, 0));
 
         home.lose_the_state();
-        let summary = home.run().await;
+        let now = settings_of(&serde_yaml_of(&home.settings));
+        let (told, summary, lines) = home.run_as(Asked::default(), now).await;
+        told.unwrap();
         assert_eq!((summary.held_parts, summary.sent.parts), (1, 0));
+        assert_eq!(summary.unchecked_parts, 2);
+        assert!(lines.contains("2 parts"), "{lines}");
         assert!(!home.backend.told().iter().any(|call| call.starts_with('+')));
-        assert!(home.state().swept);
+        assert_eq!(home.run().await.unchecked_parts, 0);
     }
 
     #[tokio::test]
@@ -1634,7 +1911,7 @@ mod tests {
         assert_eq!(take_out(&home, ONE).await.unwrap()["removed"], true);
         assert_eq!(home.backend.parts(ONE), 0);
         home.backend.told();
-        // Another session goes on from it and repeats its messages.
+        // Another session goes on from it and repeats its messages. It goes with it.
         home.session(
             TWO,
             &[
@@ -1642,20 +1919,38 @@ mod tests {
                 (9, "user", "demo", "Something new"),
             ],
         );
-        let summary = home.run().await;
-        assert_eq!((summary.forgotten, home.backend.parts(ONE)), (1, 0));
+        let (told, summary, lines) = home.run_as(Asked::default(), Settings::default()).await;
+        told.unwrap();
+        assert_eq!((summary.forgotten, home.backend.parts(ONE)), (2, 0));
+        assert_eq!(home.backend.parts(TWO), 0);
+        assert!(lines.contains(TWO) && lines.contains("--again"), "{lines}");
+        let (.., lines) = home.run_as(Asked::default(), Settings::default()).await;
+        assert!(!lines.contains(TWO), "told once: {lines}");
+
+        assert!(home.again(THREE).await.is_err());
+        home.again(TWO).await.unwrap();
         let text = home.backend.text(TWO, "t0001");
         assert!(text.contains("Something new") && !text.contains("First"));
+        home.run().await;
+        assert_eq!((home.backend.parts(ONE), home.backend.parts(TWO)), (0, 1));
+        home.again(ONE).await.unwrap();
+        assert_eq!((home.backend.parts(ONE), home.backend.parts(TWO)), (3, 1));
+    }
 
-        let again = |id: &str| Asked {
-            dry_run: false,
-            again: Some(conversation_key(id)),
-        };
-        let (told, ..) = home.run_as(again(TWO), Settings::default()).await;
-        assert!(told.unwrap_err().to_string().contains("taken out"));
-        let (told, ..) = home.run_as(again(ONE), Settings::default()).await;
-        told.unwrap();
-        assert_eq!(home.backend.parts(ONE), 3);
+    /// Also one that was sent before.
+    #[tokio::test]
+    async fn a_continuation_is_forgotten_with_its_beginning() {
+        let home = Home::new();
+        home.session(ONE, &[(1, "user", "demo", "Hello")]);
+        let both = [(1, "user", "demo", "Hello"), (2, "user", "demo", "More")];
+        home.session(TWO, &both);
+        // This one stood before, and does not go.
+        home.session(THREE, &[(0, "user", "demo", "Zero")]);
+        home.run().await;
+        assert_eq!(home.backend.parts(TWO), 1);
+        take_out(&home, ONE).await.unwrap();
+        assert_eq!(home.run().await.removed_parts, 1);
+        assert_eq!((home.backend.parts(TWO), home.backend.parts(THREE)), (0, 1));
     }
 
     /// The mark comes first, so a removal that fails is made up for.
@@ -1671,6 +1966,21 @@ mod tests {
         *home.backend.on.borrow_mut() = None;
         assert_eq!(home.run().await.removed_parts, 3);
         assert_eq!(home.backend.parts(ONE), 0);
+
+        // Also when this computer knew nothing of it.
+        home.session(TWO, &[(40, "user", "demo", "Other")]);
+        home.run().await;
+        home.lose_the_state();
+        home.delete(TWO);
+        home.backend
+            .fails(|tool, _| (tool == "forget").then(|| error(TRANSPORT)));
+        take_out(&home, TWO).await.unwrap_err();
+        *home.backend.on.borrow_mut() = None;
+        home.run().await;
+        assert_eq!(home.backend.parts(TWO), 0);
+        home.backend.told();
+        home.run().await;
+        assert!(home.backend.told().is_empty());
     }
 
     #[tokio::test]
@@ -1686,7 +1996,7 @@ mod tests {
         told.unwrap();
         assert_eq!((summary.sent.parts, summary.sent.conversations), (4, 2));
         assert!(lines.contains(&format!("{ONE}: 3 parts")), "{lines}");
-        assert!(home.backend.told().is_empty());
+        assert_eq!(home.backend.told(), ["dall", "dall"]);
         assert_eq!(std::fs::read_dir(home.identity.path()).unwrap().count(), 0);
 
         home.run().await;
@@ -1700,6 +2010,235 @@ mod tests {
         assert!(!lines.contains(TWO), "{lines}");
         assert!(home.backend.told().is_empty());
         assert_eq!(home.state(), before);
+
+        // Without the state it asks what a run would remove.
+        home.lose_the_state();
+        let settings = settings_of(&serde_yaml_of(&home.settings));
+        let (told, summary, lines) = home.run_as(dry(), settings).await;
+        told.unwrap();
+        assert_eq!(summary.removed_parts, 1);
+        assert!(lines.contains("no record"), "{lines}");
+        assert_eq!(home.backend.told(), ["dall", "dall"]);
+        assert!(!home.identity.path().join("conversations.json").exists());
+    }
+
+    /// The stored part is newer than what this computer has an answer for.
+    #[tokio::test(start_paused = true)]
+    async fn a_part_without_an_answer_is_not_taken_for_the_old_one() {
+        let mut home = Home::new();
+        let old = [(1, "user", "demo", "Hello")];
+        home.session(ONE, &old);
+        home.run().await;
+        home.session(
+            ONE,
+            &[old[0], (2, "assistant", "demo", "See ~/Papers/a.md")],
+        );
+        *home.backend.lose_answers.borrow_mut() = 1;
+        home.backend.fails(|tool, call| {
+            (tool == "put" && call["body"].is_null()).then(|| error(TRANSPORT))
+        });
+        let (told, ..) = home.run_as(Asked::default(), Settings::default()).await;
+        told.unwrap_err();
+        assert!(home.backend.text(ONE, "t0001").contains("Papers"));
+        *home.backend.on.borrow_mut() = None;
+        // Made anew it is the old text again.
+        home.session(ONE, &old);
+        home.make_private("Papers");
+        home.run().await;
+        assert!(!home.backend.text(ONE, "t0001").contains("Papers"));
+    }
+
+    /// The settings follow a secret that was rotated or a folder that is gone. That brings
+    /// nothing back.
+    #[tokio::test]
+    async fn what_the_settings_took_out_stays_out() {
+        let mut home = Home::new();
+        home.make_private("Papers");
+        home.name_secrets("KEY=planted-value-1\n");
+        let title = json!({"type": "custom-title", "customTitle": "On planted-value-1"});
+        let text = "It is planted-value-1.\nSee ~/Papers/a.md\nand go on";
+        let path = format!("sessions/p/{ONE}.jsonl");
+        let lines = home.line(1, "user", "demo", text, None) + &format!("{title}\n");
+        write(home.root(), &path, &lines);
+        home.run().await;
+        home.backend.told();
+
+        home.name_secrets("KEY=other-value-22\n");
+        home.settings.private.clear();
+        home.run().await;
+        assert!(home.backend.told().is_empty());
+        home.settings.secrets.clear();
+        let more = home.line(2, "user", "demo", "More", None);
+        write(home.root(), &path, &(lines.clone() + &more));
+        home.run().await;
+        let clean = |home: &Home, more: &str| {
+            let held = json!(home.backend.held.borrow().values().collect::<Vec<_>>()).to_string();
+            assert!(
+                !held.contains("planted") && !held.contains("Papers"),
+                "{held}"
+            );
+            assert!(held.contains(more), "{held}");
+        };
+        clean(&home, "More");
+        let state = home.identity.path().join("conversations.json");
+        let state = std::fs::read_to_string(state).unwrap();
+        assert!(!state.contains("planted") && !state.contains("Papers"));
+
+        // The message is not the one that the places are about.
+        let moved = lines.replace("It is planted", "Now it is planted");
+        write(home.root(), &path, &(moved + &more));
+        let summary = home.run().await;
+        assert_eq!(summary.withheld_messages, 1);
+        clean(&home, "More");
+
+        write(home.root(), &path, &(lines + &more));
+        home.run().await;
+        home.again(ONE).await.unwrap();
+        assert!(home.backend.text(ONE, "t0001").contains("planted-value-1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_part_with_a_newly_named_secret_goes_before_it_is_sent() {
+        let mut home = Home::new();
+        home.session(ONE, &[(1, "user", "demo", "It is planted-value-1")]);
+        home.run().await;
+        home.name_secrets("KEY=planted-value-1\n");
+        home.backend.told();
+        home.backend
+            .fails(|tool, _| (tool == "forget").then(|| error("SERVICE_ERROR")));
+        let now = || settings_of(&serde_yaml_of(&home.settings));
+        home.backend.fails(|_, call| {
+            (call["body"].is_object() || call["dry_run"] == false).then(|| error("SERVICE_ERROR"))
+        });
+        home.run_as(Asked::default(), now()).await.0.unwrap_err();
+        // The removal is tried again as long as the part is there.
+        home.backend
+            .fails(|_, call| call["body"].is_object().then(|| error("SERVICE_ERROR")));
+        home.run_as(Asked::default(), now()).await.0.unwrap_err();
+        assert_eq!(home.backend.parts(ONE), 0);
+        *home.backend.on.borrow_mut() = None;
+        home.run().await;
+        assert!(!home.backend.text(ONE, "t0001").contains("planted"));
+
+        // The same when the state is lost.
+        let text = "And planted-value-2 too";
+        home.session(TWO, &[(2, "user", "demo", text)]);
+        home.run().await;
+        home.lose_the_state();
+        home.name_secrets("A=planted-value-1\nB=planted-value-2\n");
+        // Without an answer to its question nothing is decided, and it is asked again.
+        let now = settings_of(&serde_yaml_of(&home.settings));
+        home.backend
+            .fails(|tool, _| (tool == "put").then(|| error("SERVICE_ERROR")));
+        home.run_as(Asked::default(), now).await.0.unwrap_err();
+        assert_eq!(home.backend.parts(TWO), 1);
+        home.backend
+            .fails(|_, call| call["body"].is_object().then(|| error("SERVICE_ERROR")));
+        let now = settings_of(&serde_yaml_of(&home.settings));
+        home.run_as(Asked::default(), now).await.0.unwrap_err();
+        assert_eq!((home.backend.parts(ONE), home.backend.parts(TWO)), (1, 0));
+    }
+
+    /// Each conversation is looked at once, also one that could not be read before.
+    #[tokio::test]
+    async fn a_conversation_that_was_not_there_after_a_lost_state_is_looked_at_later() {
+        for broken in [true, false] {
+            let mut home = Home::new();
+            home.session(ONE, &[(1, "user", "Secret", "Hello")]);
+            home.run().await;
+            home.lose_the_state();
+            home.make_private("Secret");
+            if broken {
+                write(home.root(), &format!("sessions/p/{ONE}.jsonl"), "x\n");
+            } else {
+                home.delete(ONE);
+            }
+            let now = settings_of(&serde_yaml_of(&home.settings));
+            let (told, ..) = home.run_as(Asked::default(), now).await;
+            assert_eq!(told.is_err(), broken);
+            assert_eq!(home.backend.parts(ONE), 1);
+            home.session(ONE, &[(1, "user", "Secret", "Hello")]);
+            home.run().await;
+            assert_eq!(home.backend.parts(ONE), 0);
+        }
+    }
+
+    /// Its id comes first in the order, and the other one was sent first.
+    #[tokio::test]
+    async fn after_a_lost_state_a_message_stays_in_its_conversation() {
+        let home = Home::new();
+        let both = [(1, "user", "demo", "Hello"), (2, "user", "demo", "More")];
+        home.session(TWO, &both[..1]);
+        home.run().await;
+        home.session(ONE, &both);
+        home.run().await;
+        let before = home.backend.held.borrow().clone();
+        home.lose_the_state();
+        home.run().await;
+        assert_eq!(*home.backend.held.borrow(), before);
+        // A new one does not take it from the one that the database holds.
+        home.lose_the_state();
+        take_out(&home, ONE).await.unwrap();
+        home.lose_the_state();
+        home.run().await;
+        assert!(home.backend.text(TWO, "t0001").contains("Hello"));
+        assert!(!home.backend.text(ONE, "t0001").contains("Hello"));
+    }
+
+    /// The map is older than the talk.
+    #[tokio::test]
+    async fn a_new_message_does_not_link_to_a_file_that_was_renamed() {
+        let home = Home::new();
+        home.row("k1", "root", "todo.md", "file");
+        let path = format!("sessions/p/{ONE}.jsonl");
+        let old = home.line(1, "assistant", "demo", "First", Some("todo.md"));
+        write(home.root(), &path, &old);
+        home.run().await;
+        home.backend.rows.borrow_mut()[0].name = "old.md".into();
+        let new = home.line(2, "user", "demo", &"word ".repeat(LONG / 5), None)
+            + &home.line(3, "user", "demo", "Second", None)
+            + &home.line(4, "assistant", "demo", "Changed", Some("todo.md"));
+        write(home.root(), &path, &(old + &new));
+        home.run().await;
+        let keys = |part: &str| {
+            let held = home.backend.held.borrow();
+            let files = &held[&(conversation_key(ONE), part.to_owned())]["files"];
+            let files = files.as_array().unwrap().iter();
+            files
+                .map(|file| file["key"].to_string())
+                .collect::<String>()
+        };
+        assert_eq!((&*keys("t0001"), &*keys("t0002")), ("\"k1\"", ""));
+        home.backend.told();
+        home.run().await;
+        assert!(home.backend.told().is_empty());
+        home.row("k2", "root", "todo.md", "file");
+        home.run().await;
+        assert_eq!((&*keys("t0001"), &*keys("t0002")), ("\"k1\"", "\"k2\""));
+        home.backend.told();
+        home.run().await;
+        assert!(home.backend.told().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removals_need_no_map() {
+        let mut home = Home::new();
+        home.session(ONE, &[(1, "user", "Secret", "Hello")]);
+        home.run().await;
+        home.make_private("Secret");
+        home.session(TWO, &[(2, "user", "demo", "Other")]);
+        home.backend
+            .fails(|tool, _| (tool == "map").then(|| error("SERVICE_ERROR")));
+        let now = settings_of(&serde_yaml_of(&home.settings));
+        let (told, summary, _) = home.run_as(Asked::default(), now).await;
+        assert!(told.unwrap_err().to_string().contains("map"));
+        assert_eq!((summary.removed_parts, summary.sent.parts), (1, 0));
+        let mut left = 3;
+        home.backend.fails(move |tool, _| {
+            left -= i32::from(tool == "map" && left > 0);
+            (tool == "map" && left > 0).then(|| error("MCP_BUSY"))
+        });
+        assert_eq!(home.run().await.sent.parts, 1);
     }
 
     /// Of a private folder, a secret and a file of secrets, in each place of a session.

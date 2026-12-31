@@ -864,6 +864,24 @@ one message. The same holds for a hidden folder that `open` does not name. A pri
 folder that a mount shows at another place is known too, but not a mount of a folder deeper
 inside it. The run says how many it kept out, and not which.
 
+### What was held back stays held back
+
+A change of your settings never sends what they held back before. You can take a folder
+off the list because it is gone or has a new name, and you can change a secret in its
+file. The old words stay on your computer all the same.
+
+- A conversation that was kept out stays out. The run says how many there are.
+- A secret or a path that was taken out of a message stays out of it. The program keeps
+  the place in the message, and not the secret.
+- If the text of such a message changed since, the whole message is left out and counted.
+
+`hades-viewer conversations --again <id>` ends this for one conversation. It then goes by
+your settings of now. `<id>` is the name of the session file without `.jsonl`.
+
+This holds for what a run has seen. If you change a secret, or take a folder off the list,
+before the first run, the program cannot know the old one. A talk that names the old one
+later is new too.
+
 ### The links to files
 
 A link says that a part of a talk changed or read a file. It has two limits:
@@ -894,8 +912,9 @@ it sends anything. `hades-viewer map` does not do this.
   session file is gone, the part is removed and stays away.
 
 [It is permanent](#deleting-is-permanent). A file that you add to `secrets` later works in
-the same way only for sessions whose files are still there. For an older conversation, use
-`forget`.
+the same way: a part with the secret in it is removed first, and then sent again without
+it. That works only for sessions whose files are still there. For an older conversation,
+use `forget`.
 
 ### Take a conversation out
 
@@ -910,18 +929,27 @@ removes the text, the passages, the vectors and the links. It does not ask again
 [it is permanent](#deleting-is-permanent). Later runs leave the conversation out. It comes
 back only with `--again`, and only while its session file is there.
 
+A session that goes on from it holds the same messages again. The next run takes that one
+out too, and names it. `--again` with its id sends the rest of it. When the file of such a
+session is gone, the program cannot see that, and you have to use `forget` for it.
+
 Claude Code deletes old session files by itself after some time. That removes nothing from
 your database, which then holds the last copy.
 
 ### The record on this computer
 
 `conversations.json` in your [identity folder](#the-identity-folder) says what was sent. It
-holds ids, hashes, folders and short pieces of cleaned text around paths. Only you can
-read it. It never goes to the backend. Leave it where it is.
+holds ids, hashes, folders, places in messages and short pieces of cleaned text around
+paths. No secret that was taken out is in it. Only you can read it. It never goes to the
+backend. Leave it where it is.
 
 When it is lost, the next run asks the backend what is there, and sends nothing twice.
-Three things are lost with it:
+Parts that it cannot check stay in the database, and the run says how many. Four things
+are lost with the record:
 
+- What was held back before. **The next run knows only your settings of now.** A secret or
+  a folder that they no longer name is sent. So put the old entries back first, where you
+  can.
 - The mark on what you took out. **Such a conversation is sent again** if its session file
   is still there.
 - What the program knew of conversations whose session files are gone. A folder that you
@@ -941,6 +969,8 @@ The record belongs to one database. With another database, use another identity 
   conversation. After five conversations in a row that failed, the run stops.
 - **The database or the connection is away.** The run stops. Start it again later.
 - **A removal fails.** Every other removal is still tried, and the next run tries it again.
+- **The map cannot be read.** What has to go is removed all the same. Nothing is sent, and
+  the exit code is 1.
 - **The settings file changes during a run.** The run stops. Start it again.
 
 The summary goes to stdout as one JSON object. It holds numbers and no names.
