@@ -3320,7 +3320,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Writes a pending proposal to the graph, all of it or none. revision is the one that was reviewed, and any other is refused with CONFLICT. Each row records who proposed, revised and committed it. Returns the ids created, and a repeat returns the same ids. The rows are found by graph_neighbors, graph_traverse and db_get. They are not embedded, so db_query does not find them. Held for the credential that owns the database: an agent's credential is refused. Refused: an edge end that no longer exists, and an evidence entry that changed or was removed after the revision was recorded."
+        description = "Writes a pending proposal to the graph, all of it or none. revision is the one that was reviewed, and any other is refused with CONFLICT. Each row records who first proposed it, everybody who revised it and who committed it. A statement of a note names who wrote the draft that was committed. Returns the ids created, and a repeat returns the same ids. The rows are found by graph_neighbors, graph_traverse and db_get. They are not embedded, so db_query does not find them. Held for the credential that owns the database: an agent's credential is refused. Refused: an edge end that no longer exists, and an evidence entry that changed or was removed after the revision was recorded."
     )]
     async fn workspace_commit(
         &self,

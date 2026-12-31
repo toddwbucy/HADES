@@ -46,6 +46,7 @@ pub(super) fn graph_rows(
         "revision": proposal.revision,
         "proposed_by": proposal.proposed_by,
         "revised_by": proposal.revised_by,
+        "revisers": proposal.revisers,
         "committed_by": committed_by,
         "committed_at": at,
     });
@@ -114,7 +115,12 @@ impl NodeDraft {
     ) -> Result<GraphRows, HandlerError> {
         let key = &proposal.key;
         // Each statement names its own source, because a later tool can put
-        // statements of several proposals on one node (g8).
+        // statements of several proposals on one node (g8). The source is who
+        // wrote the draft that was committed, which need not be who proposed.
+        let author = proposal
+            .drafted_by
+            .as_ref()
+            .unwrap_or(&proposal.proposed_by);
         let statements = |list: &[DraftStatement]| -> Vec<Value> {
             list.iter()
                 .map(|statement| {
@@ -122,7 +128,7 @@ impl NodeDraft {
                         "text": statement.text,
                         "entry": statement.entry,
                         "proposal": key,
-                        "proposed_by": proposal.proposed_by,
+                        "proposed_by": author,
                         "committed_by": committed_by,
                     })
                 })
@@ -455,7 +461,8 @@ impl Tx {
         let mut workspace = self.workspace(&proposal.workspace).await?;
         // As in `commit`.
         if proposal.status == ProposalStatus::Retracted && proposal.revision == revision {
-            return Ok(workspace.receipt(false, retract_receipt(&proposal, &[])));
+            let receipt = retract_receipt(&proposal, &proposal.removed_ids);
+            return Ok(workspace.receipt(false, receipt));
         }
         workspace.check_writable()?;
         check_standing(
@@ -487,6 +494,7 @@ impl Tx {
         proposal.status = ProposalStatus::Retracted;
         proposal.retracted_by = Some(self.call.caller.clone());
         proposal.retracted_at = Some(self.at.clone());
+        proposal.removed_ids = removed.clone();
         self.store_proposal(&proposal).await?;
         workspace.committed_proposals = workspace.committed_proposals.saturating_sub(1);
         self.after_graph_change(&removed).await?;
@@ -854,10 +862,13 @@ impl Tx {
 #[cfg(test)]
 mod tests {
     use super::super::mocks::*;
+    use super::super::proposals::MAX_REVISERS;
     use super::super::store::decide;
     use super::*;
+    use crate::config::HadesConfig;
     use crate::cursor_mock::{Mock, Reply};
     use crate::db::transaction::MAX_TRANSACTION_BYTES;
+    use crate::dispatch::{DaemonCommand, dispatch};
     use crate::reading::record_hash;
 
     fn person() -> Caller {
@@ -918,6 +929,7 @@ mod tests {
             "revision": 2,
             "proposed_by": {"name": "reader", "role": "agent", "user": "laptop"},
             "revised_by": {"name": "laptop", "role": "person", "user": "laptop"},
+            "revisers": [],
             "committed_by": {"name": "laptop", "role": "person", "user": "laptop"},
             "committed_at": "t9",
         });
@@ -946,6 +958,64 @@ mod tests {
         );
     }
 
+    /// A draft that another credential rewrote is that credential's words, and
+    /// the row loses nobody who revised.
+    #[test]
+    fn a_statement_names_the_author_of_the_committed_draft() {
+        let reader = json!({"name": "reader", "role": "agent", "user": "laptop"});
+        let second = json!({"name": "second", "role": "agent", "user": "laptop"});
+        let mut row = proposal_row(stored(cited_note()), json!([copy()]));
+        row["revision"] = json!(3);
+        row["revised_by"] = json!(person());
+        row["drafted_by"] = second.clone();
+        row["revisers"] = json!([second, person()]);
+        let held: Proposal = serde_json::from_value(row).unwrap();
+        let rows = graph_rows(&held, &person(), "t9").unwrap();
+        assert_eq!(rows.nodes[0]["is"][0]["proposed_by"], second);
+        let stamp = &rows.nodes[0]["_hades"];
+        assert_eq!(stamp["proposed_by"], reader);
+        assert_eq!(stamp["revisers"], json!([second, person()]));
+        assert_eq!(rows.edges[0]["_hades"], *stamp);
+    }
+
+    /// A retract between a look at an edge's ends and its insert would leave the
+    /// edge at a row that is gone. The lock on the graph's edges holds it off.
+    #[tokio::test]
+    async fn a_hand_written_edge_checks_its_ends_inside_its_transaction() {
+        let there = || cursor(json!([true]));
+        let mut mock = Mock::new(vec![
+            graphs(),
+            there(),
+            there(),
+            begun(),
+            there(),
+            cursor(json!([false])),
+            ended("committed"),
+        ])
+        .await;
+        let params = serde_json::from_value(json!({
+            "graph": "notes", "key": "k", "from": "notes_nodes/a", "to": "documents/b", "data": {},
+        }))
+        .unwrap();
+        let command = DaemonCommand::KgAddEdge(params);
+        let config = HadesConfig::with_database("fixture");
+        let refused = dispatch(&mock.pool, &config, command).await.unwrap_err();
+        let refused = refused.to_string();
+        assert!(refused.contains("documents/b"), "{refused}");
+        for _ in ["graph list", "from", "to"] {
+            mock.events.recv().await.unwrap();
+        }
+        let begin = mock.event("POST transaction/begin").await;
+        assert_eq!(
+            begin["collections"],
+            json!({
+                "exclusive": ["notes_edges"],
+                "read": ["notes_nodes", "documents"],
+                "allowImplicit": false,
+            })
+        );
+    }
+
     #[test]
     fn an_edge_row_is_one_edge() {
         let rows = graph_rows(&proposal(edge(), json!([])), &person(), "t9").unwrap();
@@ -959,6 +1029,7 @@ mod tests {
                 "_hades": {
                     "basis": "authored", "source": "workspace", "workspace": WS,
                     "proposal": id(), "revision": 1, "proposed_by": caller(), "revised_by": null,
+                    "revisers": [],
                     "committed_by": person(), "committed_at": "t9",
                 },
             })]
@@ -1035,6 +1106,8 @@ mod tests {
         held.draft.check(WS).unwrap();
         held.proposed_by = wide.clone();
         held.revised_by = Some(wide.clone());
+        held.drafted_by = Some(wide.clone());
+        held.revisers = vec![wide.clone(); MAX_REVISERS];
         let rows = graph_rows(&held, &wide, "2026-12-24T00:00:00.000000Z").unwrap();
         assert_eq!((rows.nodes.len(), rows.edges.len()), (1, 10));
         let sizes: Vec<usize> = rows.nodes.iter().chain(&rows.edges).map(bytes).collect();
@@ -1803,6 +1876,7 @@ mod tests {
             sent[13].1["bindVars"]["row"],
             committed_note(json!({
                 "status": "retracted", "retracted_by": caller(), "retracted_at": at,
+                "removed_ids": [link_row(), note_row()],
             }))
         );
         assert_eq!(sent[14].1["bindVars"]["row"]["committed_proposals"], 0);
@@ -1947,7 +2021,9 @@ mod tests {
     #[tokio::test]
     async fn a_second_retract_answers_what_is_gone_and_writes_nothing() {
         let committed = committed_note(json!({}));
-        let retracted = committed_note(json!({"status": "retracted"}));
+        let retracted = committed_note(json!({
+            "status": "retracted", "removed_ids": [link_row(), note_row()],
+        }));
         // Another retract landed before the look, or between it and the lock.
         for (looked, discarded) in [(&retracted, false), (&retracted, true), (&committed, false)] {
             let raced = looked["status"] == "committed";
@@ -1967,7 +2043,7 @@ mod tests {
                 decide(&mock.pool, retract()).await.unwrap(),
                 json!({
                     "workspace": WS, "sequence": 5, "changed": false, "proposal": id(),
-                    "revision": 1, "removed_ids": [], "already_gone": [note_row(), link_row()],
+                    "revision": 1, "removed_ids": [link_row(), note_row()], "already_gone": [],
                 })
             );
         }

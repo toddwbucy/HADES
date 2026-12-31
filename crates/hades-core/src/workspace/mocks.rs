@@ -89,8 +89,8 @@ pub(super) fn proposal_row(draft: Value, evidence: Value) -> Value {
         "_key": format!("{WS}-p1"), "format": 1, "workspace": WS, "seq": 1,
         "kind": draft["kind"], "draft": draft, "evidence": evidence, "revision": 1,
         "status": "pending", "proposed_by": caller(), "label": null, "proposed_at": "t0",
-        "revised_by": null, "revised_at": null, "decided_by": null, "decided_at": null,
-        "reason": null, "created_ids": [], "retracted_by": null, "retracted_at": null,
+        "revised_by": null, "revised_at": null, "drafted_by": null, "revisers": [], "decided_by": null, "decided_at": null,
+        "reason": null, "created_ids": [], "retracted_by": null, "retracted_at": null, "removed_ids": [],
     })
 }
 

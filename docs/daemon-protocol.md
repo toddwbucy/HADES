@@ -890,7 +890,8 @@ unknown field, refused with `UNKNOWN_COMMAND`. The MCP tools have no argument fo
 - `proposals` returns `{database, proposals, more}`, oldest first. Each has `id`,
   `workspace`, `kind`, `draft`, `evidence` (a copy of each cited entry),
   `revision`, `status`, `proposed_by`, `label`, `proposed_at`, `revised_by`,
-  `revised_at`, `decided_by`, `decided_at`, `reason`, `created_ids`,
+  `revised_at`, `drafted_by` (who last changed the draft, null while it is as
+  proposed), `revisers` (everybody who revised, each once), `removed_ids`, `decided_by`, `decided_at`, `reason`, `created_ids`,
   `retracted_by` and `retracted_at`.
 - `history` returns `{workspace, events, more}`, oldest event first. Each event has
   `_key`, `format`, `workspace`, `sequence`, `operation`, `caller`, `label`, `at`,
@@ -997,6 +998,7 @@ writes one row of `<graph>_nodes` with the key of the proposal, and one edge of
 one edge with the key of the proposal. A row holds the draft's fields, a copy of
 the evidence, and the stamp `_hades`: `basis` (`authored`), `source`
 (`workspace`), `workspace`, `proposal`, `revision`, `proposed_by`, `revised_by`,
+`revisers`,
 `committed_by` and `committed_at`. The call names the revision that was read, and
 each cited entry is compared with the copy kept with the draft. A second commit of
 the same revision returns the same ids and `changed: false`. The rows are not
@@ -1005,7 +1007,12 @@ embedded, so a search does not find them.
 **Retract** removes the rows that the commit wrote and no other. It is refused, and
 nothing is removed, when a row no longer carries the proposal's stamp or when
 another edge of any edge collection ends at one. A row that is gone already is
-listed in `already_gone`.
+listed in `already_gone`. A repeat answers the ids that the retract removed.
+
+Each statement of a committed note names in `proposed_by` who wrote the draft that
+was committed: the last who changed it, else the proposer. The stamp's
+`proposed_by` stays the first proposer. A proposal takes at most 16 revisers, and
+a revise by one more is refused with `CONFLICT`.
 
 A note with an edge that `kg_add_edge` made cannot be retracted, and its
 workspace cannot be deleted, except after `db.delete` of that edge on the Unix

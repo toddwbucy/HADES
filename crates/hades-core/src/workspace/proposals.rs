@@ -56,12 +56,46 @@ pub(super) struct Proposal {
     pub proposed_at: String,
     pub revised_by: Option<Caller>,
     pub revised_at: Option<String>,
+    /// Who wrote the draft as it stands: the last who changed it. `None` while
+    /// it is as proposed. A revise that only takes a new copy of the evidence
+    /// is not one.
+    #[serde(default)]
+    pub drafted_by: Option<Caller>,
+    /// Everybody who revised, each once, so that a later revise drops no name
+    /// from the row a commit writes (g8).
+    #[serde(default)]
+    pub revisers: Vec<Caller>,
     pub decided_by: Option<Caller>,
     pub decided_at: Option<String>,
     pub reason: Option<String>,
     pub created_ids: Vec<String>,
     pub retracted_by: Option<Caller>,
     pub retracted_at: Option<String>,
+    /// The rows the retract removed, so that a repeat under another request id
+    /// still answers them.
+    #[serde(default)]
+    pub removed_ids: Vec<String>,
+}
+
+/// The revisers one proposal holds. They are the credentials of one user, and
+/// every row of a commit carries the list.
+pub(super) const MAX_REVISERS: usize = 16;
+
+impl Proposal {
+    /// Add `caller` to the revisers, or refuse when the list is full.
+    fn note_reviser(&mut self, caller: &Caller) -> Result<(), HandlerError> {
+        if self.revisers.contains(caller) {
+            return Ok(());
+        }
+        if self.revisers.len() >= MAX_REVISERS {
+            return Err(HandlerError::Conflict(format!(
+                "proposal '{}' has been revised by {MAX_REVISERS} credentials and takes no further reviser",
+                self.key
+            )));
+        }
+        self.revisers.push(caller.clone());
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -227,12 +261,15 @@ impl Tx {
             proposed_at: self.at.clone(),
             revised_by: None,
             revised_at: None,
+            drafted_by: None,
+            revisers: Vec::new(),
             decided_by: None,
             decided_at: None,
             reason: None,
             created_ids: Vec::new(),
             retracted_by: None,
             retracted_at: None,
+            removed_ids: Vec::new(),
         };
         let row = serde_json::to_value(&proposal).map_err(json_error)?;
         self.insert(PROPOSALS, &[row]).await?;
@@ -257,6 +294,10 @@ impl Tx {
         let evidence = self.grounds(&workspace.key, &draft).await?;
         if draft == proposal.draft && evidence == proposal.evidence {
             return Ok(workspace.receipt(false, proposal.receipt()));
+        }
+        proposal.note_reviser(&self.call.caller)?;
+        if draft != proposal.draft {
+            proposal.drafted_by = Some(self.call.caller.clone());
         }
         proposal.kind = draft.kind().into();
         proposal.draft = draft;
@@ -942,6 +983,28 @@ mod tests {
             })
         );
         mock.event("DELETE transaction/123").await;
+    }
+
+    /// A proposal holds each credential that revised it once, and no more than
+    /// `MAX_REVISERS` of them.
+    #[test]
+    fn a_reviser_is_recorded_once_and_the_list_is_bounded() {
+        let mut held = proposal_row(stored(node()), json!([]));
+        held["revisers"] = json!([caller()]);
+        let mut held: Proposal = serde_json::from_value(held).unwrap();
+        held.note_reviser(&caller()).unwrap();
+        assert_eq!(held.revisers, [caller()]);
+        for n in 1..MAX_REVISERS {
+            let mut other = caller();
+            other.name = format!("agent-{n}");
+            held.note_reviser(&other).unwrap();
+        }
+        let mut late = caller();
+        late.name = "late".into();
+        let refused = held.note_reviser(&late).unwrap_err().to_string();
+        assert!(refused.contains("takes no further reviser"), "{refused}");
+        assert_eq!(held.revisers.len(), MAX_REVISERS);
+        held.note_reviser(&caller()).unwrap();
     }
 
     #[tokio::test]

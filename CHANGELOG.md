@@ -50,11 +50,15 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 - `commit` of a workspace proposal (g8), held for the credential that owns the
   database: it writes the note and its links, or the one link, to the authored
   graph the draft names, everything or nothing in one transaction. Each row holds
-  who proposed, revised and committed it, and its own copy of the evidence. The
+  who first proposed it, everybody who revised it and who committed it, and its
+  own copy of the evidence. A statement of a note names who wrote the draft that
+  was committed. The
   call names the revision that was read. It is refused, and nothing is written,
   when the proposal has moved on, when a cited entry has changed or was removed,
   when a row that a link ends at is gone, or when a key is taken. A second commit
   of the same proposal returns the first one's ids.
+- `kg_add_edge` looks at the edge's two ends inside the transaction that inserts
+  it, so a retract cannot remove an end in between.
 - Proposals in a workspace (g8): `propose` stages a draft of a note or a link,
   `revise` replaces the draft of a pending one, and the read `proposals` pages
   them by status, oldest first. A proposal keeps a copy of the evidence it cites
