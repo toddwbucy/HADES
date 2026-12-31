@@ -1072,6 +1072,98 @@ async fn rows_that_somebody_made_about_a_private_file_lose_its_name() {
     .await;
 }
 
+/// A workspace write or decision of the person who owns the database.
+async fn of_person(pool: &ArangoPool, request_id: &str, operation: Value) -> Value {
+    use hades_core::workspace::{self, Caller, CallerRole, DecideRequest, WriteRequest};
+    let caller = Some(Caller {
+        name: "laptop".into(),
+        role: CallerRole::Person,
+        user: Some("laptop".into()),
+    });
+    let decision = matches!(
+        operation["op"].as_str(),
+        Some("commit" | "decline" | "retract")
+    );
+    let request = json!({"request_id": request_id, "operation": operation});
+    if decision {
+        let mut request: DecideRequest = serde_json::from_value(request).unwrap();
+        request.caller = caller;
+        workspace::decide(pool, request).await.unwrap()
+    } else {
+        let mut request: WriteRequest = serde_json::from_value(request).unwrap();
+        request.caller = caller;
+        workspace::write(pool, request).await.unwrap()
+    }
+}
+
+/// A forget renames the key of a code file in workspace rows (g8). A commit compares
+/// each copy of the evidence with the live entry, so both get the same new key: a
+/// pending proposal is still committed, and a committed one is still retracted. The
+/// note that a commit wrote holds a copy too, and it loses the name with them.
+#[tokio::test]
+async fn a_forget_leaves_proposals_that_can_be_decided() {
+    with_home("read_forget_proposals", |pool| async move {
+        let code_id = read_with_parts(&pool).await;
+        let created = of_person(&pool, "create", json!({"op": "create", "name": "n"})).await;
+        let workspace = created["workspace"].as_str().unwrap().to_owned();
+        let item = json!({"kind": "item", "target": code_id});
+        let add = json!({"op": "add", "workspace": workspace, "entries": [item]});
+        let added = of_person(&pool, "add", add).await;
+        let entry = added["entries"][0]["id"].as_str().unwrap().to_owned();
+        let propose = |link: &str| {
+            json!({"op": "propose", "workspace": workspace, "draft": {
+                "kind": "node", "label": "Claim", "evidence": [entry],
+                "links": [{"to": link, "relation": "found_in"}],
+            }})
+        };
+        let done = of_person(&pool, "p1", propose(&code_id)).await;
+        let done = done["proposal"].as_str().unwrap().to_owned();
+        let commit = json!({"op": "commit", "proposal": done, "revision": 1});
+        of_person(&pool, "c1", commit).await;
+        // Its link ends at a row that stays: a commit refuses an end that is gone.
+        let waits = of_person(&pool, "p2", propose("documents/paper")).await;
+        let waits = waits["proposal"].as_str().unwrap().to_owned();
+
+        applied(&pool, vec![json!({"op": "gone", "key": key(10)})]).await;
+        let (_dir, files) = user_files(&pool);
+        let params: ForgetParams = serde_json::from_value(json!({"with_links": true})).unwrap();
+        let params = ForgetParams {
+            files: Some(files),
+            ..params
+        };
+        let reply = home::forget(&pool, params).await.unwrap();
+        assert_eq!(reply["removed"], 1, "{reply}");
+        assert!(reply.get("names_left").is_none(), "{reply}");
+
+        // The key was renamed, so this is not a forget that found nothing to do.
+        let held = get(&pool, "hades_ws_entries", &entry).await;
+        let target = held["target"].as_str().unwrap();
+        assert!(target.starts_with("codebase_files/removed_"), "{target}");
+
+        let commit = json!({"op": "commit", "proposal": waits, "revision": 1});
+        of_person(&pool, "c2", commit).await;
+        for name in [
+            "hades_ws_entries",
+            "hades_ws_events",
+            "hades_ws_proposals",
+            "notes_nodes",
+            "notes_edges",
+        ] {
+            let text = json!(all(&pool, name).await).to_string();
+            for hidden in ["main.py", "main_py", "Payroll"] {
+                assert!(!text.contains(hidden), "{name} has {hidden}: {text}");
+            }
+        }
+        for (request, proposal) in [("r1", &done), ("r2", &waits)] {
+            let retract = json!({"op": "retract", "proposal": proposal, "revision": 1});
+            of_person(&pool, request, retract).await;
+        }
+        assert!(all(&pool, "notes_nodes").await.is_empty());
+        assert!(all(&pool, "notes_edges").await.is_empty());
+    })
+    .await;
+}
+
 /// A row that cannot be rewritten: an event of a log says of which log it is, and this one
 /// does not.
 async fn stuck_event(pool: &ArangoPool, target: &str) {

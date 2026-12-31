@@ -26,6 +26,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   refused and writes nothing. The texts of `workspace_delete`, `workspace_discard`,
   `workspace_restore`, `workspace_list` and `workspace_state` say what they do
   now.
+- `home_forget` also takes the name of a removed code file out of the nodes of
+  authored graphs (g8, g13). A committed note holds a copy of its evidence, and
+  an entry there names the file it points at.
 - `delete` of a discarded workspace runs in stages (g8), so no size of workspace
   stops it. Each stage is one bounded transaction, and a delete that broke off or
   ran for 30 seconds goes on with the next `delete` of that workspace, under any
