@@ -794,7 +794,7 @@ impl<B: TalkBackend> Run<'_, B> {
             let known = self.state.conversations.get(&key);
             let hash = |name: &String| Some(&known?.parts.get(name)?.sha256);
             names.retain(|name| hash(name).is_none_or(|hash| hash.is_empty()));
-            let is_stored = !names.is_empty();
+            let there: BTreeSet<String> = names.iter().cloned().collect();
             let mut whole = true;
             for part in parts {
                 let count = names.len();
@@ -819,10 +819,11 @@ impl<B: TalkBackend> Run<'_, B> {
             let known = self.state.known(&key);
             known.looked = whole;
             // The database is not asked again whose a shared message is. A record with
-            // links is no new one: there a message counts as known when it is sent. One of
-            // which nothing is stored has no claim: another one can be private by then.
-            if whole && is_stored && known.files.is_empty() {
-                let uuids = parts.iter().flat_map(|part| &part.uuids);
+            // links is no new one: there a message counts as known when it is sent. A part
+            // that is not stored has no claim: another session can be private by then.
+            if whole && known.files.is_empty() {
+                let stored = parts.iter().filter(|part| there.contains(&part.part));
+                let uuids = stored.flat_map(|part| &part.uuids);
                 known.uuids.extend(uuids.cloned());
             }
         }
@@ -2239,6 +2240,30 @@ mod tests {
         home.make_private("Secret");
         home.run().await;
         assert_eq!((home.backend.parts(ONE), home.backend.parts(TWO)), (1, 0));
+    }
+
+    /// One part is stored and the next one is not. After a lost state and a run that is
+    /// cut off, only the stored one keeps its message from a private session.
+    #[tokio::test]
+    async fn a_part_that_is_not_stored_claims_no_message() {
+        let mut home = Home::new();
+        let long = "Hello ".repeat(3_000);
+        let said = [(2, "user", "demo", &*long), (3, "user", "demo", "Shared")];
+        home.session(TWO, &said[..1]);
+        home.run().await;
+        home.lose_the_state();
+        home.session(ONE, &[(1, "user", "demo", "First")]);
+        home.session(TWO, &said);
+        home.backend
+            .fails(|_, call| call["body"].is_object().then(|| error("ACCESS_DENIED")));
+        let (told, ..) = home.run_as(Asked::default(), Settings::default()).await;
+        told.unwrap_err();
+        *home.backend.on.borrow_mut() = None;
+        home.session(THREE, &[said[1], (4, "user", "Secret", "Hide me")]);
+        home.make_private("Secret");
+        home.run().await;
+        assert_eq!((home.backend.parts(ONE), home.backend.parts(TWO)), (1, 1));
+        assert!(!home.backend.text(TWO, "t0001").contains("Shared"));
     }
 
     /// The questions are answered, and the run ends before the first conversation.
