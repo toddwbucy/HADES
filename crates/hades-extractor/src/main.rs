@@ -17,7 +17,7 @@ use std::time::Duration;
 use anyhow::Context;
 use hades_extractor::config::Config;
 use hades_extractor::docling_converter::DoclingConverter;
-use hades_extractor::service::{ExtractorService, grpc_server};
+use hades_extractor::service::{ExtractorService, grpc_server, server_builder};
 use hades_extractor::socket::{bind_socket, remove_socket};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
@@ -361,7 +361,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     tracing::info!("extraction service ready");
     // Returns once the signal has fired and every connection has closed;
     // requests already admitted run to completion meanwhile.
-    let served = tonic::transport::Server::builder()
+    let served = server_builder()
         .add_service(grpc_server(service.clone()))
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await;

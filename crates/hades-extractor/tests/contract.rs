@@ -21,7 +21,8 @@ use hades_extractor::config::{Config, REQUIRED_MODELS};
 use hades_extractor::converter::{ConvertError, ConvertRequest, Converted, Converter, PageImage};
 use hades_extractor::route::{Route, route};
 use hades_extractor::service::{
-    ExtractorService, MAX_MESSAGE_BYTES, READING_EXTENSIONS, capabilities, grpc_server,
+    ExtractorService, MAX_CONCURRENT_STREAMS, MAX_INPUT_BYTES, MAX_MESSAGE_BYTES,
+    READING_EXTENSIONS, capabilities, grpc_server, server_builder,
 };
 use hades_proto::extraction::extraction_service_client::ExtractionServiceClient;
 use hades_proto::extraction::extraction_service_server::ExtractionService;
@@ -364,7 +365,7 @@ async fn harness(extra: &[(&str, &str)]) -> Harness {
     });
     let grpc = grpc_server(svc.service.clone());
     let server = tokio::spawn(async move {
-        tonic::transport::Server::builder()
+        server_builder()
             .add_service(grpc)
             .serve_with_incoming(incoming)
             .await
@@ -1008,6 +1009,47 @@ async fn oversized_passthrough_file_is_refused() {
     assert!(h.shared.calls().is_empty(), "passthrough must not convert");
 }
 
+/// The input ceiling holds on every route, by path and by upload, and the
+/// refusal names it. The path case is a sparse file, refused by its size.
+#[tokio::test]
+async fn input_over_the_byte_ceiling_is_refused_by_name() {
+    let h = harness(&[]).await;
+    assert_eq!(MAX_INPUT_BYTES, 512 * MIB as u64);
+    let refused = |code: Code, message: &str, name: &str| {
+        assert_eq!(code, Code::InvalidArgument, "{name}: {message}");
+        assert!(message.contains("MAX_INPUT_BYTES"), "{name}: {message}");
+    };
+    for name in ["big.pdf", "big.docx", "big.bin", "big.rst", "big.tar.gz"] {
+        let path = h.work.path().join(name);
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_INPUT_BYTES + 1)
+            .unwrap();
+        let s = status(
+            h.client
+                .extract_file(&path, ExtractOptions::all())
+                .await
+                .unwrap_err(),
+        );
+        refused(s.code(), s.message(), name);
+    }
+    // Called directly: the gRPC message limit would refuse this first. The
+    // zeroed pages are never touched, so this costs no memory.
+    let s = h
+        .service
+        .extract(tonic::Request::new(ExtractRequest {
+            file_path: "big.md".into(),
+            content: vec![0; MAX_INPUT_BYTES as usize + 1],
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    refused(s.code(), s.message(), "inline");
+    assert!(h.shared.calls().is_empty(), "the converter must not run");
+    assert!(h.upload_dir_is_empty());
+    assert_eq!(h.service.in_flight(), 0);
+}
+
 #[tokio::test]
 async fn missing_directory_and_unreadable_paths_fail() {
     let h = harness(&[]).await;
@@ -1310,6 +1352,46 @@ async fn requests_over_the_in_flight_cap_are_refused() {
         .unwrap();
     assert_eq!(r.full_text, "notes\n");
     assert!(h.upload_dir_is_empty());
+}
+
+/// The server takes a bounded number of calls at once on one connection, so
+/// decoded messages cannot pile up ahead of admission. The rest wait in the
+/// client and are answered in turn.
+#[tokio::test]
+async fn one_connection_runs_a_bounded_number_of_calls() {
+    // Enough workers that the in-flight cap is above the stream limit.
+    let h = harness(&[("HADES_EXTRACTOR_WORKERS", "16")]).await;
+    let limit = MAX_CONCURRENT_STREAMS as usize;
+    assert!(h.service.requests_in_flight_cap() > limit + 8);
+    // One answered call first, so the client has the server's settings.
+    h.client
+        .extract_bytes("warm.md", b"# hi\n".to_vec(), ExtractOptions::all())
+        .await
+        .unwrap();
+    until("the warm call to end", || h.service.in_flight() == 0).await;
+    h.shared.set_mode(Mode::Block);
+    let calls: Vec<_> = (0..limit + 8)
+        .map(|i| {
+            let client = h.client.clone();
+            tokio::spawn(async move {
+                client
+                    .extract_bytes(
+                        &format!("s{i}.md"),
+                        b"# hi\n".to_vec(),
+                        ExtractOptions::all(),
+                    )
+                    .await
+            })
+        })
+        .collect();
+    until("the streams to fill", || h.service.in_flight() >= limit).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.service.in_flight(), limit);
+
+    h.shared.gate.release();
+    for call in calls {
+        assert_eq!(call.await.unwrap().unwrap().full_text, MARKDOWN);
+    }
 }
 
 /// `stop_admission` and `drain_and_unload` racing requests admitted at the
@@ -1643,7 +1725,7 @@ async fn real_harness() -> Real {
     });
     let grpc = grpc_server(service);
     let server = tokio::spawn(async move {
-        tonic::transport::Server::builder()
+        server_builder()
             .add_service(grpc)
             .serve_with_incoming(incoming)
             .await

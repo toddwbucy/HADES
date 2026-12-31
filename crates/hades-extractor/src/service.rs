@@ -42,6 +42,7 @@ use hades_proto::extraction::{
 };
 use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status};
 
 use crate::archive::{ArchiveKind, ArchiveLimits, UnpackedSource, probe, unpack_latex};
@@ -55,6 +56,15 @@ use crate::scanned;
 /// Largest gRPC message either way: an 8 MiB upload plus protobuf overhead in,
 /// and a large document out. The client sets the same limit.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Largest input file or upload the service takes, the largest a user's
+/// uploaded file may be. Some stages read a file whole, so without a ceiling
+/// one request could take all the memory the unit has.
+pub const MAX_INPUT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Calls one connection may have open at once. Each one's message is decoded
+/// before admission looks at it. A further call waits in the client.
+pub const MAX_CONCURRENT_STREAMS: u32 = 32;
 
 /// Admitted requests allowed per worker, queued and running together.
 ///
@@ -241,6 +251,11 @@ pub fn capabilities(config: &Config) -> ExtractorInfo {
         ],
         gpu_available: false,
     }
+}
+
+/// The transport settings the service is served with.
+pub fn server_builder() -> Server {
+    Server::builder().max_concurrent_streams(MAX_CONCURRENT_STREAMS)
 }
 
 /// Wrap a service in the generated server with the contract's message limits.
@@ -490,6 +505,16 @@ fn cap_sniffed_pdf(path: &Path, max_pages: Option<usize>) -> Result<(), Failure>
     }
 }
 
+/// Refuse an input over `MAX_INPUT_BYTES` by its size alone.
+fn check_input_size(len: u64) -> Result<(), Failure> {
+    if len > MAX_INPUT_BYTES {
+        return Err(invalid_argument(format!(
+            "input is {len} bytes, over MAX_INPUT_BYTES ({MAX_INPUT_BYTES})"
+        )));
+    }
+    Ok(())
+}
+
 /// Path checks shared by every route, with Python's messages. A FIFO or a
 /// directory is refused before anything opens it.
 fn check_input(path: &Path) -> Result<(), Failure> {
@@ -507,6 +532,8 @@ fn check_input(path: &Path) -> Result<(), Failure> {
             path.display()
         )));
     }
+    // Before any stage reads the file.
+    check_input_size(meta.len())?;
     File::open(path).map_err(|e| internal(format!("Failed to read file: {e}")))?;
     Ok(())
 }
@@ -792,6 +819,7 @@ impl<C: Converter> Inner<C> {
         suffix: Option<String>,
         lease: Option<Lease<C>>,
     ) -> Result<ExtractResponse, Failure> {
+        check_input_size(req.content.len() as u64)?;
         let upload = match &suffix {
             Some(suffix) => Some(self.write_upload(&req.content, suffix)?),
             None => None,
