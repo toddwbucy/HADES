@@ -794,16 +794,17 @@ impl<B: TalkBackend> Run<'_, B> {
             let known = self.state.conversations.get(&key);
             let hash = |name: &String| Some(&known?.parts.get(name)?.sha256);
             names.retain(|name| hash(name).is_none_or(|hash| hash.is_empty()));
-            let there: BTreeSet<String> = names.iter().cloned().collect();
             let mut whole = true;
+            let mut claimed = Vec::new();
             for part in parts {
                 let count = names.len();
                 names.retain(|name| *name != part.part);
-                if names.len() == count || part.cuts.is_empty() {
+                if names.len() == count {
                     continue;
                 }
                 match self.is_stored(part).await {
-                    Ok(true) => {}
+                    Ok(true) => claimed.extend(part.uuids.iter().cloned()),
+                    Ok(false) if part.cuts.is_empty() => {}
                     Ok(false) => {
                         let known = self.state.known(&key);
                         known.parts.entry(part.part.clone()).or_default().goes = true;
@@ -820,11 +821,10 @@ impl<B: TalkBackend> Run<'_, B> {
             known.looked = whole;
             // The database is not asked again whose a shared message is. A record with
             // links is no new one: there a message counts as known when it is sent. A part
-            // that is not stored has no claim: another session can be private by then.
+            // that is not stored as it is has no claim: another session can be private by
+            // then.
             if whole && known.files.is_empty() {
-                let stored = parts.iter().filter(|part| there.contains(&part.part));
-                let uuids = stored.flat_map(|part| &part.uuids);
-                known.uuids.extend(uuids.cloned());
+                known.uuids.extend(claimed);
             }
         }
         // No part is made of these: the file is gone or is shorter.
@@ -1926,7 +1926,10 @@ mod tests {
         home.backend.told();
         home.run().await;
         // What this computer cannot check stays.
-        assert_eq!(home.backend.told(), ["-all", "dall", "?t0001", "+t0001"]);
+        assert_eq!(
+            home.backend.told(),
+            ["-all", "dall", "?t0001", "?t0001", "+t0001"]
+        );
         assert_eq!((home.backend.parts(ONE), home.backend.parts(TWO)), (3, 0));
 
         home.lose_the_state();
@@ -2266,7 +2269,32 @@ mod tests {
         assert!(!home.backend.text(TWO, "t0001").contains("Shared"));
     }
 
-    /// The questions are answered, and the run ends before the first conversation.
+    /// The stored part has another text than the one that is made now, so nobody can say
+    /// which of its messages are stored. The new one stays with the private session.
+    #[tokio::test]
+    async fn a_part_that_grew_claims_no_message() {
+        let mut home = Home::new();
+        let said = [(2, "user", "demo", "Hello"), (3, "user", "demo", "Shared")];
+        home.session(TWO, &said[..1]);
+        home.run().await;
+        home.lose_the_state();
+        home.session(ONE, &[(1, "user", "demo", "First")]);
+        home.session(TWO, &said);
+        home.backend
+            .fails(|_, call| call["body"].is_object().then(|| error("ACCESS_DENIED")));
+        let (told, ..) = home.run_as(Asked::default(), Settings::default()).await;
+        told.unwrap_err();
+        assert!(home.state().known(&conversation_key(TWO)).looked);
+        *home.backend.on.borrow_mut() = None;
+        home.session(THREE, &[said[1], (4, "user", "Secret", "Hide me")]);
+        home.make_private("Secret");
+        home.run().await;
+        let stored = home.backend.text(TWO, "t0001");
+        assert!(stored.contains("Hello"));
+        assert!(!stored.contains("Shared"));
+    }
+
+    /// Wherever the run ends, the next one leaves the database as it was.
     #[tokio::test]
     async fn a_run_that_is_cut_off_after_a_lost_state_keeps_whose_a_message_is() {
         let home = Home::new();
@@ -2276,18 +2304,29 @@ mod tests {
         home.session(ONE, &both);
         home.run().await;
         let before = home.backend.held.borrow().clone();
-        home.lose_the_state();
-        let mut asked = 0;
-        home.backend.fails(move |tool, _| {
-            asked += i32::from(tool == "put");
-            (asked > 2).then(|| error("ACCESS_DENIED"))
-        });
-        let (told, ..) = home.run_as(Asked::default(), Settings::default()).await;
-        assert!(told.unwrap_err().to_string().contains("ACCESS_DENIED"));
-        assert!(home.state().known(&conversation_key(TWO)).looked);
-        *home.backend.on.borrow_mut() = None;
-        home.run().await;
-        assert_eq!(*home.backend.held.borrow(), before);
+        let mut looked = 0;
+        for answers in 0.. {
+            home.lose_the_state();
+            let mut asked = 0;
+            home.backend.fails(move |_, _| {
+                asked += 1;
+                (asked > answers).then(|| error("ACCESS_DENIED"))
+            });
+            let (told, ..) = home.run_as(Asked::default(), Settings::default()).await;
+            *home.backend.on.borrow_mut() = None;
+            if told.is_ok() {
+                break;
+            }
+            looked += i32::from(home.state().known(&conversation_key(TWO)).looked);
+            home.run().await;
+            assert_eq!(
+                *home.backend.held.borrow(),
+                before,
+                "after {answers} answers"
+            );
+        }
+        // Also after the questions and before the first conversation.
+        assert!(looked > 0);
     }
 
     /// The copy got the message that both hold, because a run came to it first.
@@ -2491,7 +2530,10 @@ mod tests {
         told.unwrap();
         assert_eq!(summary.removed_parts, 1);
         assert!(lines.contains("no record"), "{lines}");
-        assert_eq!(home.backend.told(), ["dall", "dall"]);
+        assert_eq!(
+            home.backend.told(),
+            ["dall", "?t0001", "?t0002", "?t0003", "dall"]
+        );
         assert!(!home.identity.path().join("conversations.json").exists());
     }
 
