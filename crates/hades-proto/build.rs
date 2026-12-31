@@ -20,6 +20,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_build::configure()
         .build_server(true)
         .build_client(true)
+        // Its token is a capability. `lib.rs` writes a `Debug` that hides it.
+        .skip_debug("hades.training.AcquireSessionResponse")
         .compile_protos(&protos, &[&proto_root])?;
 
     // Re-run if any proto file changes

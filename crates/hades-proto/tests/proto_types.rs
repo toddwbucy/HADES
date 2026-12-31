@@ -173,3 +173,16 @@ fn test_training_types() {
     };
     assert_eq!(load_ckpt.device, "cuda:0");
 }
+
+/// The session token is a capability, so formatting the response must not
+/// print it.
+#[test]
+fn acquire_session_debug_hides_the_token() {
+    let resp = hades_proto::training::AcquireSessionResponse {
+        token: "secret-token-value".into(),
+        lease_seconds: 30,
+    };
+    let shown = format!("{resp:?} {resp:#?}");
+    assert!(!shown.contains("secret-token-value"), "{shown}");
+    assert!(shown.contains("lease_seconds: 30"), "{shown}");
+}
