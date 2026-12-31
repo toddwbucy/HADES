@@ -1428,8 +1428,11 @@ fn secret_words(line: &str, start: usize, cell: bool) -> Vec<Range<usize>> {
         let whole = bare.trim_end_matches(MARKS);
         let is_code = MEMBER
             .captures(whole)
-            .is_none_or(|member| is_code(whole, &member));
-        if one && whole.contains(['(', '[', '<']) && looks_secret(whole, 8) && !is_code {
+            .is_some_and(|member| is_code(whole, &member));
+        // A link, an address or a text in quotes with a call behind it.
+        let is_other = whole.contains("](") || whole.contains("://") || whole.contains('"');
+        let has_bracket = whole.contains(['(', '[', '<']);
+        if one && has_bracket && looks_secret(whole, 8) && !is_code && !is_other {
             found.push(from..from + whole.len());
             break;
         }
@@ -1841,13 +1844,23 @@ fn the_secret_in(text: &str, value: Range<usize>) -> Option<Range<usize>> {
         .filter(|c| MARKS.contains(c));
     let whole = &text[value.clone()];
     if let Some(quote) = quote {
-        let is_expression = |member: Captures| {
-            let is_call = member.name("open").is_some() && is_code(whole, &member);
-            (is_call || whole.contains("::")) && !looks_secret(&member["name"], 8)
+        let member = match quote {
+            '`' => MEMBER.captures(whole),
+            _ => None,
         };
-        let stays = is_a_path(whole)
-            || VARIABLE.is_match(whole)
-            || quote == '`' && MEMBER.captures(whole).is_some_and(is_expression);
+        if let Some(member) = member.filter(|member| !looks_secret(&member["name"], 8)) {
+            // Plainly a call. One can hold the secret in quotes.
+            let is_call = whole.trim_end_matches(['?', ';']).ends_with(')');
+            let open = member.name("open").filter(|open| open.as_str() == "(");
+            if let Some(open) = open.filter(|_| is_call && is_code(whole, &member)) {
+                let literal = literal_in_call(whole, open.end())?;
+                return Some(value.start + literal.start..value.start + literal.end);
+            }
+            if whole.contains("::") && member["name"].len() == whole.len() {
+                return None;
+            }
+        }
+        let stays = is_a_path(whole) || VARIABLE.is_match(whole);
         return (!stays).then_some(value);
     }
     let rest = first_line(&text[value.start..]);
@@ -3112,6 +3125,17 @@ mod tests {
             "Grab the API token below\n\n```\nZebra9quartz7Lm\n```",
             "Your password is below.\nZebra9quartz7Lm",
             "I generated a new token for you, copy it now\n\n`Zebra9quartz7Lm`",
+            "password: `Zebra[9quartz7]`",
+            "password: `Zebra<Battery9>`",
+            "password: `Zebra(2026).x9`",
+            "password: `Zebra9(`",
+            "password: `connect(\"Zebra9quartz7Lm\")`",
+            "password: `Pass::new(\"Zebra9quartz7Lm\")`",
+            "Your password is below.\n9Zebra(x!",
+            "Your password is below.\n!Zebra(9x",
+            "Your password is below.\nZebra!x(9q)",
+            "| host | password |\n|---|---|\n| a | 9Zebra[x! |",
+            "| host | password |\n|---|---|\n| a | Zebra-x<9q |",
         ] {
             let (cleaned, _) = plain().clean(text);
             assert!(!cleaned.contains("Zebra"), "{text}: {cleaned}");
@@ -3149,6 +3173,10 @@ mod tests {
             "Client(url, token, timeout2=30)",
             "echo \"done\" | grep -S x",
             "Vec<Token> and </Token>",
+            "The token: `len(ids)`",
+            "password: `std::env::var(\"ARANGO_PASSWORD\")?`",
+            "How the token is read:\n[step2.5](#25-make-the-token)",
+            "The token goes into:\n\"a1b2\".repeat(64),",
             "password = settings.db_password",
             "password: row.password",
             "let secret = row.value;",
