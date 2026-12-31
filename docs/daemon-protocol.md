@@ -128,7 +128,7 @@ request content can elevate a connection above what its transport grants.
 | **Admin**  | Unbounded writes, DDL, raw AQL, schema mutation.         |
 | **Provisioning** | `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `reading.propose`, `home.apply`, `home.choose`, `home.put`, `home.ingest`, `home.forget`. Creating and filling a graph, writing the home map, choosing what is read from it, sending and reading the chosen files, and forgetting what was read. |
 | **Workspace** | `workspace.write`. Writes that land only in the four workspace collections (g8). |
-| **Commit** | `workspace.decide`. Erasing a workspace (g8). |
+| **Commit** | `workspace.decide`. Committing, declining and retracting a workspace proposal, and erasing a workspace (g8). A commit and a retract write an authored graph. |
 
 An `"agent"` session attempting an Internal or Admin command receives
 error code `ACCESS_DENIED`.
@@ -824,13 +824,18 @@ its authored edge dangling; query the graph to inspect those links.
 ## Commands — Workspace
 
 A workspace is scratch space in a database (g8). It holds entries, and nothing in
-it is in the graph. Three commands cover eleven operations, one MCP tool for each:
+it is in the graph. A proposal is a draft of a note or a link that waits there
+until the credential that owns the database commits it. Three commands cover
+seventeen operations, one MCP tool for each:
 
 | Operation | Command and tier | MCP tool |
 |-----------|------------------|----------|
 | `list`    | `workspace.read`, Agent | `workspace_list` |
 | `state`   | `workspace.read`, Agent | `workspace_state` |
 | `history` | `workspace.read`, Agent | `workspace_history` |
+| `proposals` | `workspace.read`, Agent | `workspace_proposals` |
+| `propose` | `workspace.write`, Workspace | `workspace_propose` |
+| `revise`  | `workspace.write`, Workspace | `workspace_revise` |
 | `create`  | `workspace.write`, Workspace | `workspace_create` |
 | `rename`  | `workspace.write`, Workspace | `workspace_rename` |
 | `add`     | `workspace.write`, Workspace | `workspace_add` |
@@ -839,6 +844,9 @@ it is in the graph. Three commands cover eleven operations, one MCP tool for eac
 | `discard` | `workspace.write`, Workspace | `workspace_discard` |
 | `restore` | `workspace.write`, Workspace | `workspace_restore` |
 | `delete`  | `workspace.decide`, Commit | `workspace_delete` |
+| `commit`  | `workspace.decide`, Commit | `workspace_commit` |
+| `decline` | `workspace.decide`, Commit | `workspace_decline` |
+| `retract` | `workspace.decide`, Commit | `workspace_retract` |
 
 The rows are in four collections: `hades_ws_workspaces`, `hades_ws_entries`,
 `hades_ws_proposals` and `hades_ws_events`. `create` makes the ones that are
@@ -864,15 +872,26 @@ unknown field, refused with `UNKNOWN_COMMAND`. The MCP tools have no argument fo
 |           | `after`     | `int`      | null     | The `more` value of the page before |
 |           | `limit`     | `int`      | 100      | Rows of one page, 1 to 500 |
 | `history` | `workspace`, `after`, `limit` | | | As for `state` |
+| `proposals` | `status` | `string` | `pending` | `pending`, `committed`, `declined` or `retracted` |
+|           | `workspace` | `string`   | null     | One workspace's. Null: every workspace that is not discarded |
+|           | `after`     | `string`   | null     | A proposal id, the `more` value of the page before |
+|           | `limit`     | `int`      | 100      | Rows of one page, 1 to 500 |
 
 - `list` returns `{workspaces, partial, database}`, last changed first and at most
   100. `partial` is `true` when more exist, and no param returns the rest. Each has
   `id`, `name`, `purpose`, `discarded`, `created_by`, `created_at`, `updated_at`,
-  `live_entries` and `event_seq`.
+  `live_entries`, `pending_proposals`, `committed_proposals`, `deleting` and
+  `event_seq`.
 - `state` returns `{workspace, entries, more}`, oldest entry first. Each entry has
   `id`, `format`, `workspace`, `seq`, `kind`, the fields of its kind, `added_by`,
   `label`, `added_at`, `revision`, `removed`, `removed_by`, `removed_at`,
-  `changed_by` and `changed_at`.
+  `changed_by` and `changed_at`. The first page also has `proposals`, up to 100
+  pending ones without their drafts, and `proposals_partial`.
+- `proposals` returns `{database, proposals, more}`, oldest first. Each has `id`,
+  `workspace`, `kind`, `draft`, `evidence` (a copy of each cited entry),
+  `revision`, `status`, `proposed_by`, `label`, `proposed_at`, `revised_by`,
+  `revised_at`, `decided_by`, `decided_at`, `reason`, `created_ids`,
+  `retracted_by` and `retracted_at`.
 - `history` returns `{workspace, events, more}`, oldest event first. Each event has
   `_key`, `format`, `workspace`, `sequence`, `operation`, `caller`, `label`, `at`,
   `request`, `request_hash`, `receipt`, `previous_hash` and `event_hash`.
@@ -900,6 +919,21 @@ A reply ends early at 1 MiB. `list` then says `partial: true`. `state` and
 | `remove`  | `workspace`, `entry`, `revision` |
 | `discard` | `workspace` |
 | `restore` | `workspace` |
+| `propose` | `workspace`, `draft` |
+| `revise`  | `proposal`, `revision`, `draft` (the whole new draft) |
+
+A `draft` has a `kind` and holds no key, stamp or author. HADES sets those at commit.
+
+| `kind` | Fields |
+|--------|--------|
+| `node` | `graph` (default `notes`), `label` (1 to 200 bytes), `text` (at most 12,000 bytes), `is` and `is_not` (up to 20 statements each, `{text, entry}`, `text` 1 to 2,000 bytes), `evidence` (up to 10 entry ids of the workspace), `links` (up to 10, `{to, relation, text}`), `inferred`, `rationale` (at most 2,000 bytes, required when `inferred`) |
+| `edge` | `graph`, `from`, `to`, `relation` (1 to 64 letters, digits, `_` or `-`), `text`, `evidence`, `inferred`, `rationale` |
+
+An end is a node of that graph, a row of `documents` or a row of `codebase_files`,
+and it exists when the draft is recorded. A draft holds at most 64 KiB and its
+evidence at most 128 KiB. A workspace holds at most 500 pending proposals. The
+MCP tools take the draft's fields flat, beside `kind`, and the sender's free text
+as `sender_label`, because `label` there is the note's label.
 
 An entry of `add` is one of three kinds:
 
@@ -918,8 +952,8 @@ stored as written.
 
 An `item` with no excerpt whose pointer the workspace already holds, live and with
 no excerpt, is not added again. A removed entry does not come back: no operation
-restores one. A discarded workspace takes no write but `restore`, and `delete`
-erases it.
+restores one. A discarded workspace takes no write but `restore`, no decision on
+its proposals, and `delete` erases it.
 
 Every write returns `{workspace, sequence, changed}` and:
 
@@ -928,6 +962,7 @@ Every write returns `{workspace, sequence, changed}` and:
 | `create`  | `name`. `workspace` is the new id |
 | `add`     | `entries`, one `{id, seq, added}` for each entry in the order sent. `added` is `false` for an item that was already there |
 | `change`, `remove` | `entry`, `revision` (the entry's revision after the call) |
+| `propose`, `revise` | `proposal`, `revision` (the proposal's, 1 at first) |
 
 A call that changes nothing returns `changed: false` and writes no event.
 
@@ -943,13 +978,49 @@ forgotten, and only the delete's own is remembered.
 
 `{"request_id": "r2", "operation": {"op": "delete", "workspace": "0123456789abcdef"}}`
 
-`request_id` and `label` are as for `workspace.write`. The one operation is
-`delete`. It erases a discarded workspace with its entries and its events, and
-leaves one event that records the delete. It returns
-`{workspace, sequence, changed, entries_erased, events_erased}`.
+`request_id` and `label` are as for `workspace.write`.
 
-A delete is one transaction of at most 33554432 bytes of changes. One that passes
-that size is refused and erases nothing, and the workspace stays as it was.
+| Operation | Fields | Also returns |
+|-----------|--------|--------------|
+| `delete`  | `workspace` | `entries_erased`, `proposals_erased`, `events_erased`, `finished` |
+| `commit`  | `proposal`, `revision` | `proposal`, `revision`, `created_ids` |
+| `decline` | `proposal`, `revision`, `reason` (at most 2,000 bytes, default null) | `proposal`, `revision` |
+| `retract` | `proposal`, `revision` (the committed one) | `proposal`, `revision`, `removed_ids`, `already_gone` |
+
+**Statuses.** A proposal is `pending` until it is committed or declined. A
+committed one can be retracted. A declined or retracted one is never pending
+again.
+
+**Commit** writes the graph in one transaction, all or nothing. A node draft
+writes one row of `<graph>_nodes` with the key of the proposal, and one edge of
+`<graph>_edges` for each link with the key `{proposal}-l{n}`. An edge draft writes
+one edge with the key of the proposal. A row holds the draft's fields, a copy of
+the evidence, and the stamp `_hades`: `basis` (`authored`), `source`
+(`workspace`), `workspace`, `proposal`, `revision`, `proposed_by`, `revised_by`,
+`committed_by` and `committed_at`. The call names the revision that was read, and
+each cited entry is compared with the copy kept with the draft. A second commit of
+the same revision returns the same ids and `changed: false`. The rows are not
+embedded, so a search does not find them.
+
+**Retract** removes the rows that the commit wrote and no other. It is refused, and
+nothing is removed, when a row no longer carries the proposal's stamp or when
+another edge of any edge collection ends at one. A row that is gone already is
+listed in `already_gone`.
+
+A note with an edge that `kg_add_edge` made cannot be retracted, and its
+workspace cannot be deleted, except after `db.delete` of that edge on the Unix
+socket. No MCP tool removes such an edge. An edge that another proposal
+committed goes with a retract of that proposal.
+
+**Delete** runs in stages, each one bounded transaction: the entries, the
+proposals, the events and then the workspace. A call that did not finish within
+30 seconds returns `finished: false`, and the next `delete` of the workspace goes
+on, under any request id. A workspace being deleted takes no other write,
+`restore` included. A workspace with a committed proposal is not deleted.
+
+**Accounts.** Each operation logs in to ArangoDB as the caller's user. Only the
+Commit tier writes a graph row, and only a person's entry and the Unix socket hold
+it. `propose` also makes the empty `notes` graph when it is missing.
 
 ### Workspace refusals
 
@@ -957,9 +1028,9 @@ that size is refused and erases nothing, and the workspace stays as it was.
 
 | Case | Message |
 |------|---------|
-| An agent's `delete` | `workspace delete is held for the credential that owns database '{database}'. This credential is an agent of '{user}'.` |
-| A write or a delete by an entry with neither `arango_user` nor `agent_of` | `workspace writes are held for a credential with its own database account. This credential has none.` |
-| A write on the Unix socket under `"session": "agent"` | `Agent session cannot invoke Workspace-tier command on this endpoint`, and `Commit-tier` for a delete |
+| An agent's `delete`, `commit`, `decline` or `retract` | `workspace {op} is held for the credential that owns database '{database}'. This credential is an agent of '{user}'.` |
+| A write or a decision by an entry with neither `arango_user` nor `agent_of` | `workspace writes are held for a credential with its own database account. This credential has none.` |
+| A write on the Unix socket under `"session": "agent"` | `Agent session cannot invoke Workspace-tier command on this endpoint`, and `Commit-tier` for a decision |
 | Another database than the caller's own | `'{command}' runs only in this client's own database '{own}'; '{name}' is not it` |
 | A caller whose user holds no database | `this client holds no database, so '{command}' cannot run in '{name}'` |
 
@@ -991,11 +1062,33 @@ entry of `add`, `{param}` is `entries[N].{field}`, with N counted from 0:
 | `entries[N].target` | `no row '{target}' in database '{database}'` |
 | `entries[N].on` | `no live entry '{id}' in workspace '{workspace}'` |
 | `limit` | The whole message is `limit must be 1..=500, got {limit}` |
+| `proposal`, `after` | `a proposal id is a workspace id, -p and a number` |
+| `after` | `no proposal '{id}' in database '{database}'` |
+| `reason` | `at most 2000 bytes` |
+| `draft` | `a draft holds at most 65536 bytes, got {n}` |
+| `draft.graph` | the refusal of a graph that is not an authored graph of this database |
+| `draft.label`, `draft.is[N].text` | `1 to 200 bytes`, `1 to 2000 bytes` |
+| `draft.text` | `at most 12000 bytes` |
+| `draft.is`, `draft.is_not` | `at most 20 statements` |
+| `draft.is[N].entry` | `'{entry}' is not in this draft's evidence` |
+| `draft.evidence` | `at most 10 entries, each named once` |
+| `draft.evidence[N]` | `no live entry '{id}' in workspace '{workspace}'` |
+| `draft.evidence` | `the evidence holds {n} bytes, and a proposal holds at most 131072` |
+| `draft.links` | `at most 10 links` |
+| `draft.from`, `draft.to`, `draft.links[N].to` | `expected collection/key`, `collection '{collection}' is not in graph '{graph}'`, `no row '{id}' in database '{database}'` |
+| `draft.relation`, `draft.links[N].relation` | `1 to 64 ASCII letters, digits, underscores or hyphens` |
+| `draft.links[N].text` | `at most 2000 bytes` |
+| `draft.rationale` | `at most 2000 bytes`, `an inferred draft holds a rationale` |
+
+The two MCP draft tools refuse a flat draft before dispatch, with `INVALID_PARAMS`:
+`kind is node or edge, not '{kind}'`, `a draft of kind {kind} holds no {field}` or
+`a draft of kind {kind}: missing field ...`.
 
 `NOT_FOUND`:
 
 - `document not found: hades_ws_workspaces/{id}`
 - `document not found: hades_ws_entries/{id}`
+- `document not found: hades_ws_proposals/{id}`
 
 `CONFLICT`:
 
@@ -1005,7 +1098,16 @@ entry of `add`, `{param}` is `entries[N].{field}`, with N counted from 0:
 - `entry '{id}' was removed`
 - `entry '{id}' is at revision {held}, not {revision}`
 - `workspace '{id}' holds {live} live entries and one workspace holds at most 5000. This call adds {n}`
-- `workspace '{id}' holds {entries} entries, removed ones included, and {events} events. A delete erases them in one transaction, and one transaction holds at most 33554432 bytes of changes. This delete passed that size, was refused, and erased nothing`
+- `workspace '{id}' holds {n} pending proposals and one workspace holds at most 500`
+- `workspace '{id}' is being deleted and takes no other write. Another delete of it continues where the last one stopped`
+- `workspace '{id}' holds committed proposal '{proposal}', and delete erases no history behind rows in the graph`
+- `proposal '{id}' is {status}, and {operation} takes a {wanted} proposal`
+- `proposal '{id}' is at revision {held}, not {revision}`
+- `proposal '{id}' names '{end}' in {field}, and this database no longer holds that row`
+- `proposal '{id}' cites entry '{entry}', which {changed or was removed} after revision {n} was recorded`
+- `row '{id}' exists already, and proposal '{proposal}' did not write it`
+- `row '{id}' no longer carries the stamp of proposal '{proposal}', and retract removes only rows that do`
+- `edge '{edge}' ends at '{row}', and retract removes no row that another edge ends at`
 - `collection '{name}' is not a document collection, and the workspace store writes only document collections`
 
 ### What later steps build on
@@ -1013,9 +1115,8 @@ entry of `add`, `{param}` is `entries[N].{field}`, with N counted from 0:
 - A stored pointer always passes `key_segment`, and its collection passes `collection_segment`: both are asked when it is written, and no operation changes a pointer.
 - When a pointer is written, its row existed and its collection's name starts with neither `_` nor `hades_`. Nothing checks it again, so the row can be gone later.
 - An event's key is the hash of the credential's name and the request id, so in one database a request id names at most one event for a credential.
-- `create` makes the four collections. This build writes three of them. It makes `hades_ws_proposals` and never writes a row to it.
+- `create` makes the four collections.
 - An agent's calls log in to ArangoDB as its user's account. The tier check and the check on what an agent's credential writes are the only wall between an agent and its user's graph.
-- `delete` runs as one transaction with a limit of 33554432 bytes of changes, so a workspace that passes it cannot be deleted.
 
 ---
 

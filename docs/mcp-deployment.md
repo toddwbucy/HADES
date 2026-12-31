@@ -33,16 +33,46 @@ context for the whole session, so the surface has to earn its size.
 | `workspace_remove` | marks an entry removed. No tool brings it back |
 | `workspace_discard` | hides a workspace from `workspace_list` |
 | `workspace_restore` | brings a discarded workspace back |
-| `workspace_delete` | erases a discarded workspace, its entries and its history. Refused to an agent entry |
+| `workspace_delete` | erases a discarded workspace, its entries, proposals and history. Refused to an agent entry |
+| `workspace_proposals` | the proposals of one status, with their drafts and evidence, in pages |
+| `workspace_propose` / `workspace_revise` | stage a draft of a note or a link, or replace a pending one. Nothing reaches the graph |
+| `workspace_commit` | writes a pending proposal to the graph. Refused to an agent entry |
+| `workspace_decline` | closes a pending proposal. Refused to an agent entry |
+| `workspace_retract` | removes the rows a commit wrote. Refused to an agent entry |
 | `home_list` / `home_apply` | page and change the stored map of a client's home folder, only for a [client with its own account](#the-home-map). An agent entry reads it and does not change it |
 | `home_choose` / `home_put` | choose what is read from the home folder, and take the front end's copy of a chosen file, for the same clients. Both are refused to an agent entry |
 | `home_ingest` / `home_forget` | read the chosen files into the client's database, and remove what was read from files that are gone or not chosen, for the same clients. Both are refused to an agent entry, a dry run too |
 
-The eleven workspace tools are listed for every client. The three that read are
+The seventeen workspace tools are listed for every client. The four that read are
 open to every client. The others write scratch space in the caller's own database,
-never the graph, and need an entry with a database account or, except
-`workspace_delete`, an [agent entry](#agent-entries). Their arguments, limits and
+never the graph, and need an entry with a database account or an
+[agent entry](#agent-entries). The four that decide, `workspace_commit`,
+`workspace_decline`, `workspace_retract` and `workspace_delete`, need the account
+entry. A commit and a retract write an authored graph. Their arguments, limits and
 refusals are in [`daemon-protocol.md`](daemon-protocol.md#commands--workspace).
+
+**Proposals.** An agent entry proposes and revises, its own drafts and its user's,
+and reads them all. It cannot commit, decline or retract, its own proposals
+included: the call is refused and writes nothing. Its calls log in to ArangoDB as
+its user's account, so only HADES's own check on the tier and on what an agent's
+credential writes keeps it out of the graph. A note with an edge that
+`kg_add_edge` made cannot be retracted, and its workspace cannot be deleted,
+except after `db.delete` of that edge on the Unix socket.
+
+The person decides with `scripts/check_workspace_ops.py`, which also checks the
+whole step. It takes `--url`, `--token-file` (the person's), `--ca-file` and the
+person's `--client-cert-file` and `--client-key-file`, then one command:
+`pending`, `commit PROPOSAL --revision N`, `decline PROPOSAL --revision N
+[--reason T]`, `retract PROPOSAL --revision N`, or `roundtrip --agent-token-file F`
+with `--agent-client-cert-file` and `--agent-client-key-file`. `roundtrip` writes
+to the person's own database and takes its rows back. When it fails it names what
+is left and removes nothing more.
+
+```bash
+python3 scripts/check_workspace_ops.py --url https://<host>:<port>/mcp \
+  --ca-file ca.pem --token-file laptop.token \
+  --client-cert-file laptop.crt --client-key-file laptop.key pending
+```
 
 Every call is serialized to the daemon frame format and routed through the
 same parse/authorize/dispatch path the Unix socket uses, under an Agent ceiling
@@ -94,7 +124,7 @@ authored nodes are not embedded by these tools.
 A merged PR or a successful build does not update a running daemon. After
 installing a release and restarting the service, check its actual `tools/list`.
 It must advertise `kg_create`, `kg_add_node`, and `kg_add_edge`, and from g8 the
-eleven `workspace_*` tools. A database in
+seventeen `workspace_*` tools. A database in
 `--mcp-dbs` still cannot receive provisioning writes unless its name also matches
 `--mcp-db-prefix`. A client with its own database account is the exception: it
 is held to that one database, whatever the prefix says (see
@@ -347,7 +377,7 @@ Five rules are checked at startup. Each error begins
 
 What each kind of entry holds:
 
-| Entry | Reads | Workspace writes | `workspace_delete` | `task_create`, `task_update` | Provisioning |
+| Entry | Reads | Workspace writes | Decisions and `workspace_delete` | `task_create`, `task_update` | Provisioning |
 |---|---|---|---|---|---|
 | with `arango_user` (a person) | its own database | yes | yes | yes | with `tier: provision`, except `create_database` |
 | with `agent_of` (an agent) | its user's database | yes | no | no | no |
@@ -356,6 +386,8 @@ What each kind of entry holds:
 An agent that calls a tool it does not hold gets `ACCESS_DENIED`:
 
 - `workspace_delete`: `workspace delete is held for the credential that owns database 'laptop_kb'. This credential is an agent of 'laptop'.`
+  `workspace_commit`, `workspace_decline` and `workspace_retract` answer the same
+  with their own word.
 - `task_create` and `task_update`: `an agent credential writes only the workspace collections of database 'laptop_kb'. 'task.create' writes outside them.`
   with the name of the command.
 - the twelve provisioning tools: `Agent session cannot invoke Provisioning-tier command on this endpoint`.
@@ -364,7 +396,7 @@ An agent that calls a tool it does not hold gets `ACCESS_DENIED`:
 
 A client with neither field gets
 `workspace writes are held for a credential with its own database account. This credential has none.`
-for each of the eight tools that write a workspace. Guided reading itself refuses
+for each of the thirteen tools that write or decide. Guided reading itself refuses
 no workspace tool.
 
 Every workspace write is recorded with the name of the entry that made it, its role

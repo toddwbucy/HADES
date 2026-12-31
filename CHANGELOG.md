@@ -26,6 +26,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   refused and writes nothing. The texts of `workspace_delete`, `workspace_discard`,
   `workspace_restore`, `workspace_list` and `workspace_state` say what they do
   now.
+- `scripts/check_workspace_ops.py` (g8): a person's commands to list, commit,
+  decline and retract proposals, and `roundtrip`, which checks with a person's
+  and an agent's credential that the agent's commit is refused and writes nothing.
 - `home_forget` also takes the name of a removed code file out of the nodes of
   authored graphs (g8, g13). A committed note holds a copy of its evidence, and
   an entry there names the file it points at.

@@ -61,7 +61,7 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 | `hades_ws_workspaces` | `workspace_list` (at most 100, last changed first: the live ones, or the discarded ones with `discarded: true`. `partial: true` says that more exist, and no argument returns them) | ROUTE |
 | `hades_ws_entries` | `workspace_state` | ROUTE |
 | `hades_ws_events` | `workspace_history` | ROUTE |
-| `hades_ws_proposals` | `db_get` by key only (the collection is made with the other three, and nothing writes a row to it yet) | PARTIAL |
+| `hades_ws_proposals` | `workspace_proposals`, and `workspace_state` for the pending ones without their drafts | ROUTE |
 | `hades_workspace`, `hades_setup` | `db_get` by key only | PARTIAL |
 | `hades_user_mark` | `db_get` by key only | PARTIAL |
 | Batch and ingest checkpoint files | none: files on the host, not database rows | NO ROUTE |
@@ -86,7 +86,7 @@ Every daemon command is classified into exactly one tier:
 |------|-----|------|-------|
 | **Agent** | Model/AI agents | Bounded reads, task management, semantic search, graph traversal, code quality, the home map | 43 |
 | **Workspace** | A client with its own database account, and an agent of one | Writes that land only in the four workspace collections | 1 |
-| **Commit** | A client with its own database account | Erasing a workspace | 1 |
+| **Commit** | A client with its own database account | Committing, declining and retracting a proposal, and erasing a workspace | 1 |
 | **Provisioning** | A `tier: provision` client | Creating a database, seeding its schema, ingest, authored graph writes, reading proposals, writing the home map, choosing, sending and reading its files, and forgetting what was read | 12 |
 | **Admin** | Human operators | Raw AQL, schema mutation, unbounded writes, destructive operations | 18 |
 | **Internal** | Admin sessions on the daemon socket | System diagnostics, health checks — not part of model vocabulary | 6 |
@@ -97,9 +97,9 @@ The counts are the code's, 81 commands in all (`crates/hades-core/src/command_ta
 
 **Enforcement**: `DaemonCommand::access_tier()` returns the tier. The daemon rejects a command whose tier the connection does not hold with `ACCESS_DENIED`.
 
-**An agent's credential.** A clients file entry with `agent_of` is an agent of the user it names. It holds the `Agent` and `Workspace` tiers, and it writes nothing outside the workspace collections, whatever the tier of a command (`DaemonCommand::write_scope()`). Of the 42 MCP tools, fifteen are refused to it:
+**An agent's credential.** A clients file entry with `agent_of` is an agent of the user it names. It holds the `Agent` and `Workspace` tiers, and it writes nothing outside the workspace collections, whatever the tier of a command (`DaemonCommand::write_scope()`). Of the 48 MCP tools, eighteen are refused to it:
 
-- `workspace_delete`, which is `Commit` tier.
+- `workspace_delete`, `workspace_commit`, `workspace_decline` and `workspace_retract`, which are `Commit` tier.
 - `create_database`, `db_schema_init`, `kg_create`, `kg_add_node`, `kg_add_edge`, `ingest_start`, `reading_propose`, `home_apply`, `home_choose`, `home_put`, `home_ingest` and `home_forget`, which are `Provisioning` tier. That holds for a dry run of the last two as well.
 - `task_create` and `task_update`, which are `Agent` tier and write the task board.
 
@@ -186,20 +186,21 @@ Models manage their own work through the full task lifecycle. An agent's credent
 
 ### 3.8 Workspaces
 
-A workspace is scratch space in a database, and nothing in one is in the graph (g8). It holds items (a pointer to a row, with an optional excerpt), pins (a pointer with a note and a seen flag) and notes (text on the workspace or on another entry). Each operation has its own MCP tool. The params, limits and refusals are in [daemon-protocol.md](daemon-protocol.md#commands--workspace).
+A workspace is scratch space in a database, and nothing in one is in the graph (g8). It holds items (a pointer to a row, with an optional excerpt), pins (a pointer with a note and a seen flag) and notes (text on the workspace or on another entry). A proposal is a draft of a note or a link that reaches the graph only when the credential that owns the database commits it. Each operation has its own MCP tool. The params, limits and refusals are in [daemon-protocol.md](daemon-protocol.md#commands--workspace).
 
 | Command and tier | MCP tools | What they do |
 |---------|-----------|---------|
-| `workspace.read`, Agent | `workspace_list`, `workspace_state`, `workspace_history` | The workspaces of a database, the entries of one, the events of one |
-| `workspace.write`, Workspace | `workspace_create`, `workspace_rename`, `workspace_add`, `workspace_change`, `workspace_remove`, `workspace_discard`, `workspace_restore` | Write a workspace, in the caller's own database |
-| `workspace.decide`, Commit | `workspace_delete` | Erase a discarded workspace. Refused to an agent's credential |
+| `workspace.read`, Agent | `workspace_list`, `workspace_state`, `workspace_history`, `workspace_proposals` | The workspaces of a database, the entries of one, the events of one, the proposals by status |
+| `workspace.write`, Workspace | `workspace_create`, `workspace_rename`, `workspace_add`, `workspace_change`, `workspace_remove`, `workspace_discard`, `workspace_restore`, `workspace_propose`, `workspace_revise` | Write a workspace and stage drafts in it, in the caller's own database |
+| `workspace.decide`, Commit | `workspace_commit`, `workspace_decline`, `workspace_retract`, `workspace_delete` | Write a proposal to the graph, close one, remove what a commit wrote, erase a discarded workspace. All refused to an agent's credential |
 
 - A pointer names an existing row of the same database as `collection/key`. Collections whose names start with `_` or `hades_` are refused, and so is a collection or key that cannot be a request path segment, such as the key `.` or `..`. A pointer is stored as written.
 - Each write is recorded with the credential that made it, its role and the user it acts for. No argument sets them.
 - One call adds 1 to 100 entries and holds at most 256 KiB. A workspace holds at most 5000 live entries. A read reply ends early at 1 MiB.
 - A `request_id` is remembered for the credential with the event of the call, across every workspace tool and every workspace. The same call again returns the first result, and the same id with other arguments is refused with `CONFLICT`. A call that changes nothing leaves its id unremembered. Deleting a workspace forgets the ids of its earlier writes.
 - No tool brings a removed entry back.
-- A delete that passes 33554432 bytes of changes, the size of one transaction, is refused and erases nothing.
+- A delete runs in stages and says `finished: false` when the same call has to go on. A workspace with a committed proposal is not deleted.
+- A workspace holds at most 500 pending proposals.
 
 ### 3.9 Home Map
 
