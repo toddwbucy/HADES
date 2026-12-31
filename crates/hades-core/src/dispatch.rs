@@ -1657,7 +1657,7 @@ pub async fn dispatch(
                 .await
                 .map_err(DispatchError::Handler)
         }
-        DaemonCommand::DbPurge(params) => handlers::db_purge(pool, &params.document_id)
+        DaemonCommand::DbPurge(params) => handlers::db_purge(pool, &params.document_id, None)
             .await
             .map_err(DispatchError::Handler),
         DaemonCommand::DbCreateCollection(params) => {
@@ -1945,13 +1945,31 @@ pub async fn dispatch(
 /// The handler behind `db.purge`, for the readings of the home map (g13 step 3): one
 /// document or code file with everything that was made from it.
 pub(crate) async fn purge_document(pool: &ArangoPool, id: &str) -> Result<Value, HandlerError> {
-    handlers::db_purge(pool, id).await
+    handlers::db_purge(pool, id, None).await
+}
+
+/// [`purge_document`], only while `held` still holds. Whether it did: when not,
+/// nothing was removed.
+pub(crate) async fn purge_document_while(
+    pool: &ArangoPool,
+    id: &str,
+    held: &Held<'_>,
+) -> Result<bool, HandlerError> {
+    let answer = handlers::db_purge(pool, id, Some(held)).await?;
+    Ok(answer["deleted"]["same"] == true)
+}
+
+/// What a purge was decided by: the rows of `collection`, as `[_key, _rev]` in the
+/// order of the keys.
+pub(crate) struct Held<'a> {
+    pub collection: &'static str,
+    pub rows: &'a serde_json::Value,
 }
 
 mod handlers {
     use serde_json::{Value, json};
 
-    use super::{HandlerError, KgAddEdgeParams, KgAddNodeParams};
+    use super::{HandlerError, Held, KgAddEdgeParams, KgAddNodeParams};
     use crate::db::ArangoPool;
     use crate::db::collections::CollectionProfile;
     use crate::db::crud::{self, CollectionInfo, count_collection, list_collections};
@@ -3039,14 +3057,18 @@ mod handlers {
     }
 
     /// Cascade-delete a document and its related chunks/embeddings.
-    pub async fn db_purge(pool: &ArangoPool, document_id: &str) -> Result<Value, HandlerError> {
+    pub async fn db_purge(
+        pool: &ArangoPool,
+        document_id: &str,
+        held: Option<&Held<'_>>,
+    ) -> Result<Value, HandlerError> {
         let (col, key) = parse_node_id(document_id)?;
 
         // Codebase files own an extended collection set (symbols + four edge
         // collections) beyond the base metadata/chunks/embeddings triple.
         // Cascade to all of them so purge never leaves orphan symbols/edges.
         if col == crate::db::collections::CODEBASE.files {
-            return db_purge_codebase_file(pool, document_id, key).await;
+            return db_purge_codebase_file(pool, document_id, key, held).await;
         }
 
         let profile = CollectionProfile::find_by_metadata(col).ok_or_else(|| {
@@ -3115,6 +3137,7 @@ mod handlers {
 
         // One query, so the whole cascade commits or none of it does.
         let aql = format!("{} RETURN {{ {} }}", lets.join(" "), fields.join(", "));
+        let aql = only_while(aql, &mut bind, held);
         let result = query::query_single(pool, &aql, Some(&bind), ExecutionTarget::Writer)
             .await
             .map_err(|e| HandlerError::Query {
@@ -3152,6 +3175,7 @@ mod handlers {
         pool: &ArangoPool,
         document_id: &str,
         key: &str,
+        held: Option<&Held<'_>>,
     ) -> Result<Value, HandlerError> {
         use crate::db::collections::CODEBASE;
 
@@ -3176,7 +3200,7 @@ mod handlers {
                      symbols: LENGTH(syms), defines_edges: LENGTH(defs), calls_edges: LENGTH(calls), \
                      implements_edges: LENGTH(impls), imports_edges: LENGTH(imps) }";
 
-        let bind = json!({
+        let mut bind = json!({
             "@files": CODEBASE.files,
             "@chunks": CODEBASE.chunks,
             "@embs": CODEBASE.embeddings,
@@ -3189,7 +3213,8 @@ mod handlers {
             "key": key,
         });
 
-        let result = query::query_single(pool, aql, Some(&bind), ExecutionTarget::Writer)
+        let aql = only_while(aql.to_owned(), &mut bind, held);
+        let result = query::query_single(pool, &aql, Some(&bind), ExecutionTarget::Writer)
             .await
             .map_err(|e| HandlerError::Query {
                 context: format!("codebase purge AQL failed for '{document_id}'"),
@@ -3219,6 +3244,31 @@ mod handlers {
             "deleted": counts,
             "total_deleted": total,
         }))
+    }
+
+    /// Make each removal of a purge query depend on [`Held`], within that query.
+    ///
+    /// The empty removal from the held collection is what makes this hold: it takes
+    /// a write lock there, so a writer that locks the collection exclusively cannot
+    /// commit between the look at its rows and the end of the removals. It waits for
+    /// this one query and no longer.
+    fn only_while(aql: String, bind: &mut Value, held: Option<&Held<'_>>) -> String {
+        let Some(held) = held else {
+            return aql;
+        };
+        bind["@held"] = json!(held.collection);
+        bind["rows"] = held.rows.clone();
+        // One row more than was held is enough to see that rows came.
+        bind["most"] = json!(held.rows.as_array().map_or(0, Vec::len) + 1);
+        let aql = aql.replace(" REMOVE ", " FILTER same REMOVE ").replacen(
+            "RETURN { ",
+            "RETURN { same: same, ",
+            1,
+        );
+        format!(
+            "LET same = (FOR c IN @@held SORT c._key LIMIT @most RETURN [c._key, c._rev]) == @rows \
+             LET writer = (FOR k IN [] REMOVE k IN @@held) {aql}"
+        )
     }
 
     /// Create a new collection.

@@ -117,6 +117,16 @@ pub async fn choices(pool: &ArangoPool) -> Result<Choices, HandlerError> {
     Ok(Choices::new(rows.into_iter().map(|(choice, _)| choice)))
 }
 
+/// [`choices`], and the rows they were read from as `[_key, _rev]`: what a removal
+/// that they decide is held to.
+pub(super) async fn choices_held(pool: &ArangoPool) -> Result<(Choices, Value), HandlerError> {
+    let rows = read(pool, ", rev: c._rev").await?;
+    let held = rows.iter().map(|(_, row)| json!([row["key"], row["rev"]]));
+    let held = held.collect();
+    let choices = Choices::new(rows.into_iter().map(|(choice, _)| choice));
+    Ok((choices, held))
+}
+
 fn refused(list: &str, reason: String) -> HandlerError {
     HandlerError::InvalidParameter {
         name: list.into(),
