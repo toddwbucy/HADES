@@ -249,10 +249,11 @@ const PASS: [(&str, &str); 9] = [
     ),
 ];
 
-const FILES: [&str; 10] = [
+const FILES: [&str; 11] = [
     "/",
     "/viewer.js",
     "/workspace.js",
+    "/pairing.js",
     "/workspace-model.js",
     "/workspace.css",
     "/hades-logo.png",

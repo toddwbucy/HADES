@@ -128,7 +128,7 @@ jobs:
           # audio and video refused.
           # The real hades-viewer against a stand-in endpoint, with no hades on
           # its PATH. Its browser test stays opt-in.
-          cargo test -p hades-frontend --test viewer_without_hades --verbose
+          cargo test -p hades-frontend --test viewer_without_hades --test hook_pairing --verbose
           cargo test -p hades-extractor --test contract --test scanned --test socket --test binary --test formats --verbose
 
   python-contracts:

@@ -6,6 +6,9 @@
 > `reading_context` and `reading_propose`. What this document says about the page
 > describes the desk as it was and as it will be again.
 
+A Claude Code session is paired with the front end by hooks. See
+[Pair with Claude Code](frontend-workspace.md#pair-with-claude-code).
+
 HADES provides a human-led reading desk. The human marks source
 passages and their meaning. An agent in its own terminal reads those exact
 references and proposes notes or connections. Only human acceptance publishes
