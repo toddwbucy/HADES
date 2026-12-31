@@ -2024,6 +2024,10 @@ async fn a_removal_does_nothing_when_the_choices_changed_after_the_look() {
         }
         let aql = "UPDATE @key WITH {source: \"home_map\"} IN documents";
         rows(&pool, aql, json!({"key": key(20)})).await;
+        // A code row counts as read from the map only when it names its folder and file.
+        let aql = "FOR d IN codebase_files \
+                     UPDATE d WITH {ingest_root: @root, home_file: @file} IN codebase_files";
+        rows(&pool, aql, json!({"root": key(1), "file": key(10)})).await;
         // The document and the code file each have their own removal query.
         for (file, taken, folder) in [(20, "documents", 3), (10, "codebase_files", 1)] {
             let id = get(&pool, READING, &key(file)).await["_to"].clone();
