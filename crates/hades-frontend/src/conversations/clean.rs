@@ -809,6 +809,8 @@ fn values_of(path: &Path) -> anyhow::Result<Vec<String>> {
         let bare = line.strip_prefix("- ").unwrap_or(line).trim_start();
         // What the line holds as its secrets. None of them may be short.
         let mut cores: Vec<String> = Vec::new();
+        // Further values of the line. A short one is left, and no other.
+        let mut listed: Vec<String> = Vec::new();
         let is_a_name = |value: &String| is_announcing(value);
         for found in ADDRESS.captures_iter(bare) {
             cores.push(found[1].to_string());
@@ -835,7 +837,7 @@ fn values_of(path: &Path) -> anyhow::Result<Vec<String>> {
                 let (named, others) = values_inside(value);
                 anyhow::ensure!(!others.iter().any(is_a_name), "{}", names_only(number));
                 cores.extend(named);
-                more.extend(others);
+                listed = others;
                 more.extend([value.to_string(), without_escapes(core)]);
                 cores.push(core.to_string());
             }
@@ -874,7 +876,8 @@ fn values_of(path: &Path) -> anyhow::Result<Vec<String>> {
         let decoded: Vec<String> = cores.iter().filter_map(|core| from_percent(core)).collect();
         // A word such as `password` has to stay: the rules behind this one look for it.
         more.retain(|value| !short(value) && !names_a_secret(value.trim_matches([':', '='])));
-        values.extend(cores.into_iter().chain(decoded).chain(more));
+        listed.retain(|value| !short(value));
+        values.extend(cores.into_iter().chain(decoded).chain(listed).chain(more));
     }
     anyhow::ensure!(!values.is_empty(), "it holds no value");
     Ok(values)
@@ -3135,6 +3138,26 @@ mod tests {
             "the token of `laptop` and the token to `reader`",
         ] {
             assert_eq!(plain().clean(said).0, said);
+        }
+    }
+
+    /// An element of a list and a second value of a line are values, also when a word
+    /// such as `password` is in them.
+    #[test]
+    fn each_value_of_a_line_is_taken_out() {
+        for (line, secret) in [
+            (
+                "A=[\"hunterpassword\", \"madeupvalue123\"]",
+                "hunterpassword",
+            ),
+            (
+                "export A=madeupvalue123 B=my-secret-phrase",
+                "my-secret-phrase",
+            ),
+        ] {
+            let cleaner = knowing(line).unwrap();
+            let (cleaned, _) = cleaner.clean(&format!("I typed {secret} there"));
+            assert_eq!(cleaned, format!("I typed {REMOVED} there"), "{line}");
         }
     }
 
