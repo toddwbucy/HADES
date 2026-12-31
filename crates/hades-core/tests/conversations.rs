@@ -454,7 +454,7 @@ async fn forget_leaves_no_row() {
         assert_eq!(
             reply,
             json!({"conversation": ONE, "parts": 3, "keys": ["h0001", "t0001", "t0002"],
-                "links": {}, "removed": true})
+                "links": {}, "removed": true, "forgotten": false})
         );
         assert_eq!(talk.holding(ONE).await, BTreeSet::new());
         assert_eq!(talk.everything().await, clean);
