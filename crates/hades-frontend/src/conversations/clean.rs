@@ -173,6 +173,11 @@ impl Cleaner {
         })
     }
 
+    /// Whether this is the home folder itself.
+    pub(crate) fn is_home(&self, path: &Path) -> bool {
+        self.roots.contains(&straight(path))
+    }
+
     fn hides(&self, below: &Path) -> bool {
         let named = |list: &[String], at: &str| list.iter().any(|entry| entry == at);
         let mut at = String::new();

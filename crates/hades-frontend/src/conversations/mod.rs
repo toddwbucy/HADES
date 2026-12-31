@@ -5,4 +5,5 @@
 //! hash, then send. No text of a conversation is in an error or in the summary.
 
 mod clean;
+mod parts;
 mod record;

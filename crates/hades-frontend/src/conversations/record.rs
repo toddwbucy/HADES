@@ -27,7 +27,8 @@ pub(crate) struct Session {
     /// The name of its file. A session that goes on in a new file repeats records
     /// that hold the id of the old one, so the id is not taken from a record.
     pub(crate) id: String,
-    pub(crate) title: Option<String>,
+    /// In the order of the file.
+    pub(crate) titles: Vec<Title>,
     pub(crate) messages: Vec<Message>,
     pub(crate) pulls: Vec<Pull>,
     /// Every folder that a record says it was in, also one that is left out.
@@ -36,6 +37,16 @@ pub(crate) struct Session {
     pub(crate) unknown: BTreeMap<String, u64>,
     /// Up to the end of the last whole line.
     pub(crate) bytes_read: u64,
+}
+
+/// A title that the conversation was given.
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone)]
+pub(crate) struct Title {
+    /// How many messages stand before it.
+    pub(crate) after: usize,
+    pub(crate) by_person: bool,
+    pub(crate) text: String,
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -73,6 +84,22 @@ pub(crate) struct Pull {
     pub(crate) repository: String,
     pub(crate) number: u64,
     pub(crate) at: String,
+}
+
+impl Session {
+    /// The title that was in force after so many messages. One that the person gave wins
+    /// over one that was made up. Before the first title it is that first one.
+    ///
+    /// Not simply the last title: a new title would then change every part that was
+    /// sent before.
+    pub(crate) fn title_after(&self, messages: usize) -> Option<&str> {
+        let until = || self.titles.iter().filter(|title| title.after <= messages);
+        let title = until()
+            .rfind(|title| title.by_person)
+            .or_else(|| until().next_back())
+            .or_else(|| self.titles.first())?;
+        Some(&title.text)
+    }
 }
 
 /// Why a session is not read. It repeats nothing of what the file holds.
@@ -133,7 +160,6 @@ pub(crate) fn read_session(file: File, id: &str) -> Result<Session, Refused> {
         id: id.to_string(),
         ..Session::default()
     };
-    let mut titles = (None, None);
     let mut seen = BTreeSet::new();
     let mut reader = BufReader::new(file);
     let mut bytes = Vec::new();
@@ -158,28 +184,22 @@ pub(crate) fn read_session(file: File, id: &str) -> Result<Session, Refused> {
         if !record.is_object() {
             return Err(Refused::BadLine { line });
         }
-        take(&record, &mut session, &mut titles, &mut seen)?;
+        take(&record, &mut session, &mut seen)?;
     }
-    // The title that the person gave wins over the one that was made up.
-    session.title = titles.0.or(titles.1);
     Ok(session)
 }
 
-fn take(
-    record: &Value,
-    session: &mut Session,
-    titles: &mut (Option<String>, Option<String>),
-    seen: &mut BTreeSet<String>,
-) -> Result<(), Refused> {
+fn take(record: &Value, session: &mut Session, seen: &mut BTreeSet<String>) -> Result<(), Refused> {
     if let Some(cwd) = record["cwd"].as_str() {
         session.cwds.insert(cwd.to_string());
     }
     match record["type"].as_str() {
         Some("custom-title") => {
-            titles.0 = Some(text_of(record, "custom-title", "customTitle")?.to_string());
+            let title = text_of(record, "custom-title", "customTitle")?;
+            add_title(session, title, true);
         }
         Some("ai-title") => {
-            titles.1 = Some(text_of(record, "ai-title", "aiTitle")?.to_string());
+            add_title(session, text_of(record, "ai-title", "aiTitle")?, false);
         }
         Some("pr-link") => {
             let number = record["prNumber"].as_u64().ok_or(Refused::MissingField {
@@ -216,6 +236,14 @@ fn take(
         None => count(session, "no type"),
     }
     Ok(())
+}
+
+fn add_title(session: &mut Session, title: &str, by_person: bool) {
+    session.titles.push(Title {
+        after: session.messages.len(),
+        by_person,
+        text: title.to_string(),
+    });
 }
 
 fn keep(message: Message, session: &mut Session, seen: &mut BTreeSet<String>) {
@@ -453,7 +481,7 @@ mod tests {
             ]
         );
         assert_eq!(session.id, "one");
-        assert_eq!(session.title.as_deref(), Some("Why a map"));
+        assert_eq!(session.title_after(99), Some("Why a map"));
         assert_eq!(session.pulls.len(), 1);
         assert_eq!(session.pulls[0].repository, "example/demo");
         assert_eq!(session.pulls[0].at, "2026-12-24T10:00:11.000000000Z");
@@ -585,6 +613,24 @@ mod tests {
         let text = "What does <system-reminder> mean?";
         let session = read(&lines(&[person("a", text)])).unwrap();
         assert_eq!(session.messages[0].text, text);
+    }
+
+    #[test]
+    fn a_part_has_the_title_of_its_time() {
+        let ai = |text: &str| json!({"type": "ai-title", "aiTitle": text});
+        let own = |text: &str| json!({"type": "custom-title", "customTitle": text});
+        let session = read(&lines(&[
+            person("a", "x"),
+            ai("made up"),
+            person("b", "x"),
+            own("given"),
+            ai("made up again"),
+            person("c", "x"),
+        ]))
+        .unwrap();
+        let titles = [0, 1, 2, 3].map(|after| session.title_after(after).unwrap());
+        assert_eq!(titles, ["made up", "made up", "given", "given"]);
+        assert_eq!(Session::default().title_after(1), None);
     }
 
     #[test]
