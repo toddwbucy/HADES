@@ -1404,11 +1404,8 @@ async fn retract_removes_what_the_commit_wrote_and_no_other() {
         assert_eq!(retract(&pool, "x3", &note, 1).await.unwrap(), receipt);
         let again = retract(&pool, "x4", &note, 1).await.unwrap();
         assert_eq!(again["changed"], false);
-        assert_eq!(again["removed_ids"], json!([]));
-        assert_eq!(
-            again["already_gone"],
-            json!([row_of(&note), format!("notes_edges/{note}-l1")])
-        );
+        assert_eq!(again["removed_ids"], receipt["removed_ids"]);
+        assert_eq!(again["already_gone"], json!([]));
         let page = proposals(&pool, json!({"status": "retracted"})).await;
         assert_eq!(page["proposals"][0]["retracted_by"], json!(person()));
         let state = read(&pool, json!({"op": "state", "workspace": ws})).await;
@@ -1991,6 +1988,56 @@ async fn a_pending_edge_to_a_retracted_note_is_refused() {
             ),
         );
         assert_eq!(counts(&pool).await, before);
+    })
+    .await;
+}
+
+/// Two retracts of one proposal at once: the locks run them one after the other,
+/// and the second answers what the first removed.
+#[tokio::test]
+async fn two_retracts_at_once_remove_the_rows_once() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        let note = committed(&pool, &ws, "1", linked_node("documents/paper-1")).await;
+        let (first, second) = tokio::join!(
+            retract(&pool, "x1", &note, 1),
+            retract(&pool, "x2", &note, 1)
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_ne!(first["changed"], second["changed"], "{first} {second}");
+        assert_eq!(first["removed_ids"], second["removed_ids"]);
+        assert_eq!(first["removed_ids"].as_array().unwrap().len(), 2);
+        assert_eq!(count(&pool, "notes_nodes").await, 0);
+        assert_eq!(count(&pool, "notes_edges").await, 0);
+        let state = read(&pool, json!({"op": "state", "workspace": ws})).await;
+        assert_eq!(state["workspace"]["committed_proposals"], 0);
+    })
+    .await;
+}
+
+/// A commit of an edge to a note, against the retract of that note. One of the two
+/// is refused, and no edge is left at a row that is gone.
+#[tokio::test]
+async fn a_commit_against_a_retract_leaves_no_edge_at_a_missing_row() {
+    with_temp_db("ws_prop", Fixtures::Empty, |pool| async move {
+        let ws = setup(&pool).await;
+        for round in 0..5 {
+            let n = format!("n{round}");
+            let note = committed(&pool, &ws, &n, node("Claim")).await;
+            let draft = edge("documents/paper-1", &row_of(&note));
+            let receipt = propose(&pool, agent(), &format!("e{round}"), &ws, draft).await;
+            let link = receipt["proposal"].as_str().unwrap().to_owned();
+            let request = (format!("c{round}"), format!("x{round}"));
+            let (commit, retract) = tokio::join!(
+                commit(&pool, &request.0, &link, 1),
+                retract(&pool, &request.1, &note, 1)
+            );
+            assert_ne!(commit.is_ok(), retract.is_ok(), "{commit:?} {retract:?}");
+            let kept = crud::get_document(&pool, "notes_nodes", &note).await;
+            let edges = crud::get_document(&pool, "notes_edges", &link).await;
+            assert_eq!(kept.is_ok(), retract.is_err());
+            assert_eq!(edges.is_ok(), commit.is_ok());
+        }
     })
     .await;
 }

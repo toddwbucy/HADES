@@ -1073,7 +1073,11 @@ async fn rows_that_somebody_made_about_a_private_file_lose_its_name() {
 }
 
 /// A workspace write or decision of the person who owns the database.
-async fn of_person(pool: &ArangoPool, request_id: &str, operation: Value) -> Value {
+async fn try_of_person(
+    pool: &ArangoPool,
+    request_id: &str,
+    operation: Value,
+) -> Result<Value, HandlerError> {
     use hades_core::workspace::{self, Caller, CallerRole, DecideRequest, WriteRequest};
     let caller = Some(Caller {
         name: "laptop".into(),
@@ -1088,12 +1092,16 @@ async fn of_person(pool: &ArangoPool, request_id: &str, operation: Value) -> Val
     if decision {
         let mut request: DecideRequest = serde_json::from_value(request).unwrap();
         request.caller = caller;
-        workspace::decide(pool, request).await.unwrap()
+        workspace::decide(pool, request).await
     } else {
         let mut request: WriteRequest = serde_json::from_value(request).unwrap();
         request.caller = caller;
-        workspace::write(pool, request).await.unwrap()
+        workspace::write(pool, request).await
     }
+}
+
+async fn of_person(pool: &ArangoPool, request_id: &str, operation: Value) -> Value {
+    try_of_person(pool, request_id, operation).await.unwrap()
 }
 
 /// A forget renames the key of a code file in workspace rows (g8). A commit compares
@@ -1160,6 +1168,103 @@ async fn a_forget_leaves_proposals_that_can_be_decided() {
         }
         assert!(all(&pool, "notes_nodes").await.is_empty());
         assert!(all(&pool, "notes_edges").await.is_empty());
+    })
+    .await;
+}
+
+/// A workspace with one pending note that cites and links the files of `targets`.
+/// Returns the proposal's id.
+async fn pending_note_about(pool: &ArangoPool, targets: &[&str]) -> String {
+    let created = of_person(pool, "create", json!({"op": "create", "name": "n"})).await;
+    let workspace = created["workspace"].as_str().unwrap().to_owned();
+    let items: Vec<Value> = targets
+        .iter()
+        .map(|target| json!({"kind": "item", "target": target}))
+        .collect();
+    let add = json!({"op": "add", "workspace": workspace, "entries": items});
+    let added = of_person(pool, "add", add).await;
+    let entries: Vec<&Value> = added["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| &entry["id"])
+        .collect();
+    let draft = json!({"kind": "node", "label": "Claim", "evidence": entries,
+        "links": [{"to": "documents/paper", "relation": "found_in"}]});
+    let propose = json!({"op": "propose", "workspace": workspace, "draft": draft});
+    let receipt = of_person(pool, "p1", propose).await;
+    receipt["proposal"].as_str().unwrap().to_owned()
+}
+
+/// One forget over two files that a proposal cites renames both in the entries and in
+/// the copies, so the proposal is still committed.
+#[tokio::test]
+async fn a_forget_of_two_files_leaves_one_proposal_that_cites_both() {
+    with_home("read_forget_two", |pool| async move {
+        let first = read_with_parts(&pool).await;
+        read(&pool, code(11, 11, 1, &["src", "lib.py"])).await;
+        let second = code(11, 11, 1, &["src", "lib.py"]).to;
+        let proposal = pending_note_about(&pool, &[&first, &second]).await;
+        applied(&pool, vec![went(10), went(11)]).await;
+        let (_dir, files) = user_files(&pool);
+
+        let reply = forget(&pool, &files, json!({"with_links": true})).await;
+        assert_eq!(reply["removed"], 2, "{reply}");
+        assert!(reply.get("names_left").is_none(), "{reply}");
+        let commit = json!({"op": "commit", "proposal": proposal, "revision": 1});
+        of_person(&pool, "c1", commit).await;
+        for name in ["hades_ws_entries", "hades_ws_proposals", "notes_nodes"] {
+            let text = json!(all(&pool, name).await).to_string();
+            assert!(
+                !text.contains("main_py") && !text.contains("lib_py"),
+                "{name}: {text}"
+            );
+        }
+    })
+    .await;
+}
+
+/// A forget that stops between the entries and the proposals. The entry has the new key
+/// and the copy has the old one, so a commit is refused. The next forget finishes the
+/// names, and the commit goes through.
+#[tokio::test]
+async fn a_forget_that_stops_at_the_proposals_is_finished_by_the_next() {
+    with_home("read_forget_half", |pool| async move {
+        let code_id = read_with_parts(&pool).await;
+        let proposal = pending_note_about(&pool, &[&code_id]).await;
+        applied(&pool, vec![went(10)]).await;
+        let (_dir, files) = user_files(&pool);
+        // No proposal can be written.
+        let place = "collection/hades_ws_proposals/properties";
+        let rule = json!({"level": "strict", "message": "stuck",
+            "rule": {"properties": {"format": {"enum": [0]}}}});
+        pool.writer()
+            .put(place, &json!({"schema": rule}))
+            .await
+            .unwrap();
+
+        let reply = forget(&pool, &files, json!({"with_links": true})).await;
+        assert_eq!(reply["names_left"], true, "{reply}");
+        let entries = json!(all(&pool, "hades_ws_entries").await).to_string();
+        assert!(!entries.contains("main_py"), "{entries}");
+        let held = json!(all(&pool, "hades_ws_proposals").await).to_string();
+        assert!(held.contains("main_py"), "{held}");
+        pool.writer()
+            .put(place, &json!({"schema": null}))
+            .await
+            .unwrap();
+        let commit = json!({"op": "commit", "proposal": proposal, "revision": 1});
+        let refused = try_of_person(&pool, "c1", commit.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("changed after revision 1"), "{refused}");
+
+        let again = forget(&pool, &files, json!({"with_links": true})).await;
+        assert!(again.get("names_left").is_none(), "{again}");
+        let held = json!(all(&pool, "hades_ws_proposals").await).to_string();
+        assert!(!held.contains("main_py"), "{held}");
+        of_person(&pool, "c2", commit).await;
     })
     .await;
 }
