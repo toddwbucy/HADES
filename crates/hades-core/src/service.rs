@@ -2608,7 +2608,7 @@ mod orientation_outcome_tests {
     fn error(status: u16) -> cursor_mock::Reply {
         cursor_mock::Reply {
             status,
-            body: json!({"error":true,"errorNum":if status==404 {1203} else {status as u32},"errorMessage":"injected metadata failure"}),
+            body: json!({"error":true,"code":status,"errorNum":if status==404 {1203} else {status as u32},"errorMessage":"injected metadata failure"}),
             gate: None,
         }
     }
