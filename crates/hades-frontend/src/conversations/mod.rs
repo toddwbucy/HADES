@@ -73,7 +73,8 @@ struct ForgetArgs {
     /// The id of the session, or the key of the conversation as a search shows it.
     id: String,
     /// Remove it. That is permanent: only a backup made before can bring it back, or the
-    /// session file with `conversations --again`.
+    /// session file with `conversations --again`. The database keeps its id as a mark, and
+    /// refuses it until then.
     #[arg(long)]
     yes: bool,
 }
@@ -342,6 +343,9 @@ async fn forgotten(
     } else {
         send::forget(&client, &key, &[], None).await?
     };
+    if asked.yes && reply["forgotten"] != true {
+        eprintln!("{}", send::NO_MARK);
+    }
     let parts = reply["parts"].as_u64().unwrap_or(0);
     let links = send::links_in(&reply);
     eprintln!(
@@ -360,7 +364,7 @@ async fn forgotten(
     println!(
         "{}",
         json!({"conversation": key, "parts": parts, "links": reply["links"],
-               "removed": reply["removed"]})
+               "removed": reply["removed"], "forgotten": reply["forgotten"] == true})
     );
     Ok(())
 }
