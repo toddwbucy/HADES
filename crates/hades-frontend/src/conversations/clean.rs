@@ -173,6 +173,21 @@ impl Cleaner {
         })
     }
 
+    /// Whether the settings name this folder, or one above it, as private or closed.
+    pub(crate) fn is_marked(&self, path: &Path) -> bool {
+        let real = crate::map::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        [straight(path), straight(&real)].iter().any(|path| {
+            let mut below = self
+                .roots
+                .iter()
+                .filter_map(|root| path.strip_prefix(root).ok());
+            below.any(|below| {
+                let mut entries = self.private.iter().chain(&self.closed);
+                entries.any(|entry| below.starts_with(entry))
+            })
+        })
+    }
+
     /// Whether this is the home folder itself.
     pub(crate) fn is_home(&self, path: &Path) -> bool {
         self.roots.contains(&straight(path))

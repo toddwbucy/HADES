@@ -5,17 +5,18 @@
 //! depends on no other HADES crate (g9 step 2). The credential is in the
 //! identity folder, stays in this process, and is never an argument.
 //!
-//! Two modes:
+//! Three modes:
 //!   * `hades-viewer serve --mcp-endpoint <url> --identity-dir <dir>` -> serve the page
 //!     on loopback, and print the link that opens it.
 //!   * `hades-viewer map --mcp-endpoint <url> --identity-dir <dir>` -> bring the map of the
 //!     home folder in the user's own database in step with the disk (g13 step 1).
+//!   * `hades-viewer conversations --mcp-endpoint <url> --identity-dir <dir>` -> send the
+//!     talk of the user's Claude Code sessions, without the secrets that it recognizes
+//!     (g16).
 
 mod access;
 mod calls;
 mod contract;
-// The command that uses it comes with its last piece.
-#[allow(dead_code)]
 mod conversations;
 mod map;
 mod mcp_client;
@@ -59,10 +60,14 @@ enum Command {
     /// names, sizes and times, and no file content. `map choose` names what is
     /// to be read, and `map upload` sends the files of it.
     Map(map::MapArgs),
+    /// Send the talk of Claude Code sessions to the user's own database, without the
+    /// private paths and the secrets that it recognizes. Taking secrets out is a net
+    /// and no promise: only a private folder of the settings file is one.
+    Conversations(conversations::ConversationsArgs),
 }
 
-/// How this machine reaches the endpoint, the same for `serve` and for `map`.
-/// Neither takes a token or a key.
+/// How this machine reaches the endpoint, the same for each mode. None takes a token
+/// or a key.
 ///
 /// The two are global, so that they stand before or after a task of `map` (g13
 /// step 2). Clap takes no option that is global and required, so
@@ -159,6 +164,9 @@ async fn main() -> Result<()> {
         // With no signal handler: a run is ended by the signal itself, and the
         // next run sends what is left.
         Command::Map(args) => map::command(args, std::env::var_os("HOME").as_deref()).await,
+        Command::Conversations(args) => {
+            conversations::command(args, std::env::var_os("HOME").as_deref()).await
+        }
     }
 }
 
@@ -221,6 +229,26 @@ mod map_tests {
     }
 
     #[test]
+    fn the_conversations_flags_are_parsed() {
+        const FLAGS: &str = "--mcp-endpoint https://e/mcp --identity-dir id --root r --settings s";
+        for (line, taken) in [
+            (FLAGS.to_string(), true),
+            (format!("{FLAGS} --dry-run"), true),
+            (format!("--show x {FLAGS}"), true),
+            (format!("--again x --dry-run {FLAGS}"), true),
+            (format!("forget x {FLAGS} --yes"), true),
+            (format!("{FLAGS} forget x"), true),
+            ("forget".into(), false),
+            ("--yes".into(), false),
+            ("--show x --dry-run".into(), false),
+            ("--show x --again y".into(), false),
+        ] {
+            let cli = parse(&format!("hades-viewer conversations {line}"));
+            assert_eq!(cli.is_ok(), taken, "{line}");
+        }
+    }
+
+    #[test]
     fn remove_stands_alone() {
         assert!(parse("hades-viewer map choose a --remove").is_ok());
         for with in ["--exclude", "--pattern *.pdf"] {
@@ -252,17 +280,18 @@ mod tests {
     fn bind_of(more: &[&str]) -> SocketAddr {
         match parse("serve", more).unwrap() {
             Command::Serve(serve) => serve.bind.parse().unwrap(),
-            Command::Map(_) => panic!("not a serve command"),
+            _ => panic!("not a serve command"),
         }
     }
 
-    /// The two settings are all that `serve` needs, and `map` takes the same.
+    /// The two settings are all that `serve` needs, and the others take the same.
     #[test]
     fn serve_and_map_read_the_same_two_settings() {
-        for mode in ["serve", "map"] {
+        for mode in ["serve", "map", "conversations"] {
             let endpoint = match parse(mode, &[]).unwrap() {
                 Command::Serve(serve) => serve.endpoint,
                 Command::Map(map) => map.endpoint,
+                Command::Conversations(args) => args.endpoint,
             };
             assert_eq!(
                 endpoint.named().unwrap(),

@@ -38,7 +38,7 @@ use crate::mcp_client::{check_not_writable, check_owner, effective_user};
 ///   `!` or `&`, which YAML reads as a mark and not as a part of the name.
 ///
 /// The fields hold the paths with those backslashes taken out.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     /// Hidden folders to map all the same.
