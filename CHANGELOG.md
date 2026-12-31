@@ -21,6 +21,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 - `hades-viewer hook`, which Claude Code runs on its events to pair a session with the
   front end (g9 step 3). It never blocks a prompt and always exits with 0.
+- `hades-viewer claude-setup` prints the settings that Claude Code needs (g9 step 3).
+  With `--write` it puts the hooks into Claude Code's user settings after you type yes,
+  keeps a backup, and `--undo` takes them out again.
 
 - The three MCP check scripts present a client certificate (g9 step 4, s46):
   `check_mcp_workflow.py`, `check_retrieval_eval.py` and `check_mcp_account_wall.py`

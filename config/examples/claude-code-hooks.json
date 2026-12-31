@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "hades-viewer hook 2>/dev/null || true", "timeout": 2 }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "hades-viewer hook 2>/dev/null || true", "timeout": 2 }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "mcp__hades__.*", "hooks": [{ "type": "command", "command": "hades-viewer hook 2>/dev/null || true", "async": true }] }
+    ],
+    "SessionEnd": [
+      { "hooks": [{ "type": "command", "command": "hades-viewer hook 2>/dev/null || true", "timeout": 1 }] }
+    ]
+  }
+}

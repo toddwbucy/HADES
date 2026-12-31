@@ -1,23 +1,28 @@
-//! `hades-viewer claude-setup --write` and `--undo`: put the hooks into the
-//! person's Claude Code settings, and take them out again (g9 step 3).
+//! `hades-viewer claude-setup`: what Claude Code needs to know of HADES and of
+//! the front end (g9 step 3).
 //!
-//! The file belongs to the person. `settings_edit` makes the new text. This
-//! shows the change, waits for a typed yes, keeps a backup and swaps the file
-//! in one step.
-
-// Used from Task 7 on (g9 step 3).
-#![allow(dead_code)]
+//! By default it prints two blocks of JSON and touches nothing. It opens no
+//! file in either identity folder, so no token and no key can be in what it
+//! prints.
+//!
+//! With `--write` it puts the hooks, and only them, into the person's settings,
+//! and `--undo` takes them out again. The file belongs to the person.
+//! `settings_edit` makes the new text. This shows the change, waits for a typed
+//! yes, keeps a backup and swaps the file in one step.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
-use std::io::{self, BufRead, ErrorKind, Read, Write};
+use std::io::{self, BufRead, ErrorKind, IsTerminal, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
+use serde_json::{Value, json};
 
-use crate::settings_edit::{Edit, Refusal, add_hooks, all_hooks_off, group_lines, remove_hooks};
+use crate::settings_edit::{
+    Edit, Refusal, add_hooks, all_hooks_off, group_lines, hook_groups, remove_hooks,
+};
 
 const FILE: &str = "settings.json";
 const MAX_BYTES: usize = 1024 * 1024;
@@ -25,6 +30,186 @@ const MAX_BYTES: usize = 1024 * 1024;
 const CHANGED: &str = "The settings file changed while this ran. Nothing was written.";
 const ALL_OFF: &str =
     "This file turns all hooks off, so the pairing does nothing until that changes.";
+
+const ENDPOINT: &str = "<endpoint address>";
+const AGENT_FOLDER: &str = "<agent identity folder>";
+const PERSON_FOLDER: &str = "<your identity folder>";
+const NOT_ON_PATH: &str = "hades-viewer is not on PATH here, and the hooks do nothing until it is on the PATH that Claude Code has.";
+const HOOKS_ONLY: &str =
+    "Only the hooks are written. `hades-viewer claude-setup` without a flag prints the rest.";
+
+#[derive(clap::Args)]
+pub struct SetupArgs {
+    /// The name the HADES server has in Claude Code.
+    #[arg(long, default_value = "hades")]
+    pub server_name: String,
+    /// Address of the MCP endpoint, its path included.
+    #[arg(long)]
+    pub mcp_endpoint: Option<String>,
+    /// The agent's identity folder, which Claude Code reads.
+    #[arg(long)]
+    pub agent_identity_dir: Option<PathBuf>,
+    /// Your identity folder, which Claude Code is denied.
+    #[arg(long)]
+    pub identity_dir: Option<PathBuf>,
+    /// Put the hooks into Claude Code's settings, after you type yes.
+    #[arg(long, conflicts_with_all = ["undo", "mcp_endpoint", "agent_identity_dir", "identity_dir"])]
+    pub write: bool,
+    /// Take the hooks out of Claude Code's settings, after you type yes.
+    #[arg(long, conflicts_with_all = ["mcp_endpoint", "agent_identity_dir", "identity_dir"])]
+    pub undo: bool,
+}
+
+/// `hades-viewer claude-setup`.
+pub fn command(args: SetupArgs) -> Result<()> {
+    check_server_name(&args.server_name)?;
+    let out = &mut io::stdout().lock();
+    if args.write || args.undo {
+        let settings = settings_path(
+            std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )?;
+        let input = io::stdin();
+        let terminal = input.is_terminal();
+        let answer = &mut input.lock();
+        if args.undo {
+            return run_undo(&settings, &args.server_name, terminal, answer, out);
+        }
+        run_write(&settings, &args.server_name, terminal, answer, out)?;
+        writeln!(out, "{HOOKS_ONLY}")?;
+    } else {
+        write!(out, "{}", printed(&args)?)?;
+        if !on_path(std::env::var_os("PATH").as_deref()) {
+            eprintln!("{NOT_ON_PATH}");
+        }
+    }
+    Ok(())
+}
+
+/// The name goes into a matcher, which Claude Code reads as a regular
+/// expression, and `__` ends the server's part of a tool's name.
+fn check_server_name(name: &str) -> Result<()> {
+    let plain = (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    if !plain || name.contains("__") {
+        bail!("a server name is 1 to 64 letters, digits, _ and -, with no __ in it");
+    }
+    Ok(())
+}
+
+/// The two blocks, each under one line that says where it goes.
+pub fn printed(args: &SetupArgs) -> Result<String> {
+    check_server_name(&args.server_name)?;
+    let endpoint = match args.mcp_endpoint.as_deref() {
+        Some(address) => checked_endpoint(address)?,
+        None => ENDPOINT,
+    };
+    let agent = absolute(args.agent_identity_dir.as_deref())?;
+    let person = absolute(args.identity_dir.as_deref())?;
+    if let (Some(agent), Some(person)) = (&agent, &person)
+        && resolved(agent) == resolved(person)
+    {
+        bail!("Claude Code and the front end each need an identity folder of their own");
+    }
+    let agent = agent.as_deref().map_or(Ok(AGENT_FOLDER), text_of)?;
+    let person = person.as_deref().map_or(Ok(PERSON_FOLDER), text_of)?;
+
+    let hooks: serde_json::Map<String, Value> = hook_groups(&args.server_name)
+        .into_iter()
+        .map(|(event, group)| (event.to_owned(), json!([group])))
+        .collect();
+    // A rule names an absolute path with two slashes, and the path brings one.
+    let root = if person.starts_with('/') { "/" } else { "//" };
+    let settings = json!({
+        "hooks": hooks,
+        "env": {
+            "CLAUDE_CODE_CLIENT_CERT": format!("{agent}/client.crt"),
+            "CLAUDE_CODE_CLIENT_KEY": format!("{agent}/client.key"),
+            "NODE_EXTRA_CA_CERTS": format!("{agent}/endpoint.crt"),
+        },
+        "permissions": { "deny": [format!("Read({root}{person}/**)")] },
+    });
+    // The helper reads the token when Claude Code connects, so the token is in
+    // no settings file (`docs/mcp-deployment.md`, "Client registration").
+    let servers = json!({
+        "mcpServers": {
+            (args.server_name.as_str()): {
+                "type": "http",
+                "url": endpoint,
+                "headersHelper": format!(
+                    "<checkout>/deploy/client/hades-mcp-headers {}",
+                    shell_word(&format!("{agent}/client.token"))
+                ),
+            }
+        }
+    });
+    Ok(format!(
+        "For settings.json in Claude Code's folder:\n{}\n\n\
+         For the MCP servers in .claude.json, which Claude Code keeps beside its folder:\n{}\n",
+        serde_json::to_string_pretty(&settings)?,
+        serde_json::to_string_pretty(&servers)?,
+    ))
+}
+
+/// No message repeats the address: a credential can be pasted into it.
+fn checked_endpoint(address: &str) -> Result<&str> {
+    let host = address
+        .strip_prefix("https://")
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default());
+    match host {
+        Some(host)
+            if !host.is_empty()
+                && !host.contains('@')
+                && !address.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+        {
+            Ok(address)
+        }
+        _ => bail!("the endpoint is an https:// address with no user or password in it"),
+    }
+}
+
+fn absolute(folder: Option<&Path>) -> Result<Option<PathBuf>> {
+    folder
+        .map(|folder| std::path::absolute(folder).context("an identity folder has no path"))
+        .transpose()
+        // Without the `/` that a shell's completion leaves at the end.
+        .map(|folder| folder.map(|folder| folder.components().collect()))
+}
+
+/// Where a folder leads, so that a link to the other one is seen. One that is
+/// not there yet is compared by its path.
+fn resolved(folder: &Path) -> PathBuf {
+    fs::canonicalize(folder).unwrap_or_else(|_| folder.to_owned())
+}
+
+fn text_of(folder: &Path) -> Result<&str> {
+    folder
+        .to_str()
+        .context("the path of an identity folder is not text, so no setting can hold it")
+}
+
+/// As one word of a shell command. A placeholder stays as it is.
+fn shell_word(path: &str) -> String {
+    let plain = path.starts_with('<')
+        || path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c));
+    if plain {
+        return path.to_owned();
+    }
+    format!("'{}'", path.replace('\'', r"'\''"))
+}
+
+fn on_path(path: Option<&OsStr>) -> bool {
+    path.is_some_and(|path| {
+        std::env::split_paths(path).any(|folder| {
+            fs::metadata(folder.join("hades-viewer"))
+                .is_ok_and(|found| found.is_file() && found.mode() & 0o111 != 0)
+        })
+    })
+}
 
 /// `settings.json` in `CLAUDE_CONFIG_DIR`, or in `.claude` in the home folder.
 /// The caller reads the two variables, so that a test cannot reach the real
@@ -89,10 +274,16 @@ pub fn write(
 ) -> Result<()> {
     needs_folder(settings)?;
     let before = read_settings(settings)?;
+    if before.is_none() {
+        own_folder(settings, own_uid())?;
+    }
     let old = before.as_ref().map(|current| &*current.bytes);
     let edit = add_hooks(old, server).map_err(|refusal| refusal.error(settings))?;
     let Edit::Changed(new) = edit else {
         writeln!(out, "The hooks are already in {}.", settings.display())?;
+        if old.is_some_and(all_hooks_off) {
+            writeln!(out, "{ALL_OFF}")?;
+        }
         return Ok(());
     };
     if new.len() > MAX_BYTES {
@@ -219,6 +410,21 @@ fn needs_folder(settings: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A file made in another user's folder would be ours and not theirs: a root
+/// shell would leave the person a settings file they cannot change.
+fn own_folder(settings: &Path, own: u32) -> Result<()> {
+    let folder = folder_of(settings);
+    let found =
+        fs::metadata(folder).with_context(|| format!("{} cannot be read", folder.display()))?;
+    if found.uid() != own {
+        bail!(
+            "{} belongs to another user, so no file is made in it. Nothing was changed.",
+            folder.display()
+        );
+    }
+    Ok(())
+}
+
 /// The file as it was at one look. It has no `Debug`: the text is the person's.
 #[derive(PartialEq)]
 struct Current {
@@ -304,9 +510,14 @@ fn save_new(path: &Path, bytes: &[u8], like: Option<&Current>) -> io::Result<()>
 fn fill(file: &mut File, bytes: &[u8], like: Option<&Current>) -> io::Result<()> {
     file.write_all(bytes)?;
     if let Some(like) = like {
-        // The group first: the mode's group bits are meant for that group.
-        if file.metadata()?.gid() != like.group {
-            fchown(&*file, None, Some(like.group))?;
+        // The group first: the mode's group bits are meant for that group. With
+        // none set it opens nothing, so a group that cannot be given is no
+        // reason to stop.
+        if file.metadata()?.gid() != like.group
+            && let Err(error) = fchown(&*file, None, Some(like.group))
+            && like.mode & 0o070 != 0
+        {
+            return Err(error);
         }
         file.set_permissions(Permissions::from_mode(like.mode))?;
     }
@@ -541,6 +752,194 @@ mod tests {
 
     fn handler(command: &str) -> Value {
         json!({ "type": "command", "command": command })
+    }
+
+    fn setup(line: &[&str]) -> SetupArgs {
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            args: SetupArgs,
+        }
+        let line = std::iter::once("claude-setup").chain(line.iter().copied());
+        <Line as clap::Parser>::try_parse_from(line).unwrap().args
+    }
+
+    /// The two printed objects, in order.
+    fn blocks(printed: &str) -> [Value; 2] {
+        let (first, second) = printed.split_once("\n\nFor the MCP servers").unwrap();
+        let after_the_line = |part: &str| value(part.split_once('\n').unwrap().1.as_bytes());
+        [after_the_line(first), after_the_line(second)]
+    }
+
+    #[test]
+    fn the_example_file_is_what_is_printed() {
+        let example = include_str!("../../../config/examples/claude-code-hooks.json");
+        let [settings, _] = blocks(&printed(&setup(&[])).unwrap());
+        assert_eq!(
+            value(example.as_bytes()),
+            json!({"hooks": settings["hooks"]})
+        );
+    }
+
+    #[test]
+    fn every_hook_runs_the_one_command() {
+        assert_eq!(HOOK_COMMAND, "hades-viewer hook 2>/dev/null || true");
+        let [settings, _] = blocks(&printed(&setup(&[])).unwrap());
+        let hooks = settings["hooks"].as_object().unwrap();
+        assert_eq!(hooks.len(), 4);
+        for (event, groups) in hooks {
+            let handler = &groups[0]["hooks"][0];
+            assert_eq!(handler["command"], HOOK_COMMAND, "{event}");
+            assert_eq!(handler["async"] == true, event == "PostToolUse", "{event}");
+        }
+    }
+
+    #[test]
+    fn the_matcher_follows_the_server_name() {
+        let args = setup(&["--server-name", "library"]);
+        let [settings, servers] = blocks(&printed(&args).unwrap());
+        assert_eq!(
+            settings["hooks"]["PostToolUse"][0]["matcher"],
+            "mcp__library__.*"
+        );
+        assert!(servers["mcpServers"]["library"].is_object());
+    }
+
+    #[test]
+    fn no_secret_is_read_or_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = ["agent", "person"].map(|name| dir.path().join(name));
+        for folder in &folders {
+            fs::create_dir(folder).unwrap();
+            for file in ["client.token", "client.key"] {
+                fs::write(folder.join(file), "marker").unwrap();
+                fs::set_permissions(folder.join(file), Permissions::from_mode(0o000)).unwrap();
+            }
+        }
+        let [agent, person] = folders.map(|folder| folder.to_str().unwrap().to_owned());
+        let args = setup(&[
+            "--agent-identity-dir",
+            &agent,
+            "--identity-dir",
+            &person,
+            "--mcp-endpoint",
+            "https://backend.example:10443/mcp",
+        ]);
+        let text = printed(&args).unwrap();
+        assert!(
+            !text.contains("marker") && !text.contains("Bearer"),
+            "{text}"
+        );
+        let [settings, servers] = blocks(&text);
+        assert_eq!(
+            settings["env"]["CLAUDE_CODE_CLIENT_KEY"],
+            format!("{agent}/client.key")
+        );
+        let helper = servers["mcpServers"]["hades"]["headersHelper"]
+            .as_str()
+            .unwrap();
+        assert!(
+            helper.ends_with(&format!(" {agent}/client.token")),
+            "{helper}"
+        );
+    }
+
+    #[test]
+    fn a_path_with_a_space_is_one_word_for_the_helper() {
+        let args = setup(&["--agent-identity-dir", "/home/x/my agent's"]);
+        let [_, servers] = blocks(&printed(&args).unwrap());
+        let helper = servers["mcpServers"]["hades"]["headersHelper"]
+            .as_str()
+            .unwrap();
+        assert!(
+            helper.ends_with(r" '/home/x/my agent'\''s/client.token'"),
+            "{helper}"
+        );
+    }
+
+    #[test]
+    fn one_folder_for_both_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap();
+        let link = dir.path().join("link");
+        symlink(dir.path(), &link).unwrap();
+        let slash = format!("{folder}/");
+        for agent in [folder, link.to_str().unwrap(), &slash] {
+            let args = setup(&["--agent-identity-dir", agent, "--identity-dir", folder]);
+            let error = printed(&args).unwrap_err().to_string();
+            assert!(error.contains("of their own"), "{agent}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_deny_rule_names_an_absolute_path() {
+        for more in [
+            &[][..],
+            &["--identity-dir", "relative/folder"],
+            &["--identity-dir", "/a/b/"],
+        ] {
+            let [settings, _] = blocks(&printed(&setup(more)).unwrap());
+            let rule = settings["permissions"]["deny"][0].as_str().unwrap();
+            assert!(
+                rule.starts_with("Read(//") && rule.ends_with("/**)"),
+                "{rule}"
+            );
+            assert!(!rule.contains("//*"), "{rule}");
+        }
+    }
+
+    #[test]
+    fn a_bad_name_or_a_plain_http_address_is_refused() {
+        let long = "n".repeat(65);
+        for name in ["", "a b", "a__b", ".*", long.as_str()] {
+            assert!(printed(&setup(&["--server-name", name])).is_err(), "{name}");
+        }
+        for address in [
+            "http://backend.example/mcp",
+            "backend.example",
+            "https://",
+            "https://marker@backend.example/mcp",
+            "https://backend.example/mcp marker",
+        ] {
+            let args = setup(&["--mcp-endpoint", address]);
+            let error = printed(&args).unwrap_err().to_string();
+            assert!(!error.contains("marker"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_second_write_says_that_hooks_are_off() {
+        let home = Home::with(r#"{"disableAllHooks": true}"#);
+        home.write("hades", b"yes\n").unwrap();
+        let said = home.write("hades", b"").unwrap();
+        assert!(said.contains("already") && said.contains(ALL_OFF), "{said}");
+    }
+
+    #[test]
+    fn a_group_that_cannot_be_given_stops_only_where_the_mode_needs_it() {
+        let home = Home::empty();
+        // Group 0 is not one of an ordinary user's groups. As root it can be
+        // given, and then both succeed.
+        let like = |mode| Current {
+            bytes: Vec::new(),
+            mode,
+            group: 0,
+        };
+        let path = |name: &str| home.folder.path().join(name);
+        save_new(&path("closed"), b"x", Some(&like(0o600))).unwrap();
+        let open = save_new(&path("open"), b"x", Some(&like(0o640)));
+        match open {
+            Ok(()) => assert_eq!(fs::metadata(path("open")).unwrap().gid(), 0),
+            Err(_) => assert!(!path("open").exists()),
+        }
+    }
+
+    #[test]
+    fn no_file_is_made_in_another_users_folder() {
+        let home = Home::empty();
+        assert!(own_folder(&home.settings, own_uid()).is_ok());
+        let error = own_folder(&home.settings, own_uid().wrapping_add(1)).unwrap_err();
+        assert!(error.to_string().contains("another user"), "{error}");
     }
 
     #[test]

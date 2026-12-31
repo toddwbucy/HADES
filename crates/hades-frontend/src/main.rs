@@ -12,6 +12,8 @@
 //!     home folder in the user's own database in step with the disk (g13 step 1).
 //!   * `hades-viewer hook` -> what Claude Code runs on its events, to pair a session
 //!     with the front end (g9 step 3).
+//!   * `hades-viewer claude-setup` -> print what Claude Code needs, or with `--write`
+//!     put the hooks into its settings (g9 step 3).
 
 mod access;
 mod calls;
@@ -66,6 +68,9 @@ enum Command {
     Map(map::MapArgs),
     /// Used by Claude Code. Not for a person to run.
     Hook,
+    /// Print the Claude Code settings for the pairing. With --write, put the
+    /// hooks into the settings file.
+    ClaudeSetup(claude_setup::SetupArgs),
 }
 
 /// How this machine reaches the endpoint, the same for `serve` and for `map`.
@@ -180,6 +185,7 @@ async fn run(command: Command) -> Result<()> {
         // next run sends what is left.
         Command::Map(args) => map::command(args, std::env::var_os("HOME").as_deref()).await,
         Command::Hook => hook::main(),
+        Command::ClaudeSetup(args) => claude_setup::command(args),
     }
 }
 
@@ -284,7 +290,7 @@ mod tests {
             let endpoint = match parse(mode, &[]).unwrap() {
                 Command::Serve(serve) => serve.endpoint,
                 Command::Map(map) => map.endpoint,
-                Command::Hook => panic!("not asked for"),
+                _ => panic!("not asked for"),
             };
             assert_eq!(
                 endpoint.named().unwrap(),

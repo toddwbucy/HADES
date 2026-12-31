@@ -6,9 +6,6 @@
 //! code does not know is refused. No message quotes any of it except our own
 //! hooks.
 
-// Used from Task 7 on (g9 step 3).
-#![allow(dead_code)]
-
 use std::fmt;
 use std::ops::Range;
 use std::path::Path;
