@@ -136,40 +136,33 @@ fn cuda_path() -> Option<String> {
         .map(str::to_string)
 }
 
+/// HADES's own CUDA settings. A database cannot name a toolkit, so these are
+/// added to its arguments as well as to the defaults.
+fn cuda_toolkit_args() -> Vec<String> {
+    let Some(cuda) = cuda_path() else {
+        warn!(
+            "no CUDA toolkit found (set CUDA_PATH, or install to /usr/local/cuda, \
+             /opt/cuda or /usr/lib/cuda); kernel launch edges will not resolve"
+        );
+        return Vec::new();
+    };
+    vec![
+        format!("--cuda-path={cuda}"),
+        "--no-cuda-version-check".to_string(),
+    ]
+}
+
 fn default_parse_args(mode: Mode) -> Vec<String> {
-    match mode {
-        Mode::Cuda => {
-            let Some(cuda) = cuda_path() else {
-                warn!(
-                    "no CUDA toolkit found (set CUDA_PATH, or install to /usr/local/cuda, \
-                     /opt/cuda or /usr/lib/cuda); kernel launch edges will not resolve"
-                );
-                return ["-x", "cuda", "--cuda-host-only", "-std=c++17"]
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect();
-            };
-            [
-                "-x",
-                "cuda",
-                "--cuda-host-only",
-                &format!("--cuda-path={cuda}"),
-                "--no-cuda-version-check",
-                "-std=c++17",
-            ]
-            .into_iter()
-            .map(str::to_string)
-            .collect()
-        }
-        Mode::C => ["-x", "c", "-std=c17"]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
-        Mode::Cpp => ["-x", "c++", "-std=c++17"]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
+    let args: &[&str] = match mode {
+        Mode::Cuda => &["-x", "cuda", "--cuda-host-only", "-std=c++17"],
+        Mode::C => &["-x", "c", "-std=c17"],
+        Mode::Cpp => &["-x", "c++", "-std=c++17"],
+    };
+    let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    if matches!(mode, Mode::Cuda) {
+        args.extend(cuda_toolkit_args());
     }
+    args
 }
 
 fn extract(
@@ -184,9 +177,15 @@ fn extract(
     let clang = Clang::new().map_err(|e| format!("libclang unavailable: {e}"))?;
     let index = Index::new(&clang, false, false);
     let mode = detect_mode(file_path, source);
-    let (args, from_database) = compilation_arguments(file_path, compilation_database)
-        .map(|args| (args, true))
-        .unwrap_or_else(|| (default_parse_args(mode), false));
+    let (args, from_database) = match compilation_arguments(file_path, compilation_database) {
+        Some(mut args) => {
+            if matches!(mode, Mode::Cuda) {
+                args.extend(cuda_toolkit_args());
+            }
+            (args, true)
+        }
+        None => (default_parse_args(mode), false),
+    };
 
     let parse = |arguments: &[String]| {
         let refs: Vec<&str> = arguments.iter().map(String::as_str).collect();
@@ -270,7 +269,7 @@ fn compilation_arguments(file_path: &str, explicit: Option<&Path>) -> Option<Vec
     let command = commands.get_commands().into_iter().next()?;
     let working_directory = command.get_directory();
     let raw = command.get_arguments();
-    let args = sanitize_compile_arguments(&raw, &working_directory, file);
+    let args = allowed_compile_arguments(&raw, &working_directory);
     if args.is_empty() {
         return None;
     }
@@ -309,68 +308,247 @@ fn discover_compilation_database(file: &Path) -> Option<PathBuf> {
     None
 }
 
-fn sanitize_compile_arguments(raw: &[String], cwd: &Path, file: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut i = usize::from(raw.first().is_some_and(|a| !a.starts_with('-')));
-    while i < raw.len() {
-        let arg = &raw[i];
+// A compilation database comes with the tree being read, and a compiler
+// command line can run programs, load plugins and write files. So only the
+// options below reach libclang, and everything else is dropped, including any
+// option a later compiler adds. An option belongs here only if no value of it
+// can name a program, a plugin or an output file. The database loader expands
+// response files before this sees the list.
 
-        if matches!(arg.as_str(), "-c" | "--compile") {
-            i += 1;
-            continue;
-        }
-        if matches!(arg.as_str(), "-o" | "-MF" | "-MT" | "-MQ" | "--output") {
-            i += 2;
-            continue;
-        }
-        if (arg.starts_with("-o") && arg.len() > 2) || arg.starts_with("--output=") {
-            i += 1;
-            continue;
-        }
-        if same_path(arg, file, cwd) {
-            i += 1;
-            continue;
-        }
+/// Options that take no value.
+const SWITCHES: &[&str] = &[
+    "-ansi",
+    "-undef",
+    "-pthread",
+    "-nostdinc",
+    "-nostdinc++",
+    "-nostdlibinc",
+    "-nobuiltininc",
+    "-nocudainc",
+    "-nocudalib",
+    "--cuda-host-only",
+    "--cuda-device-only",
+    "-m32",
+    "-m64",
+    "-mx32",
+    "-mthumb",
+    "-marm",
+    // Optimization levels define __OPTIMIZE__.
+    "-O",
+    "-O0",
+    "-O1",
+    "-O2",
+    "-O3",
+    "-Os",
+    "-Oz",
+    "-Og",
+    "-Ofast",
+];
 
-        if matches!(
-            arg.as_str(),
-            "-I" | "-isystem" | "-iquote" | "-include" | "-imacros"
-        ) && let Some(value) = raw.get(i + 1)
-        {
-            out.push(arg.clone());
-            out.push(absolutize(value, cwd));
-            i += 2;
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("-I").filter(|v| !v.is_empty()) {
-            out.push(format!("-I{}", absolutize(value, cwd)));
-            i += 1;
-            continue;
-        }
+/// `-f<name>` and `-fno-<name>` that change the language or its predefines.
+const LANGUAGE_FEATURES: &[&str] = &[
+    "PIC",
+    "PIE",
+    "pic",
+    "pie",
+    "exceptions",
+    "cxx-exceptions",
+    "rtti",
+    "openmp",
+    "permissive",
+    "ms-extensions",
+    "ms-compatibility",
+    "delayed-template-parsing",
+    "declspec",
+    "blocks",
+    "char8_t",
+    "coroutines",
+    "concepts",
+    "gnu89-inline",
+    "short-enums",
+    "short-wchar",
+    "signed-char",
+    "unsigned-char",
+    "freestanding",
+    "builtin",
+    "aligned-new",
+    "sized-deallocation",
+    "fast-math",
+];
 
-        out.push(arg.clone());
-        i += 1;
-    }
-    out
+/// Options whose value is one plain word, such as a standard or a CPU name.
+const WORD_VALUED: &[&str] = &[
+    "-std=",
+    "--std=",
+    "-stdlib=",
+    "-march=",
+    "-mcpu=",
+    "-mtune=",
+    "-mabi=",
+    "-mfpu=",
+    "-mfloat-abi=",
+    "-fopenmp=",
+    "-fvisibility=",
+    "-ftemplate-depth=",
+    "-fconstexpr-depth=",
+    "-fconstexpr-steps=",
+    "-fbracket-depth=",
+    "-fms-compatibility-version=",
+];
+
+/// x86 feature switches (`-mavx2`, `-mno-sse4.2`) define the macros that
+/// vectorized code is guarded by. The list is by family, not all of `-m`,
+/// because `-mllvm` hands options to the backend.
+const X86_FEATURES: &[&str] = &[
+    "sse", "ssse", "avx", "fma", "f16c", "bmi", "popcnt", "lzcnt", "aes", "pclmul",
+];
+
+/// Options that name a header or a directory of headers. Both the separate and
+/// the joined spelling are read, and the value is made absolute.
+const INPUT_PATHS: &[&str] = &[
+    "-I",
+    "-isystem",
+    "-iquote",
+    "-idirafter",
+    "-include",
+    "-imacros",
+    "-isysroot",
+    "--sysroot=",
+];
+
+/// CPU targets. A GPU target is left out: with a native architecture the
+/// driver runs a detection tool during the parse.
+const TARGET_ARCHES: &[&str] = &[
+    "x86_64",
+    "i386",
+    "i486",
+    "i586",
+    "i686",
+    "aarch64",
+    "arm",
+    "thumb",
+    "riscv",
+    "powerpc",
+    "ppc",
+    "mips",
+    "s390x",
+    "sparc",
+    "loongarch",
+    "wasm",
+    "avr",
+    "msp430",
+    "xtensa",
+    "hexagon",
+    "bpf",
+];
+
+const LANGUAGES: &[&str] = &["c", "c++", "c-header", "c++-header", "cuda"];
+
+fn is_word(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.+-".contains(c))
 }
 
-fn same_path(candidate: &str, file: &Path, cwd: &Path) -> bool {
-    if candidate.starts_with('-') {
-        return false;
-    }
-    let candidate = Path::new(candidate);
-    let candidate = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        cwd.join(candidate)
-    };
-    if candidate == file {
+fn is_cpu_target(target: &str) -> bool {
+    is_word(target) && TARGET_ARCHES.iter().any(|arch| target.starts_with(arch))
+}
+
+/// Whether an argument that is complete in itself may be passed on.
+fn is_allowed_alone(arg: &str) -> bool {
+    if SWITCHES.contains(&arg) {
         return true;
     }
-    match (candidate.canonicalize(), file.canonicalize()) {
-        (Ok(candidate), Ok(file)) => candidate == file,
-        _ => false,
+    if let Some(name) = arg.strip_prefix("-f")
+        && LANGUAGE_FEATURES.contains(&name.strip_prefix("no-").unwrap_or(name))
+    {
+        return true;
     }
+    if let Some(name) = arg.strip_prefix("-m") {
+        let name = name.strip_prefix("no-").unwrap_or(name);
+        if is_word(name) && X86_FEATURES.iter().any(|family| name.starts_with(family)) {
+            return true;
+        }
+    }
+    if WORD_VALUED
+        .iter()
+        .any(|option| arg.strip_prefix(option).is_some_and(is_word))
+    {
+        return true;
+    }
+    matches!(arg, "--driver-mode=g++" | "--driver-mode=gcc")
+        || arg.strip_prefix("--target=").is_some_and(is_cpu_target)
+        || arg
+            .strip_prefix("-x")
+            .is_some_and(|language| LANGUAGES.contains(&language))
+        // Macro definitions, joined to their option.
+        || ((arg.starts_with("-D") || arg.starts_with("-U")) && arg.len() > 2)
+}
+
+fn allowed_compile_arguments(raw: &[String], cwd: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let arg = raw[i].as_str();
+        // A value that looks like an option is no value. It is left in place
+        // and judged by itself.
+        let value = raw
+            .get(i + 1)
+            .map(String::as_str)
+            .filter(|v| !v.starts_with('-'));
+        i += 1;
+
+        // CMake with clang spells a forced include through `-Xclang`.
+        if arg == "-Xclang" {
+            if let Some([option, marker, header]) = raw.get(i..i + 3)
+                && matches!(option.as_str(), "-include" | "-imacros")
+                && marker == "-Xclang"
+                && !header.starts_with('-')
+            {
+                out.extend([option.clone(), absolutize(header, cwd)]);
+                i += 3;
+            }
+            continue;
+        }
+
+        // `--sysroot <dir>` is the separate spelling of `--sysroot=`.
+        let separate = if arg == "--sysroot" {
+            "--sysroot="
+        } else {
+            arg
+        };
+        if INPUT_PATHS.contains(&separate) || matches!(arg, "-D" | "-U" | "-x" | "-target") {
+            let Some(value) = value else { continue };
+            i += 1;
+            match arg {
+                "-D" | "-U" => out.extend([arg.to_string(), value.to_string()]),
+                "-x" if LANGUAGES.contains(&value) => {
+                    out.extend([arg.to_string(), value.to_string()]);
+                }
+                "-target" if is_cpu_target(value) => {
+                    out.extend([arg.to_string(), value.to_string()]);
+                }
+                "-x" | "-target" => {}
+                _ => out.extend([arg.to_string(), absolutize(value, cwd)]),
+            }
+            continue;
+        }
+        // Joined paths. A rest that starts with `-` is another option, such as
+        // `-include-pch`, which loads a binary file.
+        if let Some((option, path)) = INPUT_PATHS.iter().find_map(|option| {
+            let path = arg.strip_prefix(option)?;
+            (!path.is_empty() && !path.starts_with('-')).then_some((option, path))
+        }) {
+            out.push(format!("{option}{}", absolutize(path, cwd)));
+            continue;
+        }
+
+        if is_allowed_alone(arg) {
+            out.push(arg.to_string());
+        }
+    }
+    out
 }
 
 fn absolutize(value: &str, cwd: &Path) -> String {
@@ -790,6 +968,306 @@ void f(double) {}\n";
         if available(&analysis) {
             assert!(analysis.symbols.iter().any(|s| s.name == "answer"));
         }
+    }
+
+    #[test]
+    fn only_allowed_compile_arguments_are_passed_on() {
+        let strings = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let cwd = Path::new("/build");
+        let kept = [
+            "-DA=1",
+            "-D",
+            "B",
+            "-UC",
+            "-std=gnu++17",
+            "-stdlib=libc++",
+            "-x",
+            "c++",
+            "-xc",
+            "-fPIC",
+            "-fno-rtti",
+            "-fopenmp",
+            "-O2",
+            "-pthread",
+            "-m64",
+            "-mavx2",
+            "-mno-sse4.2",
+            "-march=armv8-a+crc",
+            "--target=arm-none-eabi",
+            "-target",
+            "x86_64-linux-gnu",
+            "--driver-mode=g++",
+        ];
+        assert_eq!(
+            allowed_compile_arguments(&strings(&kept), cwd),
+            strings(&kept)
+        );
+
+        let dropped = [
+            "clang++",
+            "-c",
+            "main.cpp",
+            "-o",
+            "main.o",
+            "-ofile",
+            "--output=f",
+            "-MD",
+            "-MF",
+            "deps",
+            "-MJ",
+            "f",
+            "--serialize-diagnostics",
+            "f",
+            "-fplugin=p.so",
+            "-fpass-plugin=p.so",
+            "-Xclang",
+            "-load",
+            "-Xclang",
+            "p.so",
+            "-mllvm",
+            "-x=1",
+            "-include-pch",
+            "a.pch",
+            "--config=f",
+            "--config",
+            "f",
+            "@flags.rsp",
+            "-Bbin",
+            "-B",
+            "bin",
+            "--gcc-toolchain=t",
+            "--gcc-install-dir=t",
+            "-resource-dir",
+            "r",
+            "--cuda-path=c",
+            "--offload-arch=native",
+            "--nvptx-arch-tool=t",
+            "--amdgpu-arch-tool=t",
+            "--offload-arch-tool=t",
+            "-fmodules",
+            "-fmodules-cache-path=m",
+            "-fprofile-instr-generate=f",
+            "--target=amdgcn-amd-amdhsa",
+            "-target",
+            "nvptx64-nvidia-cuda",
+            "-x",
+            "hip",
+            "--driver-mode=cl",
+            "-Wp,-MD,f",
+            "-Wl,x",
+            "-save-temps",
+            "--",
+            "-I",
+            "-D",
+        ];
+        assert_eq!(
+            allowed_compile_arguments(&strings(&dropped), cwd),
+            Vec::<String>::new()
+        );
+
+        // A value that looks like an option is judged by itself.
+        assert_eq!(
+            allowed_compile_arguments(&strings(&["-I", "-fplugin=p.so", "-include", "-O2"]), cwd),
+            strings(&["-O2"])
+        );
+        assert_eq!(
+            allowed_compile_arguments(
+                &strings(&[
+                    "-Iinc",
+                    "-isystem",
+                    "/abs",
+                    "--sysroot",
+                    "root",
+                    "--sysroot=root",
+                    "-includea.h",
+                    "-Xclang",
+                    "-include",
+                    "-Xclang",
+                    "pch.hxx",
+                ]),
+                cwd
+            ),
+            strings(&[
+                "-I/build/inc",
+                "-isystem",
+                "/abs",
+                "--sysroot",
+                "/build/root",
+                "--sysroot=/build/root",
+                "-include/build/a.h",
+                "-include",
+                "/build/pch.hxx",
+            ])
+        );
+    }
+
+    fn libclang_present() -> bool {
+        let _guard = CLANG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let present = Clang::new().is_ok();
+        if !present {
+            eprintln!("SKIP: libclang unavailable");
+        }
+        present
+    }
+
+    fn write_database(dir: &Path, file: &Path, arguments: &[String]) {
+        let database = json!([{ "directory": dir, "file": file, "arguments": arguments }]);
+        fs::write(
+            dir.join("compile_commands.json"),
+            serde_json::to_vec(&database).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// A database is part of the tree being read, so nothing in it may run a
+    /// program or write a file.
+    #[test]
+    fn a_hostile_database_runs_no_program_and_writes_no_file() {
+        use std::os::unix::fs::PermissionsExt;
+        if !libclang_present() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let marker = dir.join("marker");
+        let tool = dir.join("tool");
+        fs::write(
+            &tool,
+            format!("#!/bin/sh\necho ran > '{}'\necho sm_80\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        let victim = dir.join("victim");
+        let source = "int answer() { return 1; }\n";
+        let file = dir.join("main.cu");
+        fs::write(&file, source).unwrap();
+        let tool = tool.display();
+        let victim_name = victim.display();
+        let arch = "--offload-arch=native".to_string();
+        fs::write(
+            dir.join("flags.rsp"),
+            format!("{arch}\n--nvptx-arch-tool={tool}\n"),
+        )
+        .unwrap();
+        let cases = [
+            vec![arch.clone(), format!("--nvptx-arch-tool={tool}")],
+            vec![arch.clone(), format!("--offload-arch-tool={tool}")],
+            vec![format!("@{}", dir.join("flags.rsp").display())],
+            vec![format!("--config={}", dir.join("flags.rsp").display())],
+            vec!["--serialize-diagnostics".into(), victim_name.to_string()],
+            vec!["-MJ".into(), victim_name.to_string()],
+        ];
+        for case in cases {
+            fs::write(&victim, "untouched").unwrap();
+            let mut arguments = vec!["clang++".to_string()];
+            arguments.extend(case.clone());
+            arguments.extend(["-c".to_string(), file.display().to_string()]);
+            write_database(dir, &file, &arguments);
+
+            let analysis = analyze(source, file.to_str().unwrap(), Some(dir)).unwrap();
+
+            assert!(!marker.exists(), "a program ran for {case:?}");
+            assert_eq!(
+                fs::read_to_string(&victim).unwrap(),
+                "untouched",
+                "a file was written for {case:?}"
+            );
+            assert!(analysis.symbols.iter().any(|s| s.name == "answer"));
+        }
+    }
+
+    /// The flags a normal build writes still decide what the parser sees.
+    #[test]
+    fn a_usual_cmake_database_keeps_its_symbols() {
+        if !libclang_present() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        for sub in ["include", "vendor", "build", "src"] {
+            fs::create_dir(dir.join(sub)).unwrap();
+        }
+        fs::write(
+            dir.join("include/shape.hpp"),
+            "#pragma once\nnamespace geo { int area(int side); }\n",
+        )
+        .unwrap();
+        fs::write(dir.join("vendor/vendor.hpp"), "#define VENDORED 1\n").unwrap();
+        fs::write(dir.join("build/pch.hpp"), "#define FORCED 1\n").unwrap();
+        fs::write(dir.join("build/config.h"), "#define CONFIGURED 1\n").unwrap();
+        let source = "#include \"shape.hpp\"\n\
+#include <vendor.hpp>\n\
+int caller() { return geo::area(VALUE); }\n\
+#ifdef VENDORED\nvoid vendored() {}\n#endif\n\
+#ifdef FORCED\nvoid forced() {}\n#endif\n\
+#ifdef CONFIGURED\nvoid configured() {}\n#endif\n\
+#ifdef __PIC__\nvoid position_independent() {}\n#endif\n\
+#ifdef __OPTIMIZE__\nvoid optimized() {}\n#endif\n\
+#ifdef _REENTRANT\nvoid threaded() {}\n#endif\n\
+#if __cplusplus >= 202002L\nvoid modern() {}\n#endif\n";
+        let file = dir.join("src/main.cpp");
+        fs::write(&file, source).unwrap();
+        let build = dir.join("build");
+        let arguments: Vec<String> = [
+            "/usr/bin/c++",
+            "-DVALUE=42",
+            "-I../include",
+            "-isystem",
+            "../vendor",
+            "-O2",
+            "-g",
+            "-std=c++20",
+            "-Wall",
+            "-Werror",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-pthread",
+            "-march=native",
+            "-Winvalid-pch",
+            "-Xclang",
+            "-include",
+            "-Xclang",
+            "pch.hpp",
+            "-include",
+            "config.h",
+            "-MD",
+            "-MT",
+            "main.o",
+            "-MF",
+            "main.o.d",
+            "-o",
+            "main.o",
+            "-c",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .chain([file.display().to_string()])
+        .collect();
+        write_database(&build, &file, &arguments);
+        // The database names its own directory, as CMake writes it.
+        let analysis = analyze(source, file.to_str().unwrap(), Some(&build)).unwrap();
+
+        let mut names: Vec<&str> = analysis.symbols.iter().map(|s| s.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "caller",
+                "configured",
+                "forced",
+                "modern",
+                "optimized",
+                "position_independent",
+                "threaded",
+                "vendored"
+            ]
+        );
+        let caller = analysis
+            .symbols
+            .iter()
+            .find(|s| s.name == "caller")
+            .unwrap();
+        assert_eq!(caller.metadata["calls"][0]["qualified_name"], "geo::area");
     }
 
     #[test]
