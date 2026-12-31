@@ -17,7 +17,7 @@ mod open;
 mod report;
 mod rules;
 mod run;
-mod settings;
+pub(crate) mod settings;
 mod upload;
 mod walk;
 mod wire;
@@ -384,7 +384,7 @@ fn settings_now(
 /// The path from `/` that a person's path stands for, with its links followed as
 /// far as it exists. A message shows it, and only a whole path can be seen to lie
 /// in a private folder ([`report::without_private`]).
-fn absolute(path: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn absolute(path: &Path) -> anyhow::Result<PathBuf> {
     let path = std::path::absolute(path).context("the current folder cannot be read")?;
     for above in path.ancestors() {
         if let (Ok(real), Ok(rest)) = (above.canonicalize(), path.strip_prefix(above)) {

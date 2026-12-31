@@ -47,6 +47,15 @@ pub struct Settings {
     pub closed: Vec<String>,
     /// Folders that leave no trace, not even their name.
     pub private: Vec<String>,
+    /// Files that hold secrets, one on each line (g16). Their values are taken out of
+    /// a conversation before it is sent. The map does not use them.
+    ///
+    /// Such an entry may also begin with `~/` or `/`: it names a file to read and
+    /// hides no folder, and one that is not there stops the run.
+    pub secrets: Vec<String>,
+    /// The folder of Claude Code's sessions, when it is not `.claude/projects`. It is
+    /// written as an entry of `secrets` is.
+    pub conversations: Option<String>,
 }
 
 /// Reads the settings file, or gives the empty settings when none is named.
@@ -109,7 +118,7 @@ pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
              in it"
         );
         // Another word is not repeated. It can be a private name in the wrong place.
-        if let Some(list) = ["open", "closed", "private"]
+        if let Some(list) = ["open", "closed", "private", "secrets"]
             .into_iter()
             .find(|list| lists.get(*list).is_some_and(serde_yaml::Value::is_null))
         {
@@ -118,6 +127,12 @@ pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
                  or [] behind it for none"
             );
         }
+        anyhow::ensure!(
+            !lists
+                .get("conversations")
+                .is_some_and(serde_yaml::Value::is_null),
+            "the settings file {at}: conversations has no value. It names one folder"
+        );
     }
     let mut settings = match serde_yaml::from_str::<Settings>(&text) {
         Ok(settings) => settings,
@@ -127,7 +142,7 @@ pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
             });
             anyhow::bail!(
                 "the settings file {at} does not parse{line}: it holds the lists \
-                 open, closed and private, and nothing else"
+                 open, closed, private and secrets, the folder conversations, and nothing else"
             );
         }
     };
@@ -143,7 +158,25 @@ pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
             })?;
         }
     }
+    for (index, entry) in settings.secrets.iter_mut().enumerate() {
+        let number = index + 1;
+        *entry = literal_place(entry)
+            .with_context(|| format!("the settings file {at}: entry {number} of secrets"))?;
+    }
+    if let Some(folder) = &mut settings.conversations {
+        *folder = literal_place(folder)
+            .with_context(|| format!("the settings file {at}: the folder conversations"))?;
+    }
     Ok(settings)
+}
+
+/// [`literal_path`], which may also start at `/` or with `~/`. Joined to the home
+/// folder, the result is the place.
+fn literal_place(entry: &str) -> anyhow::Result<String> {
+    match entry.strip_prefix('/') {
+        Some(rest) => Ok(format!("/{}", literal_path(rest)?)),
+        None => literal_path(entry.strip_prefix("~/").unwrap_or(entry)),
+    }
 }
 
 /// The path that one entry names, with its backslashes taken out.
@@ -457,6 +490,34 @@ mod tests {
                 error.to_string().contains("private has no value"),
                 "{error:#}"
             );
+        }
+    }
+
+    #[test]
+    fn the_two_entries_for_conversations_are_read() {
+        let settings = load("secrets: [~/.config/app/token, /etc/app/key, notes/pin]\n").unwrap();
+        assert_eq!(
+            settings.secrets,
+            [".config/app/token", "/etc/app/key", "notes/pin"]
+        );
+        assert_eq!(settings.conversations, None);
+        let settings = load("private: []\nconversations: ~/.claude/projects/\n").unwrap();
+        assert_eq!(settings.conversations.as_deref(), Some(".claude/projects"));
+        for (text, told) in [
+            ("secrets:\n", "the list secrets has no value"),
+            (
+                "private: []\nconversations:\n",
+                "conversations has no value",
+            ),
+            ("secrets: [Diary/*]\n", "entry 1 of secrets"),
+            (
+                "private: []\nconversations: $HOME/Diary\n",
+                "the folder conversations",
+            ),
+            ("conversations: [Diary]\n", "does not parse"),
+        ] {
+            let error = format!("{:#}", load(text).unwrap_err());
+            assert!(error.contains(told) && !error.contains("Diary"), "{error}");
         }
     }
 
