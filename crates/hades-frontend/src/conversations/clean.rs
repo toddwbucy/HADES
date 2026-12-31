@@ -258,8 +258,10 @@ impl Cleaner {
     }
 
     /// The same with what an earlier run took out of this text, and what the settings
-    /// take out of it by now. A `held` that does not fit the text is for the caller.
+    /// take out of it by now. A `held` that does not fit the text counts for
+    /// nothing here, so the caller leaves such a text out.
     pub(crate) fn clean_again(&self, text: &str, held: Option<&Cut>) -> (String, Finds, Cut) {
+        let held = held.filter(|held| held.fits(text));
         let mut found = held.map(Cut::places).unwrap_or_default();
         found.extend(self.private_places(text).into_iter().map(|at| (at, true)));
         for value in &self.values {
@@ -3067,6 +3069,7 @@ mod tests {
         assert!(cut.fits(&text));
         for other in [text.replace("It", "Is"), "é".into(), String::new()] {
             assert!(!cut.fits(&other));
+            plain().clean_again(&other, Some(&cut));
         }
         // The hash of a text that is a value says nothing about it.
         let (_, _, one) = knowing.clean_again(&value, None);
