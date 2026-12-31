@@ -14,6 +14,9 @@
 mod access;
 mod calls;
 mod contract;
+// The command that uses it comes with its last piece.
+#[allow(dead_code)]
+mod conversations;
 mod map;
 mod mcp_client;
 mod passages;

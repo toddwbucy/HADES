@@ -562,7 +562,7 @@ fn named_root(flag: Option<&Path>, home_env: Option<&OsStr>) -> anyhow::Result<P
 
 /// What the tests of this module's files share.
 #[cfg(test)]
-mod testing {
+pub(crate) mod testing {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
