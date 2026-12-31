@@ -66,8 +66,10 @@ class Server:
             finished = sum(n == name for _, n, _ in self.calls) > 1
             return {'finished': finished}
         if name == 'workspace_proposals':
-            return {'proposals': [{'id': 'p', 'revision': 1, 'kind': 'node', 'proposed_by': {},
-                                   'draft': {}, 'evidence': []}], 'more': None}
+            return {'proposals': [{'id': 'p', 'revision': 2, 'kind': 'node', 'proposed_by': {},
+                                   'revised_by': {'name': 'reader'}, 'label': 'a model',
+                                   'revisers': [{'name': 'reader'}], 'draft': {}, 'evidence': [{'entry': 'e'}], 'status': 'pending'}],
+                    'more': None}
         return {}
 
 
@@ -132,6 +134,24 @@ class Roundtrip(unittest.TestCase):
         self.assertEqual(report['left']['committed'], ['0123456789abcdef-p1'])
         self.assertFalse(any(name == 'workspace_retract' for _, name, _ in server.calls))
 
+    def test_a_lost_answer_to_a_persons_commit_is_left_unsure(self):
+        for lost, unsure in ((1, 'p1'), (2, 'p1'), (3, 'p2')):
+            server = Server()
+            original, commits = server.call, []
+
+            def losing(who, name, arguments, expect_error, original=original, commits=commits):
+                answer = original(who, name, arguments, expect_error)
+                if name == 'workspace_commit' and who == 'person':
+                    commits.append(1)
+                    if len(commits) == lost:
+                        raise RuntimeError('the reply was lost')
+                return answer
+
+            server.call = losing
+            code, report, _ = self.roundtrip(server)
+            self.assertEqual(code, 1)
+            self.assertEqual(report['left']['unsure'], '0123456789abcdef-' + unsure, lost)
+
     def test_a_decision_names_its_revision(self):
         server = Server()
         code, _, _ = self.run_main(server, 'commit', 'p')
@@ -145,7 +165,9 @@ class Roundtrip(unittest.TestCase):
         self.assertEqual(server.calls[0][2]['revision'], 3)
         code, out, _ = self.run_main(server, 'pending')
         self.assertEqual(json.loads(out)['proposals'],
-                         [{'id': 'p', 'revision': 1, 'kind': 'node', 'proposed_by': {}, 'draft': {}}])
+                         [{'id': 'p', 'revision': 2, 'kind': 'node', 'proposed_by': {},
+                           'revised_by': {'name': 'reader'}, 'label': 'a model', 'draft': {},
+                           'evidence': [{'entry': 'e'}], 'revisers': [{'name': 'reader'}]}])
 
     def test_no_token_is_printed(self):
         server = Server()

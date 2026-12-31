@@ -35,12 +35,15 @@ def request_id():
 
 
 def pending(client):
-    """Every pending proposal, oldest first: id, revision, kind, proposer and draft."""
+    """Every pending proposal, oldest first, with everything a commit of it would write:
+    the draft, the copy of the evidence, who proposed and revised it, and its label."""
     found, after = [], None
     for _ in range(MAX_PAGES):
         data = client.call('workspace_proposals', {'after': after} if after else {})
-        found.extend({name: row.get(name) for name in ('id', 'revision', 'kind', 'proposed_by', 'draft')}
-                     for row in data['proposals'])
+        for row in data['proposals']:
+            found.append({name: row.get(name) for name in (
+                'id', 'revision', 'kind', 'proposed_by', 'revised_by', 'revisers', 'label',
+                'draft', 'evidence')})
         after = data.get('more')
         if not after:
             return found
@@ -103,16 +106,20 @@ def exercise(person, agent, report):
     del left['unsure']
 
     step('the person commits, and a repeat returns the same ids')
+    left['unsure'] = first
     ids = decide(person, 'commit', first, 1)['created_ids']
     left['committed'].append(first)
     if decide(person, 'commit', first, 1)['created_ids'] != ids:
         raise RuntimeError('a second commit returned other ids')
+    del left['unsure']
     note = next(i for i in ids if i.startswith('notes_nodes/'))
 
     step('the agent proposes a linked note, and the person commits it')
     second = propose('Proposal check, second note', [{'to': note, 'relation': 'related'}])
+    left['unsure'] = second
     linked = decide(person, 'commit', second, 1)['created_ids']
     left['committed'].append(second)
+    del left['unsure']
     other = next(i for i in linked if i.startswith('notes_nodes/'))
 
     step('the first note reaches the second')
