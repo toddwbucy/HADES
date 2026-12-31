@@ -17,8 +17,13 @@ const COVERAGE: f64 = 0.9;
 /// Form XObjects are followed this many levels deep (one, per the design).
 const MAX_FORM_DEPTH: usize = 1;
 /// Cap on the decompressed content of one page, its Form XObjects included.
-/// A small Flate bomb must not be able to exhaust the daemon's memory.
-pub const MAX_PAGE_CONTENT_BYTES: usize = 64 * 1024 * 1024;
+/// A small Flate bomb must not be able to exhaust the daemon's memory, and
+/// decoded operations take several times the bytes they come from. A page
+/// over the cap only costs the verdict: it converts with OCR `auto`.
+pub const MAX_PAGE_CONTENT_BYTES: usize = 16 * 1024 * 1024;
+/// Most graphics states one content stream may have saved with `q` and not
+/// restored. Real pages nest a few dozen deep.
+const MAX_SAVED_STATES: usize = 1024;
 /// Bound on `Parent` hops when resolving inherited page attributes.
 const MAX_PARENT_HOPS: usize = 32;
 
@@ -52,6 +57,8 @@ enum Unreadable {
     Decompress,
     /// The page's decompressed content passed the size cap.
     Cap,
+    /// More graphics states saved than `MAX_SAVED_STATES`.
+    Depth,
 }
 
 impl Unreadable {
@@ -60,6 +67,7 @@ impl Unreadable {
             Unreadable::Decode => "decode",
             Unreadable::Decompress => "decompress",
             Unreadable::Cap => "cap",
+            Unreadable::Depth => "depth",
         }
     }
 }
@@ -327,7 +335,12 @@ impl Walk<'_> {
         let (mut ctm, mut mode) = (base_ctm, render_mode);
         for op in &content.operations {
             match op.operator.as_str() {
-                "q" => stack.push((ctm, mode)),
+                "q" => {
+                    if stack.len() == MAX_SAVED_STATES {
+                        return Err(Unreadable::Depth);
+                    }
+                    stack.push((ctm, mode));
+                }
                 "Q" => {
                     if let Some((c, m)) = stack.pop() {
                         (ctm, mode) = (c, m);
