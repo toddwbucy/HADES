@@ -675,8 +675,11 @@ reuses equivalent indexes; `--dry-run` reports `ensure_lookup_index` operations
 without writing. Existing in-use guards still apply. No live database is migrated
 by editing the reference YAML.
 
-Dot-separated nested paths are supported; empty paths, array-expansion syntax,
-and duplicate declarations are rejected before writes. The WeaverTools reference
+Dot-separated nested paths are supported. The one form of array expansion is a
+`[*]` at the end of a path, as in `tags[*]`. Empty paths, every other form of array
+expansion, and duplicate declarations are rejected before writes. `tags` and
+`tags[*]` in one collection count as a duplicate. Where two schema files made both
+indexes, a `filter` reads the field as a list. The WeaverTools reference
 schema declares `ident` on all eight declared-node collections; `wt_ingest_report`
 is an operational report, not a declared-node collection.
 

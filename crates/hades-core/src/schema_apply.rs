@@ -347,7 +347,8 @@ pub fn validate(file: &SchemaFile) -> Result<(), ApplyError> {
             if name
                 .split('.')
                 .any(|part| part.is_empty() || part.contains(['[', ']']))
-                || !seen.insert(field)
+                // By the name: `tags` and `tags[*]` would be one field of two kinds.
+                || !seen.insert(name)
             {
                 errors.push(format!(
                     "collection '{}' has invalid or duplicate lookup field '{}'",
@@ -963,6 +964,8 @@ mod tests {
         ] {
             assert!(errors(wrong), "{wrong}");
         }
+        // One field cannot be a single value and a list at once.
+        assert!(errors("tags', 'tags[*]") && errors("tags[*]', 'tags"));
     }
 
     /// g16: a graph that exists gets the edge definitions that it lacks, with `--force`
