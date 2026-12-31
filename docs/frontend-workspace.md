@@ -936,6 +936,16 @@ removes the text, the passages, the vectors and the links. It does not ask again
 [it is permanent](#deleting-is-permanent). Later runs leave the conversation out. It comes
 back only with `--again`, and only while its session file is there.
 
+The database keeps a mark of it: one row that holds the id of the conversation, with no
+text, title, project or date of yours. (The database gives every row a revision number of
+its own, from which the time of writing can be worked out.) HADES refuses the
+conversation as long as the row is there, also when
+[the record on your computer](#the-record-on-this-computer) is lost, and `--again`
+removes the row before it sends. What your settings take out leaves no row. A database
+from before this has no place for the mark: the command says so, and then
+`hades --db <database> schema apply config/schemas/home.yaml --force` on the backend
+host and `conversations --recheck` write it.
+
 A session that goes on from it holds the same messages again, up to the last one. The next
 run takes that one out too, and names it. `--again` with its id sends the rest of it. When
 the file of such a session is gone, the program cannot see that, and you have to use
@@ -953,14 +963,14 @@ paths. No secret that was taken out is in it. Only you can read it. It never goe
 backend. Leave it where it is.
 
 When it is lost, the next run asks the backend what is there, and sends nothing twice.
-Parts that it cannot check stay in the database, and the run says how many. Four things
-are lost with the record:
+It learns from the marks what you took out, and does not send it. A session that goes on
+from such a conversation is taken out too. One that the database holds, and that does not
+go on from it, keeps the messages that they share. Parts that it cannot check stay in the
+database, and the run says how many. Three things are lost with the record:
 
 - What was held back before. **The next run knows only your settings of now.** A secret or
   a folder that they no longer name is sent. So put the old entries back first, where you
   can.
-- The mark on what you took out. **Such a conversation is sent again** if its session file
-  is still there.
 - What the program knew of conversations whose session files are gone. A folder that you
   make private after that does not take them out. Use `forget`.
 - Links to files that were renamed since. Their parts are sent again without them.
@@ -979,7 +989,9 @@ hades-viewer conversations --recheck
 ```
 
 It asks the database about every conversation. What you took out or made private since the
-backup is removed again, and what is missing is sent. A session whose file is gone cannot
+backup is removed again, and what is missing is sent. The marks of what you took out on
+this computer are written again. A mark that the backup holds and that you lifted since is
+kept: that conversation stays out until you run `--again` once more. A session whose file is gone cannot
 be sent. The run says how many parts it cannot check. Nothing does this by itself.
 
 `--recheck` also works when the database came back under a new name.

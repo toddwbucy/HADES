@@ -60,7 +60,8 @@ endpoint is later deleted. `home_apply` writes only the three collections of the
 home map, and `home_choose` only its choices. `home_put` writes a kept copy and
 marks its row. `home_ingest` writes the rows that it reads from chosen files, and
 `home_forget` removes only such rows. `conversation_put` and `conversation_forget` write
-and remove only parts of conversations, with their passages and links. The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
+and remove only parts of conversations, with their passages and links, and the mark of a
+forgotten one. The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
 section describes the remaining source and adapter ownership boundaries.
 A client whose entry is an [agent entry](#agent-entries) can change only
 workspaces, and none of the above.

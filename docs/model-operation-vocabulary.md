@@ -50,6 +50,7 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 | `home_reading_edges` (g13 step 3, the same databases) | `graph_neighbors` and `graph_traverse` on the graph `home_map`, `db_get` by the file's key | ROUTE |
 | The kept copies of chosen files (g13 step 2, files and not rows) | `db_figure` for a stored picture | PARTIAL |
 | `conversations`, `conversation_part_edges`, `conversation_file_edges`, `conversation_pull_edges`, `pull_requests` (g16, the same databases) | `graph_neighbors` and `graph_traverse` on the graph `home_map`, `db_get`. The parts are rows of `documents` | ROUTE |
+| `conversation_forgotten` (g16, the same databases): the keys of forgotten conversations | `db_get` by key only. No search and `orient` name a key of it | PARTIAL |
 | Graphable `NAME_imports` | `db_get` or `db_lookup` by key only | PARTIAL |
 | `hades_ingest_jobs` | `ingest_status` by job id (no list of jobs) | ROUTE |
 | `hades_reading_sessions`, `hades_reading_events` | `reading_context`, on the database `db` names or the credential's own default, never the endpoint's by omission | ROUTE |
