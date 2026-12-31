@@ -702,6 +702,36 @@ async fn pdf_bytes_under_another_name_are_capped() {
     assert!(h.upload_dir_is_empty());
 }
 
+/// docling.rs retries a file that is not what its name says as what its bytes
+/// say, so a PDF under a known other extension reaches the PDF pipeline too.
+#[tokio::test]
+async fn pdf_bytes_under_a_known_other_extension_are_capped() {
+    let h = harness(&[]).await;
+    let bytes = build_pdf(&vec![PageSpec::letter(); 2001]);
+    for name in ["long.docx", "long.png", "long.html"] {
+        let path = h.file(name, &bytes);
+        for result in [
+            h.client.extract_file(&path, ExtractOptions::all()).await,
+            h.client
+                .extract_bytes(name, bytes.clone(), ExtractOptions::all())
+                .await,
+        ] {
+            let s = status(result.unwrap_err());
+            assert_eq!(s.code(), Code::InvalidArgument, "{name}");
+        }
+    }
+    assert!(h.shared.calls().is_empty(), "the converter must not run");
+    assert!(h.upload_dir_is_empty());
+
+    // What is not a PDF still reaches the converter under such a name.
+    let path = h.file("notes.docx", b"PK\x03\x04 not a PDF");
+    h.client
+        .extract_file(&path, ExtractOptions::all())
+        .await
+        .unwrap();
+    assert_eq!(h.shared.calls().len(), 1);
+}
+
 #[tokio::test]
 async fn page_cap_zero_converts_any_length() {
     let h = harness(&[("HADES_EXTRACTOR_MAX_PAGES", "0")]).await;

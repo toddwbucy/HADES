@@ -467,26 +467,20 @@ fn cap_pdf(path: &Path, max_pages: Option<usize>) -> Result<(), Failure> {
     }
 }
 
-/// The cap for a file on the generic route. docling.rs picks the format from
-/// the extension and, for one its table does not know or none, from the
-/// bytes (`SourceDocument::from_file`), so a PDF named `.bin` reaches its
-/// PDF pipeline here. The same rule decides whether the cap applies; a known
-/// extension is never read twice.
+/// The cap for a file the route does not call a PDF. docling.rs reads some of
+/// these as one anyway: with an extension it does not know, or none, it goes
+/// by the bytes (`SourceDocument::from_file`), and when a file fails to
+/// convert as its name says, it retries it as what its bytes say. So the
+/// name decides nothing here, and the first KiB, where the PDF signature is
+/// looked for, decides whether the file is read whole and counted.
 fn cap_sniffed_pdf(path: &Path, max_pages: Option<usize>) -> Result<(), Failure> {
-    let Some(cap) = max_pages else {
-        return Ok(());
-    };
-    let known = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .and_then(|e| docling::InputFormat::from_extension(&e));
-    if known.is_some() {
+    if max_pages.is_none() {
         return Ok(());
     }
-    match std::fs::read(path) {
-        Ok(bytes) if docling::InputFormat::detect(&bytes) == Some(docling::InputFormat::Pdf) => {
-            check_page_cap(&bytes, cap)
+    let mut head = Vec::new();
+    match File::open(path).and_then(|f| f.take(1024).read_to_end(&mut head)) {
+        Ok(_) if docling::InputFormat::detect(&head) == Some(docling::InputFormat::Pdf) => {
+            cap_pdf(path, max_pages)
         }
         Ok(_) => Ok(()),
         Err(e) => {
@@ -882,16 +876,16 @@ impl<C: Converter> Inner<C> {
                 // Python's LaTeX backend prefix, for the probe as well.
                 Err(e) => return Err(internal(format!("LaTeX extraction failed: {e}"))),
             },
-            Route::Docling => {
-                ocr_policy()?;
-                cap_sniffed_pdf(&path, self.config.max_pages)?;
-                (path.clone(), Scanned::No, None)
-            }
-            Route::MetsArchive | Route::Passthrough => {
+            Route::Docling | Route::MetsArchive | Route::Passthrough => {
                 ocr_policy()?;
                 (path.clone(), Scanned::No, None)
             }
         };
+        // `DoclingPdf` was counted above. Whatever else docling.rs is handed
+        // is counted if its bytes are a PDF's.
+        if route != Route::DoclingPdf {
+            cap_sniffed_pdf(&target, self.config.max_pages)?;
+        }
         // Forcing full-page OCR is meaningless, and would contradict the
         // policy, when the service runs with OCR off.
         let full_page_ocr = self.config.ocr && scanned == Scanned::Yes;
