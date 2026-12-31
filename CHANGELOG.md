@@ -19,6 +19,23 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `hades-viewer conversations` (g16): the talk of the user's Claude Code sessions goes into
+  the user's own database, as documents that a search finds, with links to the files of
+  the home map and to pull requests. Private paths and recognized secrets are taken out
+  before anything is sent. Two new entries of the settings file, `secrets` and
+  `conversations`, name files whose values are taken out and the folder of the sessions.
+  A run sends only what is new, `--dry-run` and `--show` look first, and `forget` takes a
+  conversation out for good. A folder that is made private later takes its conversations
+  out at the next run.
+- `conversation_put` and `conversation_forget`, two MCP tools and daemon commands (g16).
+  Both need the user's own login. `config/schemas/home.yaml` has five more collections for
+  them, and a database that holds an older version needs
+  `hades schema apply config/schemas/home.yaml --force` once.
+- A search can filter by any field that the database's schema declares in `lookup_fields`:
+  `filter` in `db_query`, and `--filter` and `--filter-json` in `hades db query` (g16). One
+  value, any of some values, not, and a range. `orient` lists the fields as
+  `filter_fields`. A filtered search ranks every matching vector exactly.
+- `lookup_fields` of a schema file takes a list field, written as `tags[*]` (g16).
 - Reading the chosen files of a home map into the user's own database (g13 step 3).
   One detached job reads the documents and the code of the kept copies, under keys of
   the home map, so a file that is moved or renamed is not embedded again. Each file has

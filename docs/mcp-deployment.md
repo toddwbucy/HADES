@@ -531,6 +531,11 @@ content. The map is in the client's own database.
 - A client without an account that gets past its tier is refused with
   `ACCESS_DENIED` and `the home map is held only for a client with its own database account, and this connection has none`.
 
+`conversation_put` and `conversation_forget` take the user's talks with Claude Code from
+[`hades-viewer conversations`](frontend-workspace.md#read-your-claude-conversations). The
+endpoint logs neither the text nor the names in a call. What the front end did not
+recognize as a secret is in the text, in the user's own database and in its backups.
+
 A new database has no collections for the map. Both calls then fail with
 `NOT_FOUND` and a message that starts with
 `this database holds no home map collections`. No MCP operation makes them. For a
@@ -554,7 +559,9 @@ collections already holds a row: `documents`, `chunks`, `embeddings`,
 `home_reading_edges`, `conversations`, `pull_requests` or one of the three
 `conversation_*_edges`. The refusal names the collection. Rows in the `codebase_*`
 collections do not count, so a database that holds only ingested code needs
-nothing more. For a database that is in use, add `--force`. Collections and
+nothing more. For a database that is in use, add `--force`. One that got the file before
+the conversations were in it needs that once more. Its named graph `home_map` is kept as
+it is, so a walk by that graph does not follow the links of conversations there. Collections and
 graphs that exist are then kept, a missing lookup index is added, and no document
 outside `hades_schema` is written. In `hades_schema`, the rows of this file replace
 those with the same key, with or without `--force`. The `relation_order` of a

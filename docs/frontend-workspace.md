@@ -520,7 +520,8 @@ one change for each entry, and no key changes.
 
 It is the folder that
 [MCP deployment](mcp-deployment.md#client-certificates) describes. The `map` command,
-with `choose` and `upload`, reads all four files from it, and `serve` does the same. With `client.crt` and
+with `choose` and `upload`, reads all four files from it, and `serve` and
+`conversations` do the same. With `client.crt` and
 `client.key` the front end presents the certificate. With neither it presents none, which
 works only while the backend's entry lists none.
 [A user for the mapper](mcp-deployment.md#a-user-for-hades-viewer-map) has the steps.
@@ -709,11 +710,14 @@ agent of yours is refused.
 only way to get it back is a backup of the system that was made before the deletion.
 Without a backup it cannot be recovered.**
 
-Two things delete:
+These delete:
 
 - `hades-viewer map forget --yes`. It does not ask again.
 - A file or folder that you make `private` or `closed` in the settings file. The next
-  `hades-viewer map` takes it out by itself, and does not ask.
+  `hades-viewer map` takes it out by itself, and does not ask. The next
+  `hades-viewer conversations` does the same with your
+  [conversations](#read-your-claude-conversations) in that folder.
+- `hades-viewer conversations forget <id> --yes`. It does not ask again.
 
 Look first. `hades-viewer map forget` without `--yes` lists what would go, and
 `hades-viewer map --dry-run` says how many files that were read would lose their text.
@@ -730,6 +734,193 @@ Look first. `hades-viewer map forget` without `--yes` lists what would go, and
 - **A backup brings back a whole database, not one file.** It is restored beside the
   current one, under a new name. The [backup guide](operations/backend-backup-restore.md#4-restore-one-database)
   says how.
+
+## Read your Claude conversations
+
+`hades-viewer conversations` puts your talks with Claude Code into your own database. A
+search then finds why something was decided, and when. **It takes secrets out of the text,
+and that is a net and not a promise.** A password in plain words, such as "my password is
+the name of my dog", stays in the text. **The settings file is the promise.** Nothing is
+sent of a conversation that was in a folder which you made private there.
+
+### The first run
+
+Your own database needs the collections of `config/schemas/home.yaml`, and `hades-viewer
+map` should have run. Then look before you send:
+
+```bash
+hades-viewer conversations --dry-run        # how much would be sent of each session
+hades-viewer conversations --show <id>      # the clean text of one, on your screen
+hades-viewer conversations                  # send
+```
+
+`<id>` is the id of the session, as the dry run shows it. `--show` asks no backend and
+changes nothing. Read one or two conversations that way, best those in which you set up
+an account.
+
+A second run sends only what is new. When a conversation grew, only the parts that changed
+are sent. Nothing runs by itself: a conversation is in the database after you start the
+command.
+
+`--mcp-endpoint`, `--identity-dir`, `--root` and `--settings` are the same as for
+[`hades-viewer map`](#map-the-home-folder).
+
+### The two settings
+
+They stand in the [settings file](#what-is-private-the-settings-file) of the map, beside
+`private`, `closed` and `open`:
+
+```yaml
+private:
+- Diary
+# Files that hold secrets. Their values are taken out of every conversation.
+secrets:
+- ~/.config/app/token
+- /etc/app/key
+# Where Claude Code keeps its sessions. This is the default.
+conversations: ~/.claude/projects
+```
+
+- A file in `secrets` holds one secret on each line, or lines such as `NAME=value`. It is
+  read at each run. Its values are not sent, shown or stored.
+- The file belongs to you or to root, nobody else can write it, and it is no link. It
+  has at most 64 KiB. A file in JSON form is refused.
+- A named file that cannot be read stops the run. So does a value of fewer than 8
+  characters, because it would take ordinary words out.
+
+### What goes in, and what stays out
+
+| Goes in | Stays out |
+|---|---|
+| what you typed | the output of commands, and what is in files |
+| the written answers of Claude | the inner notes of Claude ("thinking") and pictures |
+| the last report of each helper agent, marked as a helper report | the other steps of helper agents |
+| the title, the project, the branch and the times | messages of other sessions, notices and summaries made by the program |
+| links to files on the map that were changed or read, and to pull requests | the paths of those files |
+
+What you or Claude wrote *about* a file or an output is text, and goes in.
+
+These are taken out of the text, the titles and the branch names:
+
+- **Names of private and closed folders**, and the paths below them. `[private file]`
+  stands there. A file name alone, without its folder, stays.
+- **The values of the files in `secrets`**, also when they are written in the escaped
+  forms of JSON, web addresses or base64. `[secret removed]` stands there.
+- **Secrets of a known shape:** private key blocks, tokens of well known services,
+  passwords in web addresses, `Authorization` lines, and what stands after words such as
+  `password:` or `token=`.
+- **Long random strings** close to such a word.
+
+These stay, because nothing shows what they are:
+
+- a password in plain words, or one that is written without a sign such as `:` or `=`
+- every word but the first of a password with spaces in the middle of a sentence, unless
+  it stands in quotes
+- a random string with no such word near it
+- a cookie, and a secret that is spread over two messages
+
+If you know that a secret was in a talk, put its file into `secrets`, or keep the
+conversation out.
+
+Sometimes too much goes: in program code, `token: String` loses the word `String`.
+
+### Which conversations are kept out
+
+A conversation stays on your computer when it was in a private or closed folder, even for
+one message. The same holds for a hidden folder that `open` does not name. The run says
+how many it kept out, and not which.
+
+### The links to files
+
+A link says that a part of a talk changed or read a file. It has two limits:
+
+- A file that a shell command changed gets no link. The session holds no path for it.
+- The file has to be on the map. A file in a temporary folder, a closed folder or a
+  deleted copy of a project gets none.
+
+The link leads to the file and not to its name. It stays when you rename the file and run
+`hades-viewer map`.
+
+### Search in one project
+
+A search can take a filter. `project` is the name of the folder in which the conversation
+began. The tool `db_query` takes `{"project": "demo"}`, and
+`{"kind": "conversation"}` for conversations only. `{"speaker": "talk"}` leaves the
+reports of helper agents out. Each hit shows its date. Two folders of the same name
+count as one project.
+
+### When you make a folder private later
+
+The next `hades-viewer conversations` takes out what it sent before, and it does so before
+it sends anything. `hades-viewer map` does not do this.
+
+- Conversations that were in the folder go, also when their session files are deleted.
+- A part that only names the folder is removed and sent again without the name. When its
+  session file is gone, the part is removed and stays away.
+
+[It is permanent](#deleting-is-permanent). A file that you add to `secrets` later works in
+the same way only for sessions whose files are still there. For an older conversation, use
+`forget`.
+
+### Take a conversation out
+
+```bash
+hades-viewer conversations forget <id>          # say what is there, and remove nothing
+hades-viewer conversations forget <id> --yes    # remove it
+hades-viewer conversations --again <id>         # send it anew
+```
+
+`<id>` is the id of the session, or the `conversation` that a search hit shows. `--yes`
+removes the text, the passages, the vectors and the links. It does not ask again, and
+[it is permanent](#deleting-is-permanent). Later runs leave the conversation out. It comes
+back only with `--again`, and only while its session file is there.
+
+Claude Code deletes old session files by itself after some time. That removes nothing from
+your database, which then holds the last copy.
+
+### The record on this computer
+
+`conversations.json` in your [identity folder](#the-identity-folder) says what was sent. It
+holds ids, hashes, folders and short pieces of cleaned text around paths. Only you can
+read it. It never goes to the backend. Leave it where it is.
+
+When it is lost, the next run asks the backend what is there, and sends nothing twice.
+Three things are lost with it:
+
+- The mark on what you took out. **Such a conversation is sent again** if its session file
+  is still there.
+- What the program knew of conversations whose session files are gone. A folder that you
+  make private after that does not take them out. Use `forget`.
+- Links to files that were renamed since. Their parts are sent again without them.
+
+The record belongs to one database. With another database, use another identity folder.
+
+### When something goes wrong
+
+- **One session cannot be read.** It is named with the reason, the others go on, and the
+  exit code is 1.
+- **A session file lost messages that the database holds.** It is named, and what is
+  stored stays as it is. To replace it, use `forget --yes` and then `--again`.
+- **One part fails.** The others go on, and the next run sends it. After five failures one
+  after another the run stops.
+- **The settings file changes during a run.** The run stops. Start it again.
+
+The summary goes to stdout as one JSON object. It holds numbers and no names.
+
+### Notes and plans of Claude
+
+These are ordinary files, and `hades-viewer map` brings them in. Their folders are hidden,
+so name them under `open`:
+
+```yaml
+open:
+- .claude/plans
+- .claude/projects/<project>/memory
+```
+
+Then run `hades-viewer map`, and choose the same folders with
+[`hades-viewer map choose`](#choose-and-upload). Name these folders and not `.claude`
+itself, which holds your login too.
 
 ## Focused validation
 
