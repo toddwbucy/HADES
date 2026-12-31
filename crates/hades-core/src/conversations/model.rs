@@ -195,8 +195,12 @@ pub(super) fn check_forget(params: &ForgetParams) -> Result<(), HandlerError> {
     Ok(())
 }
 
-/// The hash of a body: over its JSON with sorted keys, which holds no `branch` when
-/// there is none.
+/// The hash that belongs to a body: over its JSON with sorted keys and no spaces, which
+/// holds no `branch` when there is none.
+pub fn hash_of(body: &PartBody) -> String {
+    hex(&Sha256::digest(canonical(body)))
+}
+
 fn canonical(body: &PartBody) -> Vec<u8> {
     canonical_json::to_vec(&serde_json::to_value(body).unwrap_or(Value::Null))
 }

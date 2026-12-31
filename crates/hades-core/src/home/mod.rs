@@ -15,7 +15,7 @@
 
 mod apply;
 pub mod choice;
-mod choose;
+pub(crate) mod choose;
 mod covered;
 pub mod fault;
 pub mod files;
@@ -78,7 +78,7 @@ fn database_error(source: ArangoError, doing: &str) -> HandlerError {
 }
 
 /// Why the work of a transaction did not reach the commit.
-enum Stop {
+pub(crate) enum Stop {
     Refused(HandlerError),
     Database(ArangoError),
 }
@@ -94,7 +94,7 @@ impl From<ArangoError> for Stop {
 ///
 /// Both sides of the pool that `work` gets are the transaction's own client, so
 /// no query of it can run outside the locks.
-async fn in_transaction<T, F, Fut>(
+pub(crate) async fn in_transaction<T, F, Fut>(
     pool: &ArangoPool,
     written: &[&str],
     read: &[&str],

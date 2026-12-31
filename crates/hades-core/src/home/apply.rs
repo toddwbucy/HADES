@@ -29,10 +29,11 @@ use super::rules::{
 use super::{
     APPLIES_AT_ONCE, APPLY_HELD_BYTES, APPLY_TURN_WAIT, CLOSED_REASONS, CONTAINS, FILES, FOLDERS,
     KEY_BYTES, MAX_BATCH_OPS, MAX_DEPTH, MAX_NAME_BYTES, MAX_WALK_FOLDERS, READING, ROOT_KEY, Stop,
-    TIME_BYTES, in_transaction,
+    TIME_BYTES, database_error, in_transaction,
 };
+use crate::conversations::{self, PART_FILES};
 use crate::db::query::{self, ExecutionTarget, FoldLimits};
-use crate::db::{ArangoError, ArangoPool};
+use crate::db::{ArangoError, ArangoPool, crud};
 use crate::dispatch::{HandlerError, REQUEST_DEADLINE};
 
 /// The collections a batch writes, and so the ones it locks.
@@ -218,6 +219,7 @@ async fn apply_in_turn(
     let gone = gone_keys(&ops, false);
     let withheld = gone_keys(&ops, true);
     let files = params.files;
+    let cut_talk = !gone.is_empty() && has_talk(pool).await?;
 
     // Armed before the commit. A batch whose outcome gets lost, and one whose request
     // is cut off, can be stored too, and its copies must not stay for that.
@@ -225,22 +227,30 @@ async fn apply_in_turn(
         .as_ref()
         .filter(|_| !gone.is_empty())
         .map(|files| ReconcileLater::new(pool, files));
-    let written: &[&str] = if withheld.is_empty() {
-        &WRITTEN
+    let mut written = if withheld.is_empty() {
+        WRITTEN.to_vec()
     } else {
-        &WRITTEN_WITH_READINGS
+        WRITTEN_WITH_READINGS.to_vec()
     };
+    if cut_talk {
+        written.push(PART_FILES);
+    }
 
     let applied = in_transaction(
         pool,
-        written,
+        &written,
         &[],
         "applying a batch to the home map",
         // A call that waits, for its locks or then for its turn, holds its parsed
         // request and nothing else. The bytes of `APPLY_HELD_BYTES` are held only
         // by a call that has its turn.
         move |db| async move {
-            in_turn(turns, wait, run_batch(&db, revision, &ops, &caller)).await
+            in_turn(
+                turns,
+                wait,
+                run_batch(&db, revision, &ops, &caller, cut_talk),
+            )
+            .await
         },
     )
     .await;
@@ -286,6 +296,14 @@ async fn apply_in_turn(
         later.not_needed();
     }
     Ok(reply)
+}
+
+/// Whether this database has a collection for the links of conversations.
+async fn has_talk(pool: &ArangoPool) -> Result<bool, HandlerError> {
+    let collections = crud::list_collections(pool, true)
+        .await
+        .map_err(|error| database_error(error, "applying a batch to the home map"))?;
+    Ok(collections.iter().any(|one| one.name == PART_FILES))
 }
 
 /// The keys that the batch takes off, or those of them that the user's settings do.
@@ -381,6 +399,7 @@ async fn run_batch(
     revision: u64,
     ops: &[Op],
     caller: &str,
+    cut_talk: bool,
 ) -> Result<Value, Stop> {
     let now = now_stamp();
 
@@ -469,6 +488,15 @@ async fn run_batch(
             );
             let bind = json!({"keys": withheld});
             query::query(db, &aql, Some(&bind), None, false, ExecutionTarget::Writer).await?;
+        }
+        if cut_talk {
+            // A link of a conversation leads to a row of the map or to nothing (g16). What
+            // the text says of a private file goes with the next run of the reader of
+            // conversations, which knows the names.
+            let left =
+                |op: &Op| matches!(op, Op::Gone { .. }) && !map.rows.contains_key(op_key(op));
+            let left: Vec<&str> = ops.iter().filter(|op| left(op)).map(op_key).collect();
+            conversations::cut_file_links(db, &left).await?;
         }
     }
     let mut reply = json!({"revision": current, "applied": applied, "unchanged": unchanged});
@@ -2153,7 +2181,8 @@ mod tests {
 
     async fn apply_on(replies: Vec<Reply>, ops: Vec<Value>) -> (Mock, HandlerError) {
         let begun = json!({"result": {"id": "123", "status": "running"}});
-        let mut all = vec![Reply::page(begun)];
+        // The collections come first: a database without conversations.
+        let mut all = vec![Reply::page(json!({"result": []})), Reply::page(begun)];
         all.extend(replies);
         let mock = Mock::new(all).await;
         let params = ApplyParams {
@@ -2177,6 +2206,7 @@ mod tests {
             "invalid parameter 'ops': op 3 (gone): the key is not 32 lowercase hex characters. \
              Nothing was applied"
         );
+        mock.event("GET collection").await;
         mock.event("POST transaction/begin").await;
         for read in 0..count {
             let sent = mock.event("POST cursor").await;
@@ -2205,6 +2235,7 @@ mod tests {
                 let text = source.to_string();
                 assert!(text.contains(refusal), "read {read}: {text}");
                 // Nothing was asked after it, and the transaction was given up.
+                mock.event("GET collection").await;
                 mock.event("POST transaction/begin").await;
                 for _ in 0..=read {
                     mock.event("POST cursor").await;

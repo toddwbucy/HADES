@@ -19,7 +19,10 @@ use super::model::ForgetParams;
 use super::names::{Tried, names_left};
 use super::put::paired;
 use super::rules::valid_key;
-use super::{CONTAINS, FILES, FOLDERS, MAX_NAME_BYTES, READING, ROOT_KEY, in_transaction};
+use super::{
+    CONTAINS, FILES, FOLDERS, MAX_NAME_BYTES, READING, ROOT_KEY, database_error, in_transaction,
+};
+use crate::conversations;
 use crate::db::ArangoPool;
 use crate::db::query::{self, FoldLimits};
 use crate::dispatch::HandlerError;
@@ -127,6 +130,9 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
             // The edge is all that knows the old names, so it stays until they are out.
             let out_of_graph = [(one.key.clone(), out_of_graph)];
             if names_left(pool, &out_of_graph, &mut tried).await.is_empty() {
+                if one.why == "gone" {
+                    no_talk_links(pool, &one.key).await?;
+                }
                 let_go(pool, &one.key).await?;
             } else {
                 only_names(pool, &one.key).await?;
@@ -155,6 +161,17 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
         reply["names_left"] = json!(true);
     }
     Ok(reply)
+}
+
+/// Take the links of conversations off a file whose row goes (g16). The parts stay. A
+/// database that is older than conversations has none.
+async fn no_talk_links(pool: &ArangoPool, file: &str) -> Result<(), HandlerError> {
+    match conversations::cut_file_links(pool, &[file]).await {
+        Err(error) if !conversations::has_no_collection(&error) => {
+            Err(database_error(error, "forgetting a file of the home map"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Say on the edge of a file whose reading is out that no text is there. It keeps the ids

@@ -15,6 +15,13 @@ mod put;
 pub use forget::forget;
 pub use put::put;
 
+use serde_json::json;
+
+use crate::db::{ArangoError, ArangoPool};
+use crate::dispatch::HandlerError;
+use crate::home::FILES;
+use crate::home::choose::statement;
+
 /// One row for each conversation.
 pub const CONVERSATIONS: &str = "conversations";
 /// One row for each pull request that a conversation names.
@@ -41,4 +48,47 @@ pub const MAX_LABEL_BYTES: usize = 1_024;
 /// The key of a part's row in `documents`. It holds no path and no title.
 pub fn document_key(conversation: &str, part: &str) -> String {
     format!("cv_{conversation}_{part}")
+}
+
+/// Remove the links from parts to files whose rows leave the map.
+pub(crate) async fn cut_file_links(db: &ArangoPool, files: &[&str]) -> Result<(), ArangoError> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let aql = format!(
+        "FOR k IN @files FOR e IN {PART_FILES} FILTER e._to == CONCAT(\"{FILES}/\", k) \
+           REMOVE e IN {PART_FILES}"
+    );
+    statement(db, &aql, json!({"files": files})).await?;
+    Ok(())
+}
+
+/// Whether an error says that a collection is not there.
+pub(crate) fn has_no_collection(error: &ArangoError) -> bool {
+    matches!(
+        error,
+        ArangoError::Api {
+            error_num: COLLECTION_NOT_FOUND,
+            ..
+        }
+    )
+}
+
+/// ArangoDB's "collection or view not found".
+const COLLECTION_NOT_FOUND: u32 = 1203;
+
+/// A database error of the two operations, which says what a database without the
+/// collections lacks.
+fn database_error(source: ArangoError, doing: &str) -> HandlerError {
+    let context = match source {
+        _ if has_no_collection(&source) => {
+            "this database holds no conversation collections. The schema file \
+             config/schemas/home.yaml creates them, applied on the backend host"
+        }
+        _ => doing,
+    };
+    HandlerError::Query {
+        context: context.into(),
+        source,
+    }
 }
