@@ -17,6 +17,7 @@ use super::error::ArangoError;
 use super::index::{self, IndexInfo, VectorMetric};
 use super::pool::ArangoPool;
 use super::query::{self, ExecutionTarget, FoldLimits};
+use super::search_filter::Matching;
 use super::vector_index::{VECTOR_FIELD, VectorSource, candidates, n_probe, trained_count};
 use crate::config::VectorIndexConfig;
 use crate::embedding_profile::admission;
@@ -316,6 +317,37 @@ async fn scan<G: Send + 'static>(
     let aql = format!("FOR emb IN @@embeddings RETURN {}", row_shape(source));
     let bind = json!({"@embeddings": source.collection});
     fold(pool, &aql, bind, SCAN_LIMITS, source, request, guard).await
+}
+
+/// Rank only the vectors of the rows that a filter matches (g16).
+///
+/// The filter comes first and the ranking after it. The other way round a few best rows
+/// of the whole collection would be filtered down to none. So the index on the vectors,
+/// which picks such rows, is not used, and the bounds of the scan hold.
+pub(crate) async fn rank_matching<G: Send + 'static>(
+    pool: &ArangoPool,
+    source: &VectorSource,
+    request: RankRequest<'_>,
+    matching: &Matching,
+    guard: G,
+) -> Result<Ranked, RankError> {
+    // The keys as one list: with an index on the foreign key each is looked up, and
+    // without one the vectors are read once.
+    let aql = format!(
+        "LET matching = {} FOR emb IN @@embeddings FILTER emb.{} IN matching RETURN {}",
+        matching.keys,
+        source.foreign_key,
+        row_shape(source)
+    );
+    let mut bind = matching.bind.clone();
+    bind.insert("@embeddings".into(), json!(source.collection));
+    let bind = Value::Object(bind);
+    let items = fold(pool, &aql, bind, SCAN_LIMITS, source, &request, guard).await?;
+    Ok(Ranked {
+        items,
+        ranking: "exact",
+        reason: "filter",
+    })
 }
 
 /// Score every row `aql` returns. Each call starts its own [`TopK`], so nothing

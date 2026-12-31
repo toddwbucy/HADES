@@ -2685,6 +2685,7 @@ mod orientation_outcome_tests {
     async fn overview_recent_failure_is_not_absence() {
         for status in [200, 403, 503] {
             let mut replies = (0..3).map(|_| page(json!({"count":0}))).collect::<Vec<_>>();
+            replies.push(page(json!({"indexes":[]})));
             replies.push(if status == 200 {
                 page(json!({}))
             } else {
@@ -2696,9 +2697,13 @@ mod orientation_outcome_tests {
             let mut replies = Vec::new();
             for _ in crate::db::collections::CollectionProfile::all() {
                 if missing {
-                    replies.extend((0..4).map(|_| error(404)));
+                    replies.extend((0..5).map(|_| error(404)));
                 } else {
                     replies.extend((0..3).map(|_| page(json!({"count":0}))));
+                    replies.push(page(json!({"indexes":[
+                        {"id":"c/0","type":"primary","fields":["_key"]},
+                        {"id":"c/1","type":"persistent","fields":["tags[*]"]},
+                        {"id":"c/2","type":"persistent","fields":["kind","tags"]}]})));
                     replies.push(empty_rows());
                 }
             }
@@ -2709,6 +2714,13 @@ mod orientation_outcome_tests {
                 data["profiles"].as_array().unwrap().len(),
                 crate::db::collections::CollectionProfile::all().len()
             );
+            for profile in data["profiles"].as_array().unwrap() {
+                let fields = match missing {
+                    true => json!([]),
+                    false => json!(["kind", "tags"]),
+                };
+                assert_eq!(profile["filter_fields"], fields);
+            }
             assert_eq!(
                 data["totals"],
                 json!({"documents":0,"chunks":0,"embeddings":0})

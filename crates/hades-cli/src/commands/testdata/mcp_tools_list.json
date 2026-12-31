@@ -219,6 +219,77 @@
   {
     "description": "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection. Vectors are ranked through a vector index where the database has one, and by exact scan otherwise. A hit read from a file of the home map carries `home_file`, the row key of that file, and `source_rel`, its place in the home folder now.",
     "inputSchema": {
+      "$defs": {
+        "FilterValue": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scalar"
+            },
+            {
+              "description": "One of these values.",
+              "items": {
+                "$ref": "#/$defs/Scalar"
+              },
+              "type": "array"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Anything else, a row without the field among it.",
+              "properties": {
+                "not": {
+                  "$ref": "#/$defs/Scalar"
+                }
+              },
+              "required": [
+                "not"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "`from` is included and `to` is not.",
+              "properties": {
+                "from": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Scalar"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "to": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Scalar"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            }
+          ],
+          "description": "What one field must be."
+        },
+        "Scalar": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "format": "double",
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "collection": {
@@ -241,6 +312,16 @@
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "filter": {
+          "additionalProperties": {
+            "$ref": "#/$defs/FilterValue"
+          },
+          "description": "Conditions on declared fields of the collection, such as `{\"project\": \"HADES\"}`. A field is declared by an index in the database's schema, and a refusal names the declared ones.",
+          "type": [
+            "object",
             "null"
           ]
         },

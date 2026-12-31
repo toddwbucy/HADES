@@ -50,6 +50,7 @@ use tokio_util::task::TaskTracker;
 
 use hades_core::config::HadesConfig;
 use hades_core::db::ArangoPool;
+use hades_core::db::search_filter::Filter;
 use hades_core::db::vector_rank::Ranking;
 use hades_core::dispatch::{
     DaemonCommand, DaemonResponse, DbCountParams, DbCreateDatabaseParams, DbFigureParams,
@@ -1316,6 +1317,12 @@ struct DbQueryArgs {
                        (`index` or `exact`) and `ranking_reason` says why."
     )]
     ranking: Option<String>,
+    #[schemars(
+        description = "Conditions on declared fields of the collection, such as \
+                       `{\"project\": \"HADES\"}`. A field is declared by an index in the \
+                       database's schema, and a refusal names the declared ones."
+    )]
+    filter: Option<Filter>,
 }
 
 /// `db_query`'s `ranking` argument.
@@ -2389,6 +2396,7 @@ impl HadesMcpServer {
                 structural: a.structural.unwrap_or(false),
                 figure_limit: a.figure_limit,
                 ranking,
+                filter: a.filter,
             },
         )
         .await

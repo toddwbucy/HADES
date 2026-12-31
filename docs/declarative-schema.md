@@ -645,7 +645,10 @@ $ hades --db my_project_db schema export > my-project/snapshot.yaml
 
 ## Lookup indexes (`lookup_fields`)
 
-A collection may declare fields for Agent-tier `db.lookup` / MCP `db_lookup`:
+A collection may declare fields for Agent-tier `db.lookup` / MCP `db_lookup`. The same
+declaration makes a field of `documents` or `codebase_files` usable in the `filter` of
+`db.query`. A new field needs a line here and `hades schema apply`, and no new code. A
+field that holds a list is declared as `tags[*]`: the index then holds each value.
 
 ```yaml
 collections:

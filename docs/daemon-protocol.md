@@ -287,6 +287,9 @@ Metadata-first context orientation for a database.
 |--------------|----------|---------|----------------------------|
 | `collection` | `string` | null    | Focus on specific collection |
 
+Without `collection`, each profile in the reply has `filter_fields`: the declared fields
+that `filter` of `db.query` accepts for that profile.
+
 ### `status` (Internal)
 
 System status — ArangoDB, embedder, sync, config.
@@ -321,13 +324,35 @@ default where the database supports it).
 | `structural` | `bool`   | false   | Include structural embeddings     |
 | `figure_limit` | `int`  | 3       | Figures to list beside the passages, `0` to `10`. `0` turns the list off. Above 10 returns `INVALID_PARAMS` |
 | `ranking`    | `string` | `"auto"` | How the stored vectors are ranked (s32). `auto` goes through the collection's vector index where one is ready, and reads every stored vector otherwise. `exact` reads every stored vector, and is refused above 100,000. No other value is accepted, and none forces the index |
+| `filter`     | `object` | null    | Conditions on declared fields. See below |
+
+`filter` limits the search to the documents whose fields match (g16). The fields are those
+of the profile's metadata collection: `documents`, or `codebase_files` for `codebase`. A
+field is declared by a persistent index that begins with it, which `lookup_fields` in a
+schema file makes. An undeclared field returns `INVALID_PARAMS`, and the message names the
+declared ones. `orient` lists them too.
+
+| Form of a condition | Matches |
+|---------------------|---------|
+| `"project": "HADES"` | this value: a text, a number or a boolean |
+| `"project": ["HADES", "WeaverTools"]` | one of these values, 50 at most |
+| `"speaker": {"not": "helper"}` | any other value, and documents without the field |
+| `"started_at": {"from": "2026-12-01", "to": "2027-01-01"}` | `from` is included and `to` is not. One of the two is enough |
+
+A search takes up to 8 conditions, and all must hold. A document without the field
+matches only `not`. A field declared as `tags[*]` holds a list. It matches when the list
+holds the value, and it takes no `from` or `to`. The figures follow the filter too.
+
+The filter comes first and the ranking after it. The matching vectors are always ranked by
+the scan, with `ranking_reason` `filter`, and the limit of 100,000 vectors counts only
+those. The reply repeats the conditions in `filter`. A managed database refuses a filter.
 
 The response names how the vectors were ranked (s32):
 
 | Field                    | Type     | Description |
 |--------------------------|----------|-------------|
 | `ranking`                | `string` | `index` or `exact`: which ranked the passages |
-| `ranking_reason`         | `string` | Why. `index_ready` with `index`. With `exact`, one of `requested`, `managed_database`, `no_index`, `index_mismatch`, `index_not_ready`, `index_failed`, `index_short` |
+| `ranking_reason`         | `string` | Why. `index_ready` with `index`. With `exact`, one of `requested`, `filter`, `managed_database`, `no_index`, `index_mismatch`, `index_not_ready`, `index_failed`, `index_short` |
 | `figures_ranking`        | `string` | The same for the figures. Present only when `figures_state` is `ok` |
 | `figures_ranking_reason` | `string` | Why, with the same values. Present only when `figures_state` is `ok` |
 
@@ -523,7 +548,8 @@ Before opening a query cursor, the handler reads indexes and requires a persiste
 index whose **first** field equals `field`. A later field of a compound index,
 primary index, or stored-value projection does not qualify. Refusal names the
 collection and available persistent leading fields; a missing collection is
-`NOT_FOUND`. Fields use dot-separated nested attribute paths.
+`NOT_FOUND`. Fields use dot-separated nested attribute paths. A field that is declared as
+`tags[*]` holds a list. It is named `tags` here, and matches when the list holds the value.
 
 The query binds the equality value and field path and forces the selected index
 names with `forceIndexHint: true`. If an index disappears or cannot answer the

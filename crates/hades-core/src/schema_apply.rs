@@ -329,7 +329,10 @@ pub fn validate(file: &SchemaFile) -> Result<(), ApplyError> {
     for c in &file.collections {
         let mut seen = HashSet::new();
         for field in &c.lookup_fields {
-            if field
+            // `tags[*]` declares a field that holds a list: the index holds each value of
+            // it. No other form of an array index is taken (g16).
+            let name = field.strip_suffix("[*]").unwrap_or(field);
+            if name
                 .split('.')
                 .any(|part| part.is_empty() || part.contains(['[', ']']))
                 || !seen.insert(field)
@@ -846,6 +849,28 @@ async fn check_not_in_use(pool: &ArangoPool, file: &SchemaFile) -> Result<(), Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// g16: a field that holds a list is declared as `tags[*]`, and in no other form.
+    #[test]
+    fn one_form_of_an_array_index_can_be_declared() {
+        let errors = |field: &str| {
+            let file = format!(
+                "collections:\n  - {{name: c, type: document, lookup_fields: ['{field}']}}\n"
+            );
+            validate(&parse(&file).unwrap()).is_err()
+        };
+        assert!(!errors("tags[*]") && !errors("meta.tags[*]") && !errors("kind"));
+        for wrong in [
+            "[*]",
+            "tags[0]",
+            "tags[*].name",
+            "tags[*][*]",
+            "tags[",
+            "a.[*]",
+        ] {
+            assert!(errors(wrong), "{wrong}");
+        }
+    }
 
     /// s37: a collection named in a schema file is checked before the import.
     #[tokio::test]
