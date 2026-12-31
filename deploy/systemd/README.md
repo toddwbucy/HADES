@@ -40,6 +40,9 @@ that this unit exists, runs `hades-extractor` and sets no
 `HADES_EXTRACTOR_FALLBACK`; it does not install or start it, because the build
 takes minutes and the model fetch is 2.1 GB.
 
+The extractor reads any path a request names that its account can read, so
+membership of its socket's group (`hades` for the system unit) is full trust.
+
 ```bash
 cargo build --release --locked -p hades-extractor
 install -d ~/.local/bin
