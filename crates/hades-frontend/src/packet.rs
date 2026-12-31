@@ -60,6 +60,10 @@ const MAX_PLAIN_CHARS: usize = 254;
 /// and files, so only the id is written. g11 owns the line that names a folder.
 const HOME_COLLECTIONS: [&str; 3] = ["home_folders", "home_files", "home_choices"];
 
+/// Written where the name of a conversation or of a part of one would stand.
+/// Its title can hold anything that was said in it, so it is never sent.
+const CONVERSATION_WORD: &str = "conversation";
+
 /// Write what is open as two or three lines, each ended by one `\n`.
 pub fn packet(database: &str, view: &OpenView, at: DateTime<Utc>) -> Packet {
     let at = at.to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -113,15 +117,38 @@ fn id_and_name(thing: &Named) -> Option<String> {
     if !(collection_ok && key_ok) {
         return None;
     }
-    let name = thing
-        .name
-        .as_deref()
-        .filter(|_| !HOME_COLLECTIONS.contains(&collection))
-        .and_then(own_name);
+    let name = if is_conversation(collection, key) {
+        Some(CONVERSATION_WORD.to_owned())
+    } else {
+        thing
+            .name
+            .as_deref()
+            .filter(|_| !HOME_COLLECTIONS.contains(&collection))
+            .and_then(own_name)
+    };
     Some(match name {
         Some(name) => format!("{} {}", thing.id, quoted(&name)),
         None => thing.id.clone(),
     })
+}
+
+/// Whether the id is a conversation or a part of one (g16). The backend keys a
+/// part's rows `cv_<key of the conversation>_<part>`, and that key is 32
+/// lowercase hexadecimal characters. A document of the person's own that merely
+/// starts with `cv_` is not one.
+fn is_conversation(collection: &str, key: &str) -> bool {
+    if collection == "conversations" {
+        return true;
+    }
+    matches!(collection, "documents" | "chunks" | "embeddings")
+        && key
+            .strip_prefix("cv_")
+            .and_then(|rest| rest.split_at_checked(32))
+            .is_some_and(|(talk, part)| {
+                talk.bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                    && part.starts_with('_')
+            })
 }
 
 fn is_plain(byte: u8) -> bool {
@@ -312,6 +339,35 @@ mod tests {
                 Some("graph: papers, node documents/a1"),
             ),
         ]
+    }
+
+    /// A conversation's title, and the title of a part of one, are what was said
+    /// in it. The person's graph holds them; the model's provider gets the id
+    /// and the word.
+    #[test]
+    fn a_conversation_is_named_by_the_word_and_not_by_its_title() {
+        const KEY: &str = "5d41402abc4b2a76b9719d911017c592";
+        let title = Some("Why the reader keeps a map");
+        let ids = [
+            format!("conversations/{KEY}"),
+            format!("documents/cv_{KEY}_t0001"),
+            format!("chunks/cv_{KEY}_h0002_chunk_0"),
+            format!("embeddings/cv_{KEY}_t0001_chunk_0_emb"),
+        ];
+        for id in &ids {
+            for name in [title, None] {
+                let line = third_line(&view(Some("g"), named(id, name), None));
+                assert_eq!(
+                    line.unwrap(),
+                    format!("graph: g, node {id} \"conversation\"")
+                );
+            }
+        }
+        // A document of the person's own that only starts like one keeps its name.
+        for id in ["documents/cv_alice", "documents/cv_2024_t0001"] {
+            let line = third_line(&view(Some("g"), named(id, Some("My CV")), None));
+            assert_eq!(line.unwrap(), format!("graph: g, node {id} \"My CV\""));
+        }
     }
 
     #[test]
