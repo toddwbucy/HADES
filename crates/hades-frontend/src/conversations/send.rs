@@ -15,23 +15,28 @@ use serde_json::{Value, json};
 
 use super::clean::{Cleaner, Finds};
 use super::parts::{Part, conversation_key, parts_of};
-use super::record::{Session, open_session, read_session};
+use super::record::{Message, Session, open_session, read_session};
 use super::state::{Known, KnownPart, State, StateFile};
 use crate::map::settings::Settings;
 use crate::map::wire::{ROOT_KEY, RowKind, Stored};
 use crate::mcp_client::{McpClient, TRANSPORT, ToolError};
 
 /// The waits before each new try of a call that met a busy backend.
-const BUSY_WAITS: [Duration; 4] = [
+const BUSY_WAITS: [Duration; 5] = [
+    Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(5),
     Duration::from_secs(10),
     Duration::from_secs(20),
 ];
 
-/// How many calls may fail in a row before the run stops. A cause that lies in one part
-/// does not come so often.
-const MAX_FAILED: u32 = 5;
+/// How many parts of one conversation may fail in a row before the run goes on to the
+/// next one. The next run tries them again.
+const MAX_FAILED_PARTS: u32 = 3;
+
+/// How many conversations may fail in a row before the run stops. A cause that lies in
+/// one part does not come so often.
+const MAX_FAILED_TALKS: u32 = 5;
 
 /// The most parts that one call names.
 const NAMED_PARTS: usize = 1_000;
@@ -321,7 +326,7 @@ pub(crate) fn build<'a>(
     let talks = open.iter().map(|(key, session)| {
         let known = state.conversations.get(key);
         let owned = |uuid: &str| owners.get(uuid).is_some_and(|owner| owner != key);
-        let key_of = |path: &Path| files.key_of(path, known);
+        let key_of = |message: &Message, path: &Path| files.key_of(message, path, known);
         (*session, parts_of(session, &owned, clean, &key_of))
     });
     let talks = talks.collect();
@@ -359,15 +364,24 @@ impl MapFiles {
         files
     }
 
-    /// The key of the file at this place. One that this conversation linked to before
-    /// keeps its key, also when it was renamed since, as long as the map holds it.
-    fn key_of(&self, path: &Path, known: Option<&Known>) -> Option<String> {
-        let before = path
-            .to_str()
-            .and_then(|path| known.and_then(|known| known.files.get(path)));
-        if let Some(key) = before.filter(|key| self.keys.contains(*key)) {
-            return Some(key.clone());
+    /// The key of the file that a message names. A message that is in the database keeps
+    /// the file it was linked to, also when that was renamed since, as long as the map
+    /// holds it. Another one takes the file that is at the place now.
+    fn key_of(&self, message: &Message, path: &Path, known: Option<&Known>) -> Option<String> {
+        let before = || {
+            let files = known?.files.get(path.to_str()?)?;
+            let (_, key) = files.range(..=message.at.clone()).next_back()?;
+            self.keys.contains(key).then(|| key.clone())
+        };
+        if known.is_some_and(|known| known.uuids.contains(&message.uuid)) {
+            before().or_else(|| self.at(path))
+        } else {
+            self.at(path).or_else(before)
         }
+    }
+
+    /// The key of the file at this place.
+    fn at(&self, path: &Path) -> Option<String> {
         let below = self
             .roots
             .iter()
@@ -401,6 +415,8 @@ fn ended(error: ToolError) -> Ended {
         | "MCP_NO_AUTHORITY"
         | "MCP_SHUTTING_DOWN"
         | "PROXY_REFUSED"
+        // Also after the waits.
+        | "DATABASE_UNAVAILABLE"
         // The collections are not there.
         | "NOT_FOUND" => Ended::Run(error),
         _ => Ended::Failed(error),
@@ -409,7 +425,7 @@ fn ended(error: ToolError) -> Ended {
 
 /// One call, tried again as long as the backend is busy. Both calls can be made twice.
 async fn patiently(call: impl AsyncFn() -> Result<Value, ToolError>) -> Result<Value, Ended> {
-    // `CONFLICT`: another call wrote the same rows.
+    // `CONFLICT`: another call held a lock or wrote the same rows.
     let busy = |error: &ToolError| {
         matches!(
             error.code.as_str(),
@@ -423,6 +439,19 @@ async fn patiently(call: impl AsyncFn() -> Result<Value, ToolError>) -> Result<V
         }
     }
     call().await.map_err(ended)
+}
+
+/// One call that changes nothing. It is quick, so no answer twice means that there is no
+/// connection.
+async fn question(call: impl AsyncFn() -> Result<Value, ToolError>) -> Result<Value, Ended> {
+    let is_lost = |why: &Ended| matches!(why, Ended::Failed(error) if error.code == TRANSPORT);
+    match patiently(&call).await {
+        Err(why) if is_lost(&why) => patiently(&call).await.map_err(|why| match why {
+            Ended::Failed(error) if error.code == TRANSPORT => Ended::Run(error),
+            other => other,
+        }),
+        done => done,
+    }
 }
 
 /// One run on its way.
@@ -601,13 +630,26 @@ impl<B: TalkBackend> Run<'_, B> {
             .is_some_and(|known| known.sha256 == part.sha256)
     }
 
-    /// Everything that must go, before anything is sent.
+    /// Tell of a failed call and go on, or end the run when every other call would fail
+    /// too.
+    fn failed(&mut self, why: Ended, name: &str) -> anyhow::Result<()> {
+        self.summary.failed += 1;
+        match why {
+            Ended::Run(error) => Err(error.into()),
+            Ended::Failed(error) => {
+                (self.tell)(&format!("Failed: {name}: {error}"));
+                Ok(())
+            }
+        }
+    }
+
+    /// Everything that must go, before anything is sent. A removal that fails keeps no
+    /// other from its turn, however many they are.
     async fn take_out(
         &mut self,
         built: &Built<'_>,
         mut removals: BTreeMap<String, Option<BTreeSet<String>>>,
     ) -> anyhow::Result<()> {
-        let mut fails = Fails::default();
         let mut whole = true;
         // This file is new, or it was lost. Then the database can hold what is not known
         // here: a conversation that became private, or more parts than there are now.
@@ -618,17 +660,14 @@ impl<B: TalkBackend> Run<'_, B> {
             let names = built.names();
             for (session, _) in &built.talks {
                 let key = conversation_key(&session.id);
-                let question = json!({"conversation": key, "dry_run": true});
-                let ask = async || self.backend.forget(question.clone()).await;
-                let held = match patiently(ask).await {
+                let held = match self.held(&key).await {
                     Ok(reply) => reply,
                     Err(why) => {
-                        fails.one(why, &session.id, self.tell, self.summary)?;
+                        self.failed(why, &session.id)?;
                         whole = false;
                         continue;
                     }
                 };
-                fails.0 = 0;
                 let held = held["keys"].as_array().into_iter().flatten();
                 let old: BTreeSet<String> = held
                     .filter_map(Value::as_str)
@@ -657,18 +696,16 @@ impl<B: TalkBackend> Run<'_, B> {
                 }
             };
             for call in calls {
-                let make = async || self.backend.forget(call.clone()).await;
-                let reply = match patiently(make).await {
+                let reply = match self.remove(&key, &call).await {
                     Ok(reply) => reply,
                     Err(why) => {
                         let known = self.state.conversations.get(&key);
                         let id = known.map_or(&key, |known| &known.session).clone();
-                        fails.one(why, &id, self.tell, self.summary)?;
+                        self.failed(why, &id)?;
                         whole = false;
                         continue;
                     }
                 };
-                fails.0 = 0;
                 self.summary.removed_parts += reply["parts"].as_u64().unwrap_or(0);
                 self.summary.links_to_removed += links_in(&reply);
                 if let Some(known) = self.state.conversations.get_mut(&key) {
@@ -694,10 +731,39 @@ impl<B: TalkBackend> Run<'_, B> {
         Ok(())
     }
 
+    /// What the database holds of this conversation.
+    async fn held(&self, key: &str) -> Result<Value, Ended> {
+        let call = json!({"conversation": key, "dry_run": true});
+        question(async || self.backend.forget(call.clone()).await).await
+    }
+
+    async fn remove(&self, key: &str, call: &Value) -> Result<Value, Ended> {
+        match patiently(async || self.backend.forget(call.clone()).await).await {
+            // Only this one takes too long, or there is no connection.
+            Err(Ended::Failed(error)) if error.code == TRANSPORT => {
+                self.held(key).await?;
+                Err(Ended::Failed(error))
+            }
+            done => done,
+        }
+    }
+
     async fn send(&mut self, built: &Built<'_>, files: &MapFiles) -> anyhow::Result<()> {
-        let mut fails = Fails::default();
+        // What failed in a run before comes last, so that it holds up nothing else.
+        let failed_before = |part: &Part| {
+            let known = self.state.conversations.get(&part.conversation);
+            let known = known.and_then(|known| known.parts.get(&part.part));
+            known.is_some_and(|known| known.failed)
+        };
+        let mut talks = Vec::new();
         for (session, parts) in &built.talks {
-            let new: Vec<&Part> = parts.iter().filter(|part| !self.is_known(part)).collect();
+            let mut new: Vec<&Part> = parts.iter().filter(|part| !self.is_known(part)).collect();
+            new.sort_by_key(|part| failed_before(part));
+            talks.push((session, parts, new));
+        }
+        talks.sort_by_key(|(_, _, new)| new.first().is_some_and(|part| failed_before(part)));
+        let mut failed_talks = 0;
+        for (session, parts, new) in talks {
             self.summary.unchanged_parts += (parts.len() - new.len()) as u64;
             let Some(first) = new.first() else {
                 continue;
@@ -723,25 +789,66 @@ impl<B: TalkBackend> Run<'_, B> {
                 .flat_map(|part| part.body["files"].as_array().into_iter().flatten())
                 .filter_map(|file| file["key"].as_str())
                 .collect();
-            for path in session.messages.iter().flat_map(|message| &message.files) {
-                if let Some(at) = files.key_of(Path::new(&path.path), Some(&before))
-                    && linked.contains(at.as_str())
-                {
-                    known.files.insert(path.path.clone(), at);
+            // The file of each message, by time, so that one that took the place of
+            // another has the messages after it.
+            let mut named: BTreeMap<&String, BTreeMap<&String, String>> = BTreeMap::new();
+            for message in &session.messages {
+                for file in &message.files {
+                    let Some(key) = files.key_of(message, Path::new(&file.path), Some(&before))
+                    else {
+                        continue;
+                    };
+                    let held = before.files.get(&file.path);
+                    if linked.contains(key.as_str())
+                        || held.is_some_and(|held| held.values().any(|held| *held == key))
+                    {
+                        named
+                            .entry(&file.path)
+                            .or_default()
+                            .insert(&message.at, key);
+                    }
                 }
+            }
+            for (path, keys) in named {
+                let mut changes: BTreeMap<String, String> = BTreeMap::new();
+                for (at, key) in keys {
+                    if changes.values().next_back() != Some(&key) {
+                        changes.insert(at.clone(), key);
+                    }
+                }
+                known.files.insert(path.clone(), changes);
             }
             self.save()?;
             let mut sent = 0;
+            let mut went_through = false;
+            let mut failed_parts = 0;
             for part in new {
                 let stored = match self.one(part).await? {
                     Ok(stored) => stored,
                     Err(why) => {
                         let name = format!("{} {}", session.id, part.part);
-                        fails.one(why, &name, self.tell, self.summary)?;
-                        continue;
+                        // The cause lies elsewhere when this ends the run.
+                        self.failed(why, &name)?;
+                        let known = self.state.conversations.get_mut(key);
+                        if let Some(held) = known.and_then(|known| known.parts.get_mut(&part.part))
+                        {
+                            held.failed = true;
+                        }
+                        self.save()?;
+                        failed_parts += 1;
+                        if failed_parts < MAX_FAILED_PARTS {
+                            continue;
+                        }
+                        (self.tell)(&format!(
+                            "{}: {MAX_FAILED_PARTS} parts failed in a row, so the run went on \
+                             to the next conversation",
+                            session.id
+                        ));
+                        break;
                     }
                 };
-                fails.0 = 0;
+                failed_parts = 0;
+                went_through = true;
                 if stored {
                     sent += 1;
                     self.summary.sent.parts += 1;
@@ -755,11 +862,17 @@ impl<B: TalkBackend> Run<'_, B> {
                 let now = KnownPart {
                     sha256: part.sha256.clone(),
                     folders: part.folders.clone(),
+                    failed: false,
                 };
                 known.parts.insert(part.part.clone(), now);
                 self.save()?;
             }
             self.summary.sent.conversations += u64::from(sent > 0);
+            failed_talks = if went_through { 0 } else { failed_talks + 1 };
+            anyhow::ensure!(
+                failed_talks < MAX_FAILED_TALKS,
+                "{MAX_FAILED_TALKS} conversations failed in a row, so the run stopped"
+            );
         }
         Ok(())
     }
@@ -773,20 +886,20 @@ impl<B: TalkBackend> Run<'_, B> {
             "the settings file changed while the run went on. Nothing more was sent, and the \
              next run goes by the new settings"
         );
-        let question = json!({
+        let asked = json!({
             "conversation": part.conversation, "part": part.part, "sha256": part.sha256,
         });
-        let ask = async || self.backend.put(question.clone()).await;
+        let ask = async || self.backend.put(asked.clone()).await;
         let known = self.state.conversations.get(&part.conversation);
         let known = known.and_then(|known| known.parts.get(&part.part));
         if known.is_none_or(|known| known.sha256.is_empty()) {
-            match patiently(ask).await {
+            match question(&ask).await {
                 Ok(reply) if reply["held"] == true => return Ok(Ok(false)),
                 Ok(_) => {}
                 Err(why) => return Ok(Err(why)),
             }
         }
-        let mut whole = question.clone();
+        let mut whole = asked.clone();
         whole["body"] = part.body.clone();
         let put = async || self.backend.put(whole.clone()).await;
         Ok(match patiently(put).await {
@@ -798,9 +911,9 @@ impl<B: TalkBackend> Run<'_, B> {
             })),
             // No answer: the part can be stored all the same, or only this one takes too
             // long, or the way is cut.
-            Err(Ended::Failed(error)) if error.code == TRANSPORT => match patiently(ask).await {
+            Err(Ended::Failed(error)) if error.code == TRANSPORT => match question(&ask).await {
                 Ok(reply) if reply["held"] == true => Ok(true),
-                Err(Ended::Failed(lost)) if lost.code == TRANSPORT => Err(Ended::Run(lost)),
+                Err(Ended::Run(lost)) => Err(Ended::Run(lost)),
                 _ => Err(Ended::Failed(error)),
             },
             Err(why) => Err(why),
@@ -832,34 +945,6 @@ impl Built<'_> {
             names.insert(conversation_key(&session.id), of);
         }
         names
-    }
-}
-
-/// The calls that failed one after another.
-#[derive(Default)]
-struct Fails(u32);
-
-impl Fails {
-    /// Tell of a failed call and go on, or end the run.
-    fn one(
-        &mut self,
-        why: Ended,
-        name: &str,
-        tell: &dyn Fn(&str),
-        summary: &mut Summary,
-    ) -> anyhow::Result<()> {
-        summary.failed += 1;
-        let error = match why {
-            Ended::Run(error) => return Err(error.into()),
-            Ended::Failed(error) => error,
-        };
-        tell(&format!("Failed: {name}: {error}"));
-        self.0 += 1;
-        anyhow::ensure!(
-            self.0 < MAX_FAILED,
-            "{MAX_FAILED} calls failed one after another, so the run stopped"
-        );
-        Ok(())
     }
 }
 
@@ -1710,21 +1795,254 @@ mod tests {
         assert_eq!(home.run().await.sent.parts, 1);
     }
 
+    /// The id of a conversation of this number.
+    fn numbered(n: u32) -> String {
+        format!("4444444{n}-4444-4444-8444-444444444444")
+    }
+
+    /// Six full parts that fail the same way on every run.
     #[tokio::test(start_paused = true)]
-    async fn many_failures_in_a_row_stop_the_run() {
+    async fn parts_that_always_fail_do_not_hold_up_a_newer_conversation() {
         let home = Home::new();
-        long_talk(&home, ONE);
-        long_talk(&home, TWO);
-        home.session(THREE, &[(30, "user", "demo", "Other")]);
-        for n in 0..6_u32 {
-            let id = format!("4444444{n}-4444-4444-8444-444444444444");
-            home.session(&id, &[(40 + n, "user", "demo", "Other")]);
+        let long = "word ".repeat(LONG / 5);
+        let said: Vec<(u32, &str, &str, &str)> = (0..6)
+            .flat_map(|n| {
+                [
+                    (2 * n, "user", "demo", "And now?"),
+                    (2 * n + 1, "assistant", "demo", &*long),
+                ]
+            })
+            .collect();
+        home.session(ONE, &said);
+        home.session(TWO, &[(50, "user", "demo", "Other")]);
+        let bad = conversation_key(ONE);
+        home.backend.fails(move |_, call| {
+            (call["conversation"] == *bad && call["body"].is_object())
+                .then(|| error("SERVICE_ERROR"))
+        });
+        let (told, summary, lines) = home.run_as(Asked::default(), Settings::default()).await;
+        assert!(told.is_err());
+        assert_eq!(summary.failed, u64::from(MAX_FAILED_PARTS));
+        assert!(
+            lines.contains(&format!("{ONE}: {MAX_FAILED_PARTS} parts")),
+            "{lines}"
+        );
+        assert_eq!(home.backend.parts(TWO), 1);
+        // The next run begins with the parts that had no turn.
+        let of_bad = |calls: Vec<String>| calls.into_iter().filter(|call| call.starts_with('+'));
+        assert_eq!(
+            of_bad(home.backend.told()).collect::<Vec<_>>(),
+            ["+t0001", "+t0002", "+t0003", "+t0001"]
+        );
+        let (told, ..) = home.run_as(Asked::default(), Settings::default()).await;
+        assert!(told.is_err());
+        assert_eq!(
+            of_bad(home.backend.told()).collect::<Vec<_>>(),
+            ["+t0004", "+t0005", "+t0006"]
+        );
+        home.session(THREE, &[(51, "user", "demo", "New")]);
+        let (told, ..) = home.run_as(Asked::default(), Settings::default()).await;
+        assert!(told.is_err());
+        assert_eq!(home.backend.parts(THREE), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn several_conversations_that_fail_in_a_row_stop_the_run() {
+        let home = Home::new();
+        for n in 0..MAX_FAILED_TALKS + 2 {
+            home.session(&numbered(n), &[(n, "user", "demo", "Other")]);
         }
         home.backend
             .fails(|tool, _| (tool == "put").then(|| error("SERVICE_ERROR")));
         let (told, summary, _) = home.run_as(Asked::default(), Settings::default()).await;
-        assert!(told.unwrap_err().to_string().contains("one after another"));
-        assert_eq!(summary.failed, u64::from(MAX_FAILED));
+        assert!(told.unwrap_err().to_string().contains("in a row"));
+        assert_eq!(summary.failed, u64::from(MAX_FAILED_TALKS));
+        // When only the first ones go on to fail, the next run has the others before them.
+        let bad: Vec<String> = (0..MAX_FAILED_TALKS)
+            .map(|n| conversation_key(&numbered(n)))
+            .collect();
+        home.backend.fails(move |tool, call| {
+            (tool == "put" && bad.iter().any(|key| call["conversation"] == **key))
+                .then(|| error("SERVICE_ERROR"))
+        });
+        let (told, summary, _) = home.run_as(Asked::default(), Settings::default()).await;
+        assert!(told.is_err());
+        assert_eq!(summary.sent.conversations, 2);
+    }
+
+    /// Also a part that was stored before and changed since is behind the others then.
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_part_that_failed_comes_last() {
+        let home = Home::new();
+        home.session(ONE, &[(1, "user", "demo", "Hello")]);
+        home.run().await;
+        home.session(
+            ONE,
+            &[(1, "user", "demo", "Hello"), (2, "user", "demo", "More")],
+        );
+        home.backend
+            .fails(|_, call| call["body"].is_object().then(|| error("SERVICE_ERROR")));
+        let (told, ..) = home.run_as(Asked::default(), Settings::default()).await;
+        assert!(told.is_err());
+        *home.backend.on.borrow_mut() = None;
+        home.session(TWO, &[(9, "user", "demo", "Other")]);
+        home.backend.told();
+        home.run().await;
+        let calls = home.backend.calls.borrow();
+        assert_eq!(calls[0].1["conversation"], conversation_key(TWO));
+        assert_eq!(
+            calls.last().unwrap().1["conversation"],
+            conversation_key(ONE)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_removal_is_tried_and_new_talks_are_sent() {
+        let mut home = Home::new();
+        for n in 0..9 {
+            home.session(&numbered(n), &[(n, "user", "Diary", "Dear diary")]);
+        }
+        home.run().await;
+        home.make_private("Diary");
+        home.session(ONE, &[(30, "user", "demo", "Other")]);
+        home.backend.told();
+        // The last one that is asked for is the only one that goes.
+        let mut left = 8;
+        home.backend.fails(move |tool, call| {
+            let fails = tool == "forget" && call["dry_run"] == false && left > 0;
+            left -= i32::from(fails);
+            fails.then(|| error("SERVICE_ERROR"))
+        });
+        let now = settings_of(&serde_yaml_of(&home.settings));
+        let (told, summary, _) = home.run_as(Asked::default(), now).await;
+        assert!(told.unwrap_err().to_string().contains("8 calls failed"));
+        assert_eq!((summary.removed_parts, summary.sent.parts), (1, 1));
+        *home.backend.on.borrow_mut() = None;
+        assert_eq!(home.run().await.removed_parts, 8);
+    }
+
+    /// What every other call would meet too.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_ends_when_the_database_or_the_connection_is_away() {
+        for (code, tool, calls) in [
+            ("DATABASE_UNAVAILABLE", "put", BUSY_WAITS.len() + 1),
+            ("DATABASE_UNAVAILABLE", "forget", BUSY_WAITS.len() + 1),
+            ("ACCESS_DENIED", "put", 1),
+            (TRANSPORT, "put", 2),
+            (TRANSPORT, "forget", 3),
+        ] {
+            let mut home = Home::new();
+            for n in 0..3 {
+                home.session(&numbered(n), &[(n, "user", "Diary", "Hello")]);
+            }
+            if tool == "forget" {
+                home.run().await;
+                home.make_private("Diary");
+            } else {
+                home.session(ONE, &[(8, "user", "demo", "Hello")]);
+            }
+            home.backend.told();
+            home.backend
+                .fails(move |called, _| (called == tool).then(|| error(code)));
+            let now = settings_of(&serde_yaml_of(&home.settings));
+            let (told, ..) = home.run_as(Asked::default(), now).await;
+            assert!(
+                told.unwrap_err().to_string().contains(code),
+                "{code} {tool}"
+            );
+            let sign = |call: &&(&str, Value)| call.0 == tool;
+            assert_eq!(
+                home.backend.calls.borrow().iter().filter(sign).count(),
+                calls
+            );
+        }
+    }
+
+    /// The server answers so when another call held a lock or wrote the same rows.
+    #[tokio::test(start_paused = true)]
+    async fn a_conflict_is_tried_again_after_a_short_wait() {
+        let mut home = Home::new();
+        home.session(ONE, &[(1, "user", "Diary", "Hello")]);
+        let once = |tool: &'static str| {
+            let mut left = 1;
+            move |called: &str, call: &Value| {
+                let writes = call["body"].is_object() || call["dry_run"] == false;
+                let fails = called == tool && writes && left > 0;
+                left -= i32::from(fails);
+                fails.then(|| error("CONFLICT"))
+            }
+        };
+        let start = tokio::time::Instant::now();
+        home.backend.fails(once("put"));
+        assert_eq!(home.run().await.sent.parts, 1);
+        home.make_private("Diary");
+        home.backend.fails(once("forget"));
+        assert_eq!(home.run().await.removed_parts, 1);
+        assert_eq!(start.elapsed().as_secs(), 2);
+        // One that does not end is a failure of this call alone.
+        home.session(TWO, &[(2, "user", "demo", "a")]);
+        home.session(THREE, &[(3, "user", "demo", "b")]);
+        let bad = conversation_key(TWO);
+        home.backend
+            .fails(move |_, call| (call["conversation"] == *bad).then(|| error("CONFLICT")));
+        let now = settings_of(&serde_yaml_of(&home.settings));
+        let (told, summary, _) = home.run_as(Asked::default(), now).await;
+        assert!(told.is_err());
+        assert_eq!((summary.failed, summary.sent.parts), (1, 1));
+    }
+
+    /// `todo.md` is renamed and a new `todo.md` is made: what was said before belongs to
+    /// the old file, and what is said now to the new one, also in one part.
+    #[tokio::test]
+    async fn a_new_file_at_an_old_place_gets_the_new_links() {
+        for (length, parts) in [(LONG, 2), (10, 1)] {
+            let home = Home::new();
+            home.row("k1", "root", "todo.md", "file");
+            let path = format!("sessions/p/{ONE}.jsonl");
+            let old = home.line(1, "user", "demo", "First", None)
+                + &home.line(
+                    2,
+                    "assistant",
+                    "demo",
+                    &"word ".repeat(length / 5),
+                    Some("todo.md"),
+                );
+            write(home.root(), &path, &old);
+            home.run().await;
+            home.backend.rows.borrow_mut()[0].name = "old.md".into();
+            home.row("k2", "root", "todo.md", "file");
+            home.backend.told();
+            // A part that was sent keeps its link.
+            home.run().await;
+            assert!(home.backend.told().is_empty());
+
+            let new = home.line(3, "user", "demo", "Second", None)
+                + &home.line(4, "assistant", "demo", "Changed", Some("todo.md"));
+            write(home.root(), &path, &(old + &new));
+            home.run().await;
+            let sent = home.backend.told();
+            assert!(
+                sent.iter()
+                    .all(|call| call.ends_with(&format!("t000{parts}"))),
+                "{sent:?}"
+            );
+            let held: Vec<Vec<String>> = (home.backend.held.borrow().values())
+                .map(|body| {
+                    let files = body["files"].as_array().unwrap().iter();
+                    files
+                        .map(|file| file["key"].as_str().unwrap().to_owned())
+                        .collect()
+                })
+                .collect();
+            let whole = if parts == 2 {
+                json!([["k1"], ["k2"]])
+            } else {
+                json!([["k1", "k2"]])
+            };
+            assert_eq!(json!(held), whole);
+            home.run().await;
+            assert!(home.backend.told().is_empty());
+        }
     }
 
     #[tokio::test(start_paused = true)]

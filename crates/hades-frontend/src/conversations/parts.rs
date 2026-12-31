@@ -99,7 +99,7 @@ pub(crate) fn parts_of(
     session: &Session,
     owned: &dyn Fn(&str) -> bool,
     clean: &Cleaner,
-    key_of: &dyn Fn(&Path) -> Option<String>,
+    key_of: &dyn Fn(&Message, &Path) -> Option<String>,
 ) -> Vec<Part> {
     let mut talk: Vec<Open> = Vec::new();
     let mut reports: Vec<Open> = Vec::new();
@@ -205,7 +205,7 @@ fn close(
     open: Open,
     about: About,
     clean: &Cleaner,
-    key_of: &dyn Fn(&Path) -> Option<String>,
+    key_of: &dyn Fn(&Message, &Path) -> Option<String>,
 ) -> Part {
     let mut finds = open.finds;
     let mut label = |text: &str| {
@@ -232,7 +232,10 @@ fn close(
         uuids.push(message.uuid.clone());
         for file in &message.files {
             let path = Path::new(&file.path);
-            let Some(key) = (!clean.is_withheld(path)).then(|| key_of(path)).flatten() else {
+            let Some(key) = (!clean.is_withheld(path))
+                .then(|| key_of(message, path))
+                .flatten()
+            else {
                 continue;
             };
             let link = files.entry(key).or_insert((false, 0, ""));
@@ -484,7 +487,7 @@ mod tests {
     }
 
     fn cut(session: &Session) -> Vec<Part> {
-        parts_of(session, &|_| false, &cleaner(), &key_of)
+        parts_of(session, &|_| false, &cleaner(), &|_, path| key_of(path))
     }
 
     fn text(part: &Part) -> &str {
@@ -698,14 +701,14 @@ mod tests {
         };
         again.pulls = vec![pull(1, 1), pull(3, 2)];
         let owned = |uuid: &str| matches!(uuid, "u0" | "u1");
-        let parts = parts_of(&again, &owned, &cleaner(), &key_of);
+        let parts = parts_of(&again, &owned, &cleaner(), &|_, path| key_of(path));
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0].uuids, ["u2", "u3"]);
         assert_eq!(
             parts[0].body["pulls"],
             json!([{"number": 2, "repository": "example/demo"}])
         );
-        assert!(parts_of(&again, &|_| true, &cleaner(), &key_of).is_empty());
+        assert!(parts_of(&again, &|_| true, &cleaner(), &|_, path| key_of(path)).is_empty());
     }
 
     #[test]

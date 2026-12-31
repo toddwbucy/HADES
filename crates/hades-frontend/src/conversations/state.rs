@@ -47,9 +47,10 @@ pub(crate) struct Known {
     /// The messages that belong to it, and to no other conversation.
     pub(crate) uuids: BTreeSet<String>,
     pub(crate) parts: BTreeMap<String, KnownPart>,
-    /// The files it links to, each with its key on the map. A renamed file keeps its key,
-    /// while the conversation still names the old place.
-    pub(crate) files: BTreeMap<String, String>,
+    /// The files it links to, by the place that it names: the key on the map, by the time
+    /// of the first message that means this file. A renamed file keeps its key, and
+    /// another file can be at its old place since.
+    pub(crate) files: BTreeMap<String, BTreeMap<String, String>>,
     /// The person took it out, and it stays out.
     #[serde(default)]
     pub(crate) forgotten: bool,
@@ -62,6 +63,9 @@ pub(crate) struct KnownPart {
     pub(crate) sha256: String,
     /// See [`Finds::folders`](super::clean::Finds::folders).
     pub(crate) folders: BTreeSet<String>,
+    /// The last try to send it failed.
+    #[serde(default)]
+    pub(crate) failed: bool,
 }
 
 impl State {

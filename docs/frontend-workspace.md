@@ -861,7 +861,8 @@ A link says that a part of a talk changed or read a file. It has two limits:
   deleted copy of a project gets none.
 
 The link leads to the file and not to its name. It stays when you rename the file and run
-`hades-viewer map`.
+`hades-viewer map`. When you put a new file at the old place, new messages link to the new
+file. The old messages keep their link to the old one.
 
 ### Search in one project
 
@@ -923,8 +924,11 @@ The record belongs to one database. With another database, use another identity 
   exit code is 1.
 - **A session file lost messages that the database holds.** It is named, and what is
   stored stays as it is. To replace it, use `forget --yes` and then `--again`.
-- **One part fails.** The others go on, and the next run sends it. After five failures one
-  after another the run stops.
+- **One part fails.** The others go on, and the next run tries it again, after the new
+  ones. After three failures in a row in one conversation, the run goes on to the next
+  conversation. After five conversations in a row that failed, the run stops.
+- **The database or the connection is away.** The run stops. Start it again later.
+- **A removal fails.** Every other removal is still tried, and the next run tries it again.
 - **The settings file changes during a run.** The run stops. Start it again.
 
 The summary goes to stdout as one JSON object. It holds numbers and no names.
