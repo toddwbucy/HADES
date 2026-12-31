@@ -3,8 +3,9 @@
 For the project overview and user-level build, see the [README](../README.md).
 This guide covers the system daemon, database account, and optional Python services.
 The browser viewer does not go on this host. It is a client of the MCP endpoint, goes on
-the user's own machine alone, and needs no `hades` there: see
-[Knowledge workspace](frontend-workspace.md). For reading sessions see
+the user's own machine alone, and needs no `hades` there. To install it, see
+[Install the front end on the laptop](../deploy/systemd/README.md#install-the-front-end-on-the-laptop).
+To use it, see [Knowledge workspace](frontend-workspace.md). For reading sessions see
 [Guided document reading](guided-reading.md).
 
 The repository includes an Ubuntu 24.04 container harness in
@@ -93,7 +94,9 @@ cargo build --release --locked
 
 This produces `hades` and `hades-viewer` in the release target directory
 (`target/release` unless Cargo configuration overrides it). `hades-viewer` is for a
-user's machine and not for this host.
+user's machine and not for this host. Do not install it here. The
+[front end install steps](../deploy/systemd/README.md#install-the-front-end-on-the-laptop)
+build it on that machine.
 
 ## 2. Create the ArangoDB user
 
