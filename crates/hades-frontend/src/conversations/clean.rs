@@ -809,6 +809,7 @@ fn values_of(path: &Path) -> anyhow::Result<Vec<String>> {
         let bare = line.strip_prefix("- ").unwrap_or(line).trim_start();
         // What the line holds as its secrets. None of them may be short.
         let mut cores: Vec<String> = Vec::new();
+        let is_a_name = |value: &String| is_announcing(value);
         for found in ADDRESS.captures_iter(bare) {
             cores.push(found[1].to_string());
         }
@@ -832,6 +833,7 @@ fn values_of(path: &Path) -> anyhow::Result<Vec<String>> {
                 }
                 more.extend(core.split(':').map(str::to_string));
                 let (named, others) = values_inside(value);
+                anyhow::ensure!(!others.iter().any(is_a_name), "{}", names_only(number));
                 cores.extend(named);
                 more.extend(others);
                 more.extend([value.to_string(), without_escapes(core)]);
@@ -868,14 +870,24 @@ fn values_of(path: &Path) -> anyhow::Result<Vec<String>> {
                  be taken out of ordinary words too. A secret file holds secrets alone"
             );
         }
+        anyhow::ensure!(!cores.iter().any(is_a_name), "{}", names_only(number));
         let decoded: Vec<String> = cores.iter().filter_map(|core| from_percent(core)).collect();
-        // The word `password` itself has to stay: the rules behind this one look for it.
+        // A word such as `password` has to stay: the rules behind this one look for it.
         more.retain(|value| !short(value) && !names_a_secret(value.trim_matches([':', '='])));
-        cores.retain(|core| !is_announcing(core));
         values.extend(cores.into_iter().chain(decoded).chain(more));
     }
     anyhow::ensure!(!values.is_empty(), "it holds no value");
     Ok(values)
+}
+
+/// Why a line is refused whose value is a word such as `password`. That word is not in
+/// the message, because it can be the secret.
+fn names_only(number: usize) -> String {
+    format!(
+        "line {number} holds as its value a word that people write for a secret. Taken out of \
+         ordinary text it would hide other secrets less well, so it cannot be protected. \
+         Change that secret, or take the line out"
+    )
 }
 
 /// The values inside a value: the ones behind a name such as `password` in a `DSN` or a
@@ -2686,6 +2698,32 @@ mod tests {
             "URL=postgres://ann:abc12@db/x",
         ] {
             assert!(knowing(short).is_err(), "{short}");
+        }
+        // This word cannot be taken out, and nobody is to think that it is.
+        for word in [
+            "A=password",
+            "A=\"password\" # prod",
+            "A='password';",
+            "export A=password",
+            "machine h login ann password secret",
+            "postgres://ann:password@db/x",
+            "localhost:5432:db:ann:password",
+            "A=[\"password\", \"madeupvalue123\"]",
+            "password",
+            "- password",
+        ] {
+            let Err(error) = knowing(&format!("B=madeupvalue123\n{word}")) else {
+                panic!("{word}");
+            };
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("entry 1 of secrets: line 2 holds"),
+                "{error}"
+            );
+            assert!(
+                !error.contains(word) && !error.contains("password"),
+                "{error}"
+            );
         }
     }
 
