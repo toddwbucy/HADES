@@ -47,6 +47,14 @@ fn open_flags() -> OFlags {
     OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
+const ROOT_UNREAD: &str = "the mapped folder cannot be read";
+
+/// The mapped folder, for [`open_entry`]. `root` is its real path.
+pub(crate) fn open_root(root: &Path) -> anyhow::Result<OwnedFd> {
+    let flags = open_flags() | OFlags::DIRECTORY;
+    openat(CWD, root, flags, Mode::empty()).context(ROOT_UNREAD)
+}
+
 /// Open the file that the walk recorded, and no other.
 ///
 /// It goes down from the open root one name at a time and takes no link, so
@@ -138,11 +146,9 @@ impl<'a> Gate<'a> {
         walk: &'a Walk,
         settings: &'a dyn Fn() -> anyhow::Result<Settings>,
     ) -> anyhow::Result<Self> {
-        let unread = "the mapped folder cannot be read";
         // As in the walk: a link at the root itself is followed.
-        let root = root.canonicalize().context(unread)?;
-        let flags = open_flags() | OFlags::DIRECTORY;
-        let folder = openat(CWD, &root, flags, Mode::empty()).context(unread)?;
+        let root = root.canonicalize().context(ROOT_UNREAD)?;
+        let folder = open_root(&root)?;
         Ok(Self {
             root,
             folder,
@@ -157,16 +163,22 @@ impl<'a> Gate<'a> {
     ///
     /// Settings in doubt are an error, and the run stops.
     pub(crate) fn open(&self, entry: usize) -> anyhow::Result<Result<File, NotOpened>> {
-        // An error on the way leaves the settings in doubt.
-        self.last.replace(None);
-        let changed = "the settings, which are read again before a file is sent";
-        let settings = (self.settings)().context(changed)?;
-        let marked = settings.check_folders(&self.root).context(changed)?;
-        self.last.replace(Some((settings, marked)));
+        self.read_settings()?;
         if !self.may_be_named(entry) {
             return Ok(Err(NotOpened::Withheld));
         }
         Ok(open_entry(&self.folder, self.walk, entry))
+    }
+
+    /// Reads the settings again, for [`Gate::may_be_named`].
+    pub(crate) fn read_settings(&self) -> anyhow::Result<()> {
+        // An error on the way leaves the settings in doubt.
+        self.last.replace(None);
+        let changed = "the settings, which are read again as the run goes on";
+        let settings = (self.settings)().context(changed)?;
+        let marked = settings.check_folders(&self.root).context(changed)?;
+        self.last.replace(Some((settings, marked)));
+        Ok(())
     }
 
     /// Whether the settings as they were last read let this entry leave the machine.

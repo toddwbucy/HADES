@@ -441,6 +441,19 @@ const TABLE: &[Row] = &[
         AccessTier::Provisioning,
         WriteScope::Other,
     ),
+    // A dry run changes nothing, and needs the same tier and scope.
+    (
+        "home.ingest",
+        r#"{"dry_run":true}"#,
+        AccessTier::Provisioning,
+        WriteScope::Other,
+    ),
+    (
+        "home.forget",
+        r#"{"dry_run":true}"#,
+        AccessTier::Provisioning,
+        WriteScope::Other,
+    ),
     // Codebase
     ("codebase.stats", "{}", AccessTier::Agent, WriteScope::None),
 ];
@@ -474,6 +487,12 @@ const WRITING_FORMS: &[(&str, &str)] = &[
         "home.choose",
         r#"{"set":[{"node":"root","rule":"include"}]}"#,
     ),
+    ("home.ingest", "{}"),
+    (
+        "home.ingest",
+        r#"{"files":["00000000000000000000000000000001"]}"#,
+    ),
+    ("home.forget", "{}"),
     ("task.update", r#"{"key":"k","status":"closed"}"#),
     ("task.dep", r#"{"key":"k","add":"d"}"#),
     ("task.dep", r#"{"key":"k","remove":"d"}"#),

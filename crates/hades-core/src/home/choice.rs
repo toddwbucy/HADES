@@ -97,18 +97,30 @@ impl Choices {
     /// whoever reads the name from a stored row checks its length first.
     pub fn covers<'a>(
         &self,
-        file: &str,
+        file: &'a str,
         name: &str,
         above: impl IntoIterator<Item = &'a str>,
     ) -> bool {
+        self.chosen_at(file, name, above).is_some()
+    }
+
+    /// The key of the choice that covers the file, the nearest at or above it,
+    /// and `None` when the file is not chosen. The arguments are those of
+    /// [`covers`](Self::covers) (g13 step 3).
+    pub fn chosen_at<'a>(
+        &self,
+        file: &'a str,
+        name: &str,
+        above: impl IntoIterator<Item = &'a str>,
+    ) -> Option<&'a str> {
         let name: Vec<char> = name.chars().map(fold).collect();
         // One buffer for all patterns.
         let mut one: Vec<char> = Vec::new();
         // The nearest place with something to say about this name decides.
-        std::iter::once(self.by_node.get(file))
-            .chain(above.into_iter().map(|node| self.by_node.get(node)))
-            .flatten()
-            .find_map(|place| {
+        std::iter::once(file)
+            .chain(above)
+            .filter_map(|node| Some((node, self.by_node.get(node)?)))
+            .find_map(|(node, place)| {
                 let mut applies = |patterns: &Vec<Box<str>>| {
                     patterns.is_empty()
                         || patterns.iter().any(|pattern| {
@@ -118,14 +130,15 @@ impl Choices {
                         })
                 };
                 if place.exclude.as_ref().is_some_and(&mut applies) {
-                    return Some(false);
+                    return Some(None);
                 }
                 // An include that does not match also stops the walk: it
                 // narrows what a choice further up covers. An exclude that does
                 // not match says nothing.
-                place.include.as_ref().map(applies)
+                let include = place.include.as_ref().map(applies);
+                include.map(|applies| applies.then_some(node))
             })
-            .unwrap_or(false)
+            .flatten()
     }
 }
 
@@ -238,6 +251,24 @@ mod tests {
 
     fn exclude(node: &str, patterns: &[&str]) -> Choice {
         choice(node, Rule::Exclude, patterns)
+    }
+
+    #[test]
+    fn chosen_at_names_the_nearest_choice() {
+        let choices = Choices::new([
+            include(ROOT_KEY, &[]),
+            include(FOLDER, &["*.md"]),
+            exclude(FOLDER, &["draft*"]),
+        ]);
+        let above = [FOLDER, ROOT_KEY];
+        let at = |choices: &Choices, name| choices.chosen_at(FILE, name, above);
+        assert_eq!(at(&choices, "a.md"), Some(FOLDER));
+        assert_eq!(at(&choices, "draft.md"), None);
+        // The include of the folder narrows the one above it.
+        assert_eq!(at(&choices, "a.txt"), None);
+        assert_eq!(choices.chosen_at(FILE, "a.txt", [ROOT_KEY]), Some(ROOT_KEY));
+        let own = Choices::new([include(ROOT_KEY, &[]), include(FILE, &[])]);
+        assert_eq!(at(&own, "a.md"), Some(FILE));
     }
 
     #[test]

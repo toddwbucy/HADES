@@ -46,6 +46,83 @@ class CleanupTests(unittest.TestCase):
         child.wait.assert_called_once_with(timeout=1)
 
 
+FAKE_SERVER = """import http.server, json, os, socketserver, sys
+endpoint = sys.argv[sys.argv.index("--server.endpoint") + 1].removeprefix("unix://")
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"version": "fake"}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def address_string(self):
+        return "unix"
+
+socketserver.UnixStreamServer(endpoint, Handler).serve_forever()
+"""
+
+# It fails the stages whose arguments hold a word of FAILS, and sleeps for one of HANGS.
+FAKE_CARGO = """import os, sys, time
+if "ARANGO_SOCKET" not in os.environ:
+    print("ARANGO_TESTS requires ARANGO_SOCKET")
+    raise SystemExit(101)
+if any(word in sys.argv for word in HANGS):
+    time.sleep(60)
+raise SystemExit(101 if any(word in sys.argv for word in FAILS) else 0)
+"""
+
+
+class StageTests(unittest.TestCase):
+    """The whole runner with a stand-in for the server and one for cargo."""
+
+    def run_all(self, fails=(), hangs=(), limit=30):
+        """The exit code, what it said, and results.json."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        folder = Path(directory.name)
+        for name, program in (("arangod", FAKE_SERVER),
+                              ("cargo", f"FAILS, HANGS = {fails!r}, {hangs!r}\n{FAKE_CARGO}")):
+            path = folder / name
+            path.write_text(f"#!{sys.executable}\n{program}")
+            path.chmod(0o755)
+        done = subprocess.run([sys.executable, str(Path(runner.__file__)), "--arangod", str(folder / "arangod"),
+                               "--command-timeout", str(limit)], capture_output=True, text=True, timeout=120,
+                              env={"PATH": f"{folder}:/usr/bin:/bin", "HOME": str(folder)})
+        root = Path(done.stdout.splitlines()[0].removeprefix("Isolated test artifacts: "))
+        self.assertTrue(root.name.startswith("hades-tests-"), done.stdout)
+        self.addCleanup(shutil.rmtree, root)
+        return done.returncode, done.stdout + done.stderr, runner.json.loads((root / "results.json").read_text())
+
+    def test_a_run_goes_on_after_a_failed_stage_and_stays_failed(self):
+        code, said, results = self.run_all(fails=("home_read", "commands::codebase_"))
+        self.assertNotEqual(code, 0)
+        self.assertIn("failed stages: database-contracts, codebase", said)
+        passed = {name: result["passed"] for name, result in results.items()}
+        self.assertEqual(passed, {"strict-prerequisite": True, "graphable-unit": True,
+                                  "database-contracts": False, "codebase": False, "cli-lifecycle": True})
+        for result in results.values():
+            self.assertIn("--no-fail-fast", result["command"])
+
+    def test_a_run_without_a_failure_passes(self):
+        code, said, results = self.run_all()
+        self.assertEqual((code, len(results)), (0, 5), said)
+
+    def test_a_failed_last_stage_alone_fails_the_run(self):
+        code, said, _ = self.run_all(fails=("codebase_lifecycle",))
+        self.assertNotEqual(code, 0)
+        self.assertIn("failed stages: cli-lifecycle", said)
+
+    def test_a_stage_that_runs_out_of_time_ends_the_run_with_the_names_until_then(self):
+        code, said, results = self.run_all(fails=("graphable",), hangs=("home_read",), limit=3)
+        self.assertNotEqual(code, 0)
+        self.assertIn("stopped in database-contracts", said)
+        self.assertIn("failed before it: graphable-unit", said)
+        self.assertNotIn("codebase", results)
+        self.assertIs(results["database-contracts"]["passed"], False)
+
+
 class BackupModeTests(unittest.TestCase):
     """The --backup mode's own parts (s33). No server and no container is started."""
 

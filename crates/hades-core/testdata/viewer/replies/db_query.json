@@ -47,5 +47,6 @@
   "structural_reason": "not_requested",
   "figure_count": 0,
   "figures": [],
-  "figures_state": "off"
+  "figures_state": "off",
+  "places_state": "absent"
 }

@@ -26,7 +26,7 @@ DUMP_TOOLS = ("arangodump", "arangorestore")
 # hades-cli lifecycle targets selectable alone; the full run reaches them via cli-lifecycle.
 CLI_CONTRACTS = ["db_setup"]
 DATABASE_CONTRACTS = ["arango_crud", "arango_index", "arango_query", "arango_transport", "arango_cache",
-                      "graph_loader", "graph_contract", "kg_authored", "graphable_import", "reading", "cursor_lifecycle", "transaction", "structural_export_db", "structural_vectors_db", "document_replacement_db", "figures_db", "embedding_profile_store", "profiled_documents", "profiled_code", "workspace_setup", "workspace_store", "profiled_search", "profiled_files", "profiled_jobs", "vector_index_db", "home_map", "home_choice", "viewer_replies"]
+                      "graph_loader", "graph_contract", "kg_authored", "graphable_import", "reading", "cursor_lifecycle", "transaction", "structural_export_db", "structural_vectors_db", "document_replacement_db", "figures_db", "embedding_profile_store", "profiled_documents", "profiled_code", "workspace_setup", "workspace_store", "profiled_search", "profiled_files", "profiled_jobs", "vector_index_db", "home_map", "home_choice", "home_read", "viewer_replies"]
 # Official library/arangodb:3.12 manifest, resolved 2026-09-20.
 IMAGE = "arangodb@sha256:3ce7aa54ac9b0942a2b201cd47a397cb89c3d5ff5a087d701f3c785109d0dfb7"
 
@@ -145,6 +145,32 @@ def run_backup_contract(root, env, tools, root_password, timeout, results):
     print(f"backup-contract: {'PASS' if code == 0 else 'FAIL'}; {log_path}", flush=True)
     if code:
         raise RuntimeError(f"backup-contract failed; inspect {log_path}")
+
+
+class StageFailed(RuntimeError):
+    """A stage ran to its end and did not pass. The server and the next stages are not touched by it."""
+
+
+def run_stages(stages):
+    """Run every (name, function) stage, also after a failed one, and fail at the end with the names.
+
+    Only StageFailed lets the next stage run. A stage that ran out of time may have
+    left the shared server busy, and an interrupt means stop, so both end the run
+    at once, with the stages that had failed until then.
+    """
+    failed = []
+    for name, stage in stages:
+        try:
+            stage()
+        except StageFailed as error:
+            print(error, flush=True)
+            failed.append(name)
+        except Exception as error:
+            if failed:
+                raise RuntimeError(f"stopped in {name}: {error}; failed before it: {', '.join(failed)}") from error
+            raise
+    if failed:
+        raise RuntimeError(f"failed stages: {', '.join(failed)}")
 
 
 def root_token(secret):
@@ -299,7 +325,8 @@ def main():
 
     def command(name, cargo_args, command_env=None, expect_missing_socket=False, ignored=False,
                 require_passed=False):
-        argv = ["cargo", "test", "--locked", "--offline", *cargo_args,
+        # Every test target runs, so one run shows every failure of a stage.
+        argv = ["cargo", "test", "--locked", "--offline", "--no-fail-fast", *cargo_args,
                 "--", "--test-threads=1", "--nocapture"]
         if ignored:
             argv.append("--ignored")
@@ -327,7 +354,10 @@ def main():
         results[name] = {"passed": passed, "exit_code": code, "command": argv}
         print(f"{name}: {'PASS' if passed else 'FAIL'}; {log_path}", flush=True)
         if not passed:
-            raise RuntimeError(f"{name} failed; inspect {log_path}")
+            raise StageFailed(f"{name} failed; inspect {log_path}")
+
+    def stage(name, *command_args, **options):
+        return name, lambda: command(name, *command_args, **options)
 
     def interrupted(signum, _frame):
         raise RuntimeError(f"test runner interrupted by signal {signum}")
@@ -389,11 +419,13 @@ def main():
                 # environment that the docker client is called with.
                 account_env = {**env, "ARANGO_AUTH_SOCKET": str(sock),
                                "ARANGO_AUTH_ROOT_PASSWORD": root_password, "ARANGO_AUTH_TESTS": "1"}
-                command("account-wall-core", ["-p", "hades-core", "--test", "account_wall"], account_env)
-                command("user-admin", ["-p", "hades-cli", "--bin", "hades", "commands::user"],
-                        account_env, require_passed=True)
-                command("account-wall-mcp", ["-p", "hades-cli", "--test", "codebase_lifecycle",
-                                             "account_wall_"], account_env, require_passed=True)
+                run_stages([
+                    stage("account-wall-core", ["-p", "hades-core", "--test", "account_wall"], account_env),
+                    stage("user-admin", ["-p", "hades-cli", "--bin", "hades", "commands::user"],
+                          account_env, require_passed=True),
+                    stage("account-wall-mcp", ["-p", "hades-cli", "--test", "codebase_lifecycle",
+                                               "account_wall_"], account_env, require_passed=True),
+                ])
                 return
             if args.verified_jina:
                 env["HADES_VERIFIED_JINA_CONTEXT"] = str(args.verified_jina.absolute())
@@ -447,13 +479,16 @@ def main():
                 return
             missing = dict(env)
             missing.pop("ARANGO_SOCKET")
-            command("strict-prerequisite", ["-p", "hades-core", "--test", "arango_crud", "test_count_collection"],
-                    missing, expect_missing_socket=True)
-            command("graphable-unit", ["-p", "hades-core", "--lib", "graphable"])
             targets = DATABASE_CONTRACTS
-            command("database-contracts", ["-p", "hades-core", *[arg for target in targets for arg in ("--test", target)]])
-            command("codebase", ["-p", "hades-cli", "--bin", "hades", "commands::codebase_"])
-            command("cli-lifecycle", ["-p", "hades-cli", "--test", "file_identity", "--test", "codebase_lifecycle", "--test", "graphable_import", "--test", "profiled_admission", "--test", "profiled_ingestion", "--test", "profiled_jobs", "--test", "db_setup_lifecycle"])
+            # Each stage makes its own databases, so none depends on one before it.
+            run_stages([
+                stage("strict-prerequisite", ["-p", "hades-core", "--test", "arango_crud", "test_count_collection"],
+                      missing, expect_missing_socket=True),
+                stage("graphable-unit", ["-p", "hades-core", "--lib", "graphable"]),
+                stage("database-contracts", ["-p", "hades-core", *[arg for target in targets for arg in ("--test", target)]]),
+                stage("codebase", ["-p", "hades-cli", "--bin", "hades", "commands::codebase_"]),
+                stage("cli-lifecycle", ["-p", "hades-cli", "--test", "file_identity", "--test", "codebase_lifecycle", "--test", "graphable_import", "--test", "profiled_admission", "--test", "profiled_ingestion", "--test", "profiled_jobs", "--test", "db_setup_lifecycle"]),
+            ])
         finally:
             stop_group(child)
             if args.docker:

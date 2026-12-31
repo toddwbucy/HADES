@@ -1880,6 +1880,47 @@ impl schemars::JsonSchema for HomePutArgs {
     }
 }
 
+// A field that is dropped without a word would start a read, or a removal, that was
+// only to be counted: `dryrun` for `dry_run` (g13 step 3).
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HomeIngestArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(
+        description = "True counts what a read would do and starts nothing. Default false."
+    )]
+    dry_run: Option<bool>,
+    #[schemars(
+        description = "UTC time in the shape `2026-12-24T10:11:12.123456789Z`. A reading made before it is made again."
+    )]
+    older_than: Option<String>,
+    #[schemars(
+        description = "1 to 20 row keys of files in the home map. The job then reads these and no other file."
+    )]
+    files: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HomeForgetArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = "True lists the readings and removes nothing. Default false.")]
+    dry_run: Option<bool>,
+    #[schemars(
+        description = "True also removes a reading that authored links end at. The links stay. Default false."
+    )]
+    with_links: Option<bool>,
+    #[schemars(
+        description = "True leaves out the files that are present and only not chosen. Default false."
+    )]
+    gone_only: Option<bool>,
+    #[schemars(description = "The `next` value of the call before")]
+    cursor: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // The MCP server
 // ---------------------------------------------------------------------------
@@ -2266,7 +2307,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. The call returns once the job starts. The ingest itself runs for minutes, and ingest_status reports its progress by job_id. Requires provisioning. A client with its own database account writes only into its own database, and any other client only into one whose name matches a provisioning prefix."
+        description = "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. The call returns once the job starts. The ingest itself runs for minutes, and ingest_status reports its progress by job_id. Requires provisioning, and writes only into a database whose name matches a provisioning prefix. A client with its own database account is refused: its files are read through home_ingest."
     )]
     async fn ingest_start(
         &self,
@@ -2287,7 +2328,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Progress and outcome of an ingest job started by ingest_start. Status is starting, running, completed, partial (some files stored, others failed; the result names them), failed, or recovery_required when this service cannot verify ownership of an unfinished record. Recovery requires administrator review before retrying. Terminal result contains the captured JSON envelope when available; failed startup or invalid output can leave result null."
+        description = "Progress and outcome of an ingest job started by ingest_start or home_ingest. Status is starting, running, completed, partial (some files stored, others failed; the result names them), failed, or recovery_required when this service cannot verify ownership of an unfinished record. Recovery requires administrator review before retrying. Terminal result contains the captured JSON envelope when available; failed startup or invalid output can leave result null."
     )]
     async fn ingest_status(
         &self,
@@ -2323,7 +2364,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection. Vectors are ranked through a vector index where the database has one, and by exact scan otherwise."
+        description = "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection. Vectors are ranked through a vector index where the database has one, and by exact scan otherwise. A hit read from a file of the home map carries `home_file`, the row key of that file, and `source_rel`, its place in the home folder now."
     )]
     async fn db_query(
         &self,
@@ -2396,7 +2437,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Fetch one figure's picture by the `figure_key` db_query lists in `figures`. Returns a short text block naming the figure (figure_key, parent_key, kind, source_rel, width, height), then the picture as a JPEG at most 1024 px on its long side, read fresh from the source file. Each call returns one image. db_query's figures list is text and carries no image. A refusal comes back as FIGURE_REFUSED with a reason first: outside_attach_root, changed, unavailable, missing or too_large."
+        description = "Fetch one figure's picture by the `figure_key` db_query lists in `figures`. Returns a short text block naming the figure (figure_key, parent_key, kind, source_rel, width, height), then the picture as a JPEG at most 1024 px on its long side, read fresh from the source file. Each call returns one image. db_query's figures list is text and carries no image. A refusal comes back as FIGURE_REFUSED with a reason first: outside_attach_root, changed, unavailable, missing or too_large. For a file of the home map, `source_rel` is its place in the home folder now."
     )]
     async fn db_figure(
         &self,
@@ -2408,6 +2449,7 @@ impl HadesMcpServer {
             // Not sent: the field is skipped on the wire, and the service sets
             // it from this request's transport authority.
             scope: Default::default(),
+            files: None,
         });
         match self.call("db_figure", &parts, a.db, cmd).await? {
             Ok(resp) => figure_result(resp),
@@ -2710,6 +2752,53 @@ impl HadesMcpServer {
                 mtime: a.mtime,
                 offset: a.offset,
                 data: a.data,
+                // The service sets it from the credential (g13).
+                files: None,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Start a read of the chosen files of the home folder, and return a job id. The job reads each chosen file whose copy the backend holds and that has no reading yet, or that changed since it was read. A document is stored under its file's row key, and a code file under a key made from its project folder, so a renamed folder leaves both in place. An edge in `home_reading_edges` runs from each file to what was read from it. Code is analyzed by parsers alone: no build tool or language server runs. `dry_run: true` starts nothing and changes nothing. Its reply counts the chosen files, those that are current, those to read, those whose copy has not arrived, and by extension those that nothing here can read. `older_than` is a time, and a reading made before it is made again. The backend's copies of files that are no longer chosen are deleted first, and what was read from them stays. One job reads at most 20000 files, and `left` counts the rest. `files` names 1 to 20 files by row key and limits the job to them: no other file is read, no copy is deleted, and `left` counts named files alone. A named file that is not read comes back in `not_read` with a reason: not_mapped, gone, not_chosen, not_taken, unrouted, needs_bytes or current. When none is left to read, no job starts and `job_id` is null. ingest_status reports the job, and names each failed file by its row key. A refusal comes back as READ_REFUSED with a reason first: off, busy, model_bound or unavailable. Requires provisioning, and writes only into the client's own database."
+    )]
+    async fn home_ingest(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<HomeIngestArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "home_ingest",
+            &parts,
+            a.db,
+            DaemonCommand::HomeIngest(hades_core::home::model::IngestParams {
+                dry_run: a.dry_run.unwrap_or(false),
+                older_than: a.older_than,
+                files: a.files,
+                // The service sets it from the credential (g13).
+                user_files: None,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Remove what was read from files that are no longer chosen or are gone from the home folder. A chosen file is never touched. `dry_run: true` changes nothing and lists each reading with the authored links that end at it, counted by collection. A reading with such links is kept and named, unless `with_links` is true. The links themselves are never removed, and point at nothing once their reading is gone. `gone_only: true` limits the call to files that are gone. One call handles at most 50 readings, and `next` is the cursor for the rest. The removal is final: the text and vectors come back only when the file is chosen and read again. READ_REFUSED with the reason busy means that a read is running. Requires provisioning, and writes only into the client's own database."
+    )]
+    async fn home_forget(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<HomeForgetArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "home_forget",
+            &parts,
+            a.db,
+            DaemonCommand::HomeForget(hades_core::home::model::ForgetParams {
+                dry_run: a.dry_run.unwrap_or(false),
+                with_links: a.with_links.unwrap_or(false),
+                gone_only: a.gone_only.unwrap_or(false),
+                cursor: a.cursor,
                 // The service sets it from the credential (g13).
                 files: None,
             }),
@@ -3044,8 +3133,9 @@ impl ServerHandler for HadesMcpServer {
              named is refused while the database holds two graphs. The map holds names, sizes \
              and times, never file content. An agent of that client reads the same map. \
              `home_apply` writes it. `home_choose` holds which folders and files are chosen \
-             for reading, and `home_put` takes the front end's copy of a chosen file. All \
-             three need provisioning.\n\n\
+             for reading, and `home_put` takes the front end's copy of a chosen file. \
+             `home_ingest` reads the chosen files, and `home_forget` removes readings on \
+             request. All five need provisioning.\n\n\
              Ownership: `ingest_start` rewrites rows and edges its files own. \
              `kg_add_node` and `kg_add_edge` write into separate authored \
              collections, so re-ingest does not replace those rows. An authored \
@@ -4980,7 +5070,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 40);
+        assert_eq!(listed.len(), 42);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -5021,6 +5111,8 @@ mod tests {
                 "graph_traverse",
                 "home_apply",
                 "home_choose",
+                "home_forget",
+                "home_ingest",
                 "home_list",
                 "home_put",
                 "ingest_start",
@@ -5376,7 +5468,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 40);
+        assert_eq!(tools.len(), 42);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);

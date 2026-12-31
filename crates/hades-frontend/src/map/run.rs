@@ -1,12 +1,16 @@
 //! One run of the mapper against the backend (g13 step 1): read the stored map,
 //! compare it with the walk, and send the difference in batches.
 
+use std::collections::HashMap;
+
 use anyhow::Context;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::diff::{Kept, diff};
+use super::diff::{Kept, diff, hash_candidates};
+use super::open::{open_entry, open_root};
 use super::settings::Settings;
+use super::upload::hash;
 use super::walk::{Kind, Skipped, Walk};
 use super::wire::{Stored, read_page};
 use crate::mcp_client::{McpClient, ToolError};
@@ -29,6 +33,15 @@ const SMALL_REMOVAL: u64 = 4;
 /// nobody reads the log of a timer.
 fn is_large_removal(gone: u64, present: u64, empty: bool) -> bool {
     (gone > SMALL_REMOVAL && gone > present / 2) || (empty && gone > 0)
+}
+
+/// Whether the settings take back so much that it can be a slip in them: more than half
+/// of the files that were read, or this many.
+///
+/// The person is told, and the run goes on: privacy wins over a question.
+fn is_large_taking_back(files: u64, read: u64) -> bool {
+    const MANY: u64 = 100;
+    files >= MANY || is_large_removal(files, read, false)
 }
 
 /// What the person is told then, after "it would".
@@ -60,6 +73,12 @@ pub(crate) trait MapBackend {
     async fn chosen(&self, cursor: Option<String>) -> Result<Value, ToolError>;
     /// The arguments of one `home_put`.
     async fn put(&self, arguments: Value) -> Result<Value, ToolError>;
+    /// The arguments of one `home_ingest`.
+    async fn ingest(&self, arguments: Value) -> Result<Value, ToolError>;
+    /// The state of a job, from `ingest_status`.
+    async fn job(&self, job_id: &str) -> Result<Value, ToolError>;
+    /// The arguments of one `home_forget`.
+    async fn forget(&self, arguments: Value) -> Result<Value, ToolError>;
 }
 
 impl MapBackend for McpClient {
@@ -86,6 +105,18 @@ impl MapBackend for McpClient {
     async fn put(&self, arguments: Value) -> Result<Value, ToolError> {
         self.call("home_put", arguments).await
     }
+
+    async fn ingest(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.call("home_ingest", arguments).await
+    }
+
+    async fn job(&self, job_id: &str) -> Result<Value, ToolError> {
+        self.call("ingest_status", json!({"job_id": job_id})).await
+    }
+
+    async fn forget(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.call("home_forget", arguments).await
+    }
 }
 
 /// What a run did, in numbers. It is the command's output on stdout, and holds
@@ -105,6 +136,15 @@ pub struct Summary {
     /// too much off the map.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub would_stop: Option<bool>,
+    /// Only in a dry run: a real one would stop, unless enough of the files that it
+    /// opens first are missing ones at a new place. A dry run opens none, so
+    /// `would_stop` is left out then.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stop_depends_on_bytes: bool,
+    /// Only in a dry run: how many files that the backend has read would lose what was
+    /// read of them, because the settings make them private or closed now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub would_take_back: Option<u64>,
     /// Why it would, for the person's screen.
     #[serde(skip)]
     pub stop_text: String,
@@ -114,14 +154,45 @@ pub struct Summary {
     /// screen and not to stdout.
     #[serde(skip)]
     pub kept_in: Vec<Kept>,
+    /// The files that were read on this computer, to know a file again that is at a
+    /// new place.
+    pub hashed: Hashed,
     /// Whether the backend may still hold copies of files that this run took off the
     /// map. It goes on removing them by itself.
     pub copies_left: bool,
-    /// Bytes of file content. The map pass opens no file for its content, so
-    /// nothing adds to it. An upload has a count of its own.
+    /// What the backend removed because the settings make it private or closed now.
+    pub taken_back: TakenBack,
+    /// How many files the backend has read that are gone for the map: deleted, or moved
+    /// or hidden to where it does not look. What was read of them stays in the graph
+    /// until the person runs `map forget`.
+    pub gone_and_read: u64,
+    /// Whether it may still hold something that it read from such a file. It goes on
+    /// removing it by itself.
+    pub readings_left: bool,
+    /// Whether what somebody wrote about such a file may still hold a part of its name.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub names_left: bool,
+    /// Bytes of file content. The map pass sends none, so nothing adds to it. An
+    /// upload has a count of its own.
     pub content_bytes_sent: u64,
     pub revision: u64,
     pub dry_run: bool,
+}
+
+/// What a run hashed. The hashes stay on this computer.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Hashed {
+    /// In a dry run, which opens no file, how many a real one would open.
+    pub files: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct TakenBack {
+    /// Files of which the backend had read the content.
+    pub readings: u64,
+    /// Links that a person or an agent had made to them. They point at nothing now.
+    pub links_cut: u64,
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -221,6 +292,8 @@ pub struct Asked {
     pub dry_run: bool,
     /// Go on when it takes much of the map away.
     pub allow_large_removal: bool,
+    /// Gets a line for the person before something is sent.
+    pub tell: Option<fn(&str)>,
 }
 
 /// Brings the stored map in step with `walk`.
@@ -245,8 +318,18 @@ pub async fn run<B: MapBackend>(
     };
     match passes(backend, walk, settings, asked, &mut summary).await {
         // Told also when the run stops after it.
-        Err(error) if summary.copies_left => Err(error.context(COPIES_LEFT)),
-        Err(error) => Err(error),
+        Err(mut error) => {
+            if summary.copies_left {
+                error = error.context(COPIES_LEFT);
+            }
+            if summary.readings_left {
+                error = error.context(READINGS_LEFT);
+            }
+            if summary.names_left {
+                error = error.context(NAMES_LEFT);
+            }
+            Err(error)
+        }
         Ok(()) => Ok(summary),
     }
 }
@@ -254,6 +337,18 @@ pub async fn run<B: MapBackend>(
 /// What the person is told when copies may be left.
 pub(crate) const COPIES_LEFT: &str = "the backend could not remove all its copies of files that \
      left the map. It tries again by itself, and at its next start";
+
+/// What the person is told when something that was read from a file may be left which
+/// their settings make private or closed now (g13 step 3).
+pub(crate) const READINGS_LEFT: &str = "the backend could not yet remove everything that it read \
+     from files that your settings make private or closed now. It tries again by itself, at the \
+     next read and at its next start";
+
+/// The same for a name.
+pub(crate) const NAMES_LEFT: &str = "the text of the files is out of the graph, and links, \
+     workspaces or saved readings can still hold a part of the name of one. The backend tries \
+     again by itself, at the next read and at its next start. When this comes back each time, a \
+     history there is too long to be rewritten at once, and keeps the name";
 
 /// The work of [`run`]: again from the start whenever another run was faster.
 async fn passes<B: MapBackend>(
@@ -264,26 +359,41 @@ async fn passes<B: MapBackend>(
     summary: &mut Summary,
 ) -> anyhow::Result<()> {
     let mut conflicts = 0;
+    let mut hashes = HashMap::new();
     loop {
         let Some(stored) = read_map(backend).await? else {
             conflicts += 1;
             anyhow::ensure!(conflicts < MAX_CONFLICTS, NEVER_AT_REST);
             continue;
         };
-        let plan = diff(walk, settings, &stored, &mut new_key)?;
+        let mut plan = diff(walk, settings, &stored, &hashes, &mut new_key)?;
+        let candidates = hash_candidates(walk, &plan, &stored);
+        if asked.dry_run {
+            summary.hashed.files = candidates.len() as u64;
+        } else if hash_all(walk, &candidates, &mut hashes, &mut summary.hashed)? {
+            plan = diff(walk, settings, &stored, &hashes, &mut new_key)?;
+        }
         let present = stored.rows.iter().filter(|row| row.present).count() as u64;
         let mut ops = Ops::default();
         ops.count(&plan.ops);
         // One entry is the mapped folder itself.
         let empty = walk.entries.len() <= 1;
         let by_settings = plan.by_settings;
-        let (gone, others) = (ops.gone - by_settings, present - by_settings);
+        let (gone, others) = (
+            ops.gone - by_settings - plan.gone_before,
+            present - by_settings,
+        );
         let stops = !asked.allow_large_removal && is_large_removal(gone, others, empty);
         let stop_text = large_removal(gone, others, by_settings);
         summary.kept = plan.kept.iter().map(|kept| kept.rows).sum();
         summary.kept_in = plan.kept;
+        summary.gone_and_read = plan.gone_and_read;
         if asked.dry_run {
-            summary.would_stop = Some(stops);
+            // At most each of these files is a missing one at a new place.
+            let fewer = gone.saturating_sub(candidates.len() as u64);
+            summary.stop_depends_on_bytes = stops && !is_large_removal(fewer, others, empty);
+            summary.would_stop = (!summary.stop_depends_on_bytes).then_some(stops);
+            summary.would_take_back = Some(plan.taken_back);
             summary.stop_text = stop_text;
             summary.would_send = Some(ops);
             summary.stored = present;
@@ -295,6 +405,16 @@ async fn passes<B: MapBackend>(
             "this run stopped before it sent these changes, because it would {stop_text}. Add \
              --dry-run to look first"
         );
+        let read = stored.rows.iter().filter(|row| row.is_read()).count() as u64;
+        if let Some(tell) = asked.tell
+            && is_large_taking_back(plan.taken_back, read)
+        {
+            tell(&format!(
+                "Your settings make {} of the {read} files that the backend has read private or \
+                 closed now. It removes what it had read of them.",
+                plan.taken_back
+            ));
+        }
         match send(backend, &stored, &plan.ops, present, summary).await? {
             Outcome::Applied { revision, present } => {
                 summary.revision = revision;
@@ -321,6 +441,40 @@ async fn passes<B: MapBackend>(
             }
         }
     }
+}
+
+/// Hashes the files that may be known again by their bytes, and says whether there is
+/// a new hash. It reads them on this computer and sends nothing.
+///
+/// One that cannot be opened, or that is not what the walk recorded any more, gets no
+/// hash. It is a new file then.
+fn hash_all(
+    walk: &Walk,
+    candidates: &[usize],
+    hashes: &mut HashMap<usize, String>,
+    hashed: &mut Hashed,
+) -> anyhow::Result<bool> {
+    let left = candidates.iter().filter(|at| !hashes.contains_key(at));
+    let left: Vec<usize> = left.copied().collect();
+    if left.is_empty() {
+        return Ok(false);
+    }
+    let root = open_root(&walk.root)?;
+    let before = hashes.len();
+    for at in left {
+        let Kind::File { size, .. } = walk.entries[at].kind else {
+            continue;
+        };
+        let Ok(mut file) = open_entry(&root, walk, at) else {
+            continue;
+        };
+        if let Ok(Some(hash)) = hash(&mut file, size) {
+            hashes.insert(at, hash);
+            hashed.files += 1;
+            hashed.bytes += size;
+        }
+    }
+    Ok(hashes.len() > before)
 }
 
 const NEVER_AT_REST: &str =
@@ -393,6 +547,11 @@ async fn send<B: MapBackend>(
         sent.batches += 1;
         sent.ops.count(batch);
         summary.copies_left |= reply["copies_left"] == true;
+        summary.readings_left |= reply["readings_left"] == true;
+        summary.names_left |= reply["names_left"] == true;
+        let count = |field: &str| reply["withheld"][field].as_u64().unwrap_or(0);
+        summary.taken_back.readings += count("readings");
+        summary.taken_back.links_cut += count("links_cut");
         let applied = |op: &str| reply["applied"][op].as_u64();
         let counts = (applied("add"), applied("back"), applied("gone"));
         let (Some(next), (Some(add), Some(back), Some(gone))) =
@@ -415,7 +574,7 @@ pub fn new_key() -> String {
 #[cfg(test)]
 pub(super) mod tests {
     use std::cell::RefCell;
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::VecDeque;
     use std::path::Path;
 
     use super::super::model::{BATCH_OPS, Model};
@@ -451,8 +610,20 @@ pub(super) mod tests {
         pub(in crate::map) lists_fail: RefCell<bool>,
         /// Whether the answer to a batch says that copies are left.
         pub(in crate::map) copies_left: bool,
+        /// What it says of the readings that a batch took back.
+        pub(in crate::map) taken_back: Option<Value>,
         pub(in crate::map) max_file: Option<u64>,
         pub(in crate::map) page_rows: usize,
+        /// The bodies of `home_ingest` and `home_forget`, the jobs that were asked
+        /// for, and the next answer of each.
+        pub(in crate::map) ingests: RefCell<Vec<Value>>,
+        pub(in crate::map) forgets: RefCell<Vec<Value>>,
+        pub(in crate::map) asked: RefCell<Vec<String>>,
+        pub(in crate::map) ingest_replies: RefCell<VecDeque<Result<Value, ToolError>>>,
+        pub(in crate::map) jobs: RefCell<VecDeque<Result<Value, ToolError>>>,
+        pub(in crate::map) forget_replies: RefCell<VecDeque<Result<Value, ToolError>>>,
+        /// The names of the calls, in their order.
+        pub(in crate::map) log: RefCell<Vec<&'static str>>,
     }
 
     type OnPut = Box<dyn FnMut(&Value)>;
@@ -547,13 +718,21 @@ pub(super) mod tests {
         }
 
         pub(in crate::map) fn bodies(&self) -> Vec<Value> {
-            let all = [&self.lists, &self.applies, &self.chooses, &self.puts];
+            let all = [
+                &self.lists,
+                &self.applies,
+                &self.chooses,
+                &self.puts,
+                &self.ingests,
+                &self.forgets,
+            ];
             all.iter().flat_map(|sent| sent.borrow().clone()).collect()
         }
     }
 
     impl MapBackend for InMemory {
         async fn list(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.log.borrow_mut().push("home_list");
             self.lists.borrow_mut().push(arguments.clone());
             if *self.lists_fail.borrow() {
                 return Err(ToolError {
@@ -583,7 +762,8 @@ pub(super) mod tests {
                         "parent": row.parent, "name": row.name, "present": row.present,
                         "dev": row.dev, "ino": row.ino, "btime": row.btime,
                         "closed": row.closed, "repo": row.repo, "size": row.size,
-                        "mtime": row.mtime, "link": row.link,
+                        "mtime": row.mtime, "link": row.link, "state": row.state,
+                        "content_hash": row.content_hash,
                         "first_seen": "2026-12-24T10:11:12.000000000Z",
                     })
                 })
@@ -597,6 +777,7 @@ pub(super) mod tests {
         }
 
         async fn apply(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.log.borrow_mut().push("home_apply");
             self.applies.borrow_mut().push(arguments.clone());
             let refused = |code: &str, message: &str| {
                 Err(ToolError {
@@ -622,6 +803,11 @@ pub(super) mod tests {
                     if self.copies_left {
                         reply["copies_left"] = json!(true);
                     }
+                    if let Some(taken) = &self.taken_back {
+                        reply["withheld"] = taken.clone();
+                        reply["readings_left"] = json!(true);
+                        reply["names_left"] = json!(true);
+                    }
                     reply
                 })
         }
@@ -634,6 +820,7 @@ pub(super) mod tests {
 
         /// Pages over all rows, as the backend does, so one can hold no chosen file.
         async fn chosen(&self, cursor: Option<String>) -> Result<Value, ToolError> {
+            self.log.borrow_mut().push("home_list chosen");
             let from: usize = cursor.map_or(0, |cursor| cursor.parse().unwrap());
             let stored = self.model.borrow().stored();
             let uploads = self.uploads.borrow();
@@ -653,6 +840,7 @@ pub(super) mod tests {
         }
 
         async fn put(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.log.borrow_mut().push("home_put");
             self.puts.borrow_mut().push(arguments.clone());
             if let Some(Some(error)) = self.answers.borrow_mut().pop_front() {
                 return Err(error);
@@ -662,6 +850,27 @@ pub(super) mod tests {
                 then(&arguments);
             }
             Ok(answer)
+        }
+
+        async fn ingest(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.log.borrow_mut().push("home_ingest");
+            self.ingests.borrow_mut().push(arguments);
+            let reply = self.ingest_replies.borrow_mut().pop_front();
+            reply.expect("no other job is started")
+        }
+
+        async fn job(&self, job_id: &str) -> Result<Value, ToolError> {
+            self.log.borrow_mut().push("ingest_status");
+            self.asked.borrow_mut().push(job_id.into());
+            let reply = self.jobs.borrow_mut().pop_front();
+            reply.expect("no other answer is asked for")
+        }
+
+        async fn forget(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.log.borrow_mut().push("home_forget");
+            self.forgets.borrow_mut().push(arguments);
+            let reply = self.forget_replies.borrow_mut().pop_front();
+            reply.expect("no other page is asked for")
         }
     }
 
@@ -673,10 +882,12 @@ pub(super) mod tests {
     const REAL: Asked = Asked {
         dry_run: false,
         allow_large_removal: false,
+        tell: None,
     };
     const DRY: Asked = Asked {
         dry_run: true,
         allow_large_removal: false,
+        tell: None,
     };
 
     pub(in crate::map) async fn map_with(
@@ -789,6 +1000,15 @@ pub(super) mod tests {
             async fn put(&self, _: Value) -> Result<Value, ToolError> {
                 unreachable!("a map run sends no file")
             }
+            async fn ingest(&self, _: Value) -> Result<Value, ToolError> {
+                unreachable!("a map run reads nothing")
+            }
+            async fn job(&self, _: &str) -> Result<Value, ToolError> {
+                unreachable!("a map run reads nothing")
+            }
+            async fn forget(&self, _: Value) -> Result<Value, ToolError> {
+                unreachable!("a map run forgets nothing")
+            }
             async fn apply(&self, _: Value) -> Result<Value, ToolError> {
                 unreachable!("nothing is sent after a refused read")
             }
@@ -828,6 +1048,202 @@ pub(super) mod tests {
         // What is stored now, and not what would be.
         assert_eq!((summary.stored, summary.revision), (3, 1));
         assert!(summary.dry_run);
+    }
+
+    fn sha(text: &str) -> String {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(text);
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// Three files of one size are missing or new, and one of them was read.
+    fn read_and_copied(root: &Path, backend: &InMemory) {
+        let mut model = backend.model.borrow_mut();
+        model.set_read_of("a/paper.md", &sha("the text"));
+        drop(model);
+        std::fs::remove_dir_all(root.join("a")).unwrap();
+        put(root, "b/copy.md", "the text");
+        put(root, "b/other.md", "not this");
+    }
+
+    #[tokio::test]
+    async fn only_candidates_are_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "a/paper.md", "the text");
+        put(root, "long.md", "a longer text");
+        put(root, "same size.md", "8 bytes.");
+        let backend = InMemory::new();
+        map(&backend, root).await;
+        read_and_copied(root, &backend);
+        put(root, "b/new and long.md", "another longer text");
+        let key = backend.model.borrow().key("a/paper.md");
+        // What is opened of these stops nothing, so the count is what tells.
+        let shut = ["long.md", "same size.md", "b/new and long.md"];
+        let _locked = shut.map(|path| Locked::new(root.join(path)));
+
+        let settings = Settings::default();
+        let dry = run(&backend, &walk(root, &settings), &settings, DRY).await;
+        assert_eq!(dry.unwrap().hashed, Hashed { files: 2, bytes: 0 });
+        // Two are of the right size, and one of them has the bytes.
+        let summary = map(&backend, root).await;
+        assert_eq!(
+            summary.hashed,
+            Hashed {
+                files: 2,
+                bytes: 16
+            }
+        );
+        assert_eq!(backend.model.borrow().key("b/copy.md"), key);
+        let ops = summary.sent.ops;
+        assert_eq!((ops.moves, ops.change, ops.back), (1, 1, 0));
+        assert_eq!(map(&backend, root).await.hashed, Hashed::default());
+    }
+
+    /// Six files that were read are gone, and there are six new ones.
+    async fn six_replaced(root: &Path, new: impl Fn(usize) -> String) -> InMemory {
+        let text = |n: usize| format!("the text {n}");
+        for n in 0..6 {
+            put(root, &format!("old/{n}.md"), &text(n));
+        }
+        let backend = InMemory::new();
+        map(&backend, root).await;
+        for n in 0..6 {
+            let mut model = backend.model.borrow_mut();
+            model.set_read_of(&format!("old/{n}.md"), &sha(&text(n)));
+        }
+        std::fs::remove_dir_all(root.join("old")).unwrap();
+        for n in 0..6 {
+            put(root, &format!("new/n{n}.md"), &new(n));
+        }
+        backend
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_moved_files_says_that_the_stop_depends_on_their_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = six_replaced(dir.path(), |n| format!("the text {n}")).await;
+        let settings = Settings::default();
+        let walk = walk(dir.path(), &settings);
+        let dry = run(&backend, &walk, &settings, DRY).await.unwrap();
+        assert_eq!((dry.would_stop, dry.stop_depends_on_bytes), (None, true));
+        assert_eq!(dry.hashed, Hashed { files: 6, bytes: 0 });
+        // And a real run finds them again.
+        let real = run(&backend, &walk, &settings, REAL).await.unwrap();
+        assert_eq!((real.sent.ops.moves, real.sent.ops.gone), (6, 1));
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_unrelated_files_says_that_a_real_one_would_stop() {
+        let settings = Settings::default();
+        // Of another size, so no file has to be opened to know it.
+        let dir = tempfile::tempdir().unwrap();
+        let backend = six_replaced(dir.path(), |n| format!("something else {n}")).await;
+        let seen = walk(dir.path(), &settings);
+        let dry = run(&backend, &seen, &settings, DRY).await.unwrap();
+        assert_eq!(
+            (dry.would_stop, dry.stop_depends_on_bytes),
+            (Some(true), false)
+        );
+        assert!(run(&backend, &seen, &settings, REAL).await.is_err());
+
+        // One of the same size cannot make up for the five others. All six could, and
+        // then only their bytes tell.
+        for (same, firm) in [(1, true), (6, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let new = |n| {
+                if n < same {
+                    format!("not that {n}")
+                } else {
+                    "x".into()
+                }
+            };
+            let backend = six_replaced(dir.path(), new).await;
+            let seen = walk(dir.path(), &settings);
+            let dry = run(&backend, &seen, &settings, DRY).await.unwrap();
+            assert_eq!(dry.would_stop, firm.then_some(true), "{same}");
+            assert_eq!(dry.stop_depends_on_bytes, !firm, "{same}");
+            assert!(run(&backend, &seen, &settings, REAL).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_candidate_that_cannot_be_read_is_a_new_file() {
+        if is_superuser() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "a/paper.md", "the text");
+        put(root, "x", "");
+        let backend = InMemory::new();
+        map(&backend, root).await;
+        read_and_copied(root, &backend);
+        let _locked = Locked::new(root.join("b/copy.md"));
+        let summary = map(&backend, root).await;
+        assert_eq!(summary.hashed, Hashed { files: 1, bytes: 8 });
+        assert_eq!((summary.sent.ops.add, summary.sent.ops.moves), (3, 0));
+    }
+
+    #[tokio::test]
+    async fn no_request_holds_the_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "a/paper.md", "the text");
+        let backend = InMemory::new();
+        map(&backend, root).await;
+        read_and_copied(root, &backend);
+        let summary = map(&backend, root).await;
+        assert_eq!(summary.hashed.files, 2);
+        let summary = serde_json::to_value(&summary).unwrap();
+        for body in backend.bodies().iter().chain([&summary]) {
+            let text = body.to_string();
+            for hash in [sha("the text"), sha("not this")] {
+                assert!(!text.contains(&hash), "{text}");
+            }
+        }
+    }
+
+    /// The home folder was copied to another machine, and one file was moved there.
+    #[tokio::test]
+    async fn a_new_machine_keeps_every_key() {
+        let old = tempfile::tempdir().unwrap();
+        let files = [
+            ("Papers/a.md", "one"),
+            ("Papers/old/b.md", "two two"),
+            ("app/main.py", "three"),
+            ("moved.md", "the text"),
+        ];
+        for (path, text) in files {
+            put(old.path(), path, text);
+        }
+        let backend = InMemory::new();
+        map(&backend, old.path()).await;
+        let mut keys = Vec::new();
+        for (path, text) in files {
+            backend.model.borrow_mut().set_read_of(path, &sha(text));
+            keys.push(backend.model.borrow().key(path));
+        }
+        let new = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            put(new.path(), &path.replace("moved", "app/moved"), text);
+        }
+        let settings = Settings::default();
+        let mut walk = walk(new.path(), &settings);
+        for entry in &mut walk.entries {
+            // Only on the way to a file that is hashed has the disk to agree.
+            if entry.name != "app" && entry.name != "moved.md" && entry.parent.is_some() {
+                entry.dev += 1;
+            }
+        }
+        let summary = run(&backend, &walk, &settings, REAL).await.unwrap();
+        let ops = &summary.sent.ops;
+        assert_eq!((ops.add, ops.gone, ops.moves), (0, 0, 1));
+        assert_eq!(summary.hashed.files, 1);
+        for ((path, _), key) in files.iter().zip(keys) {
+            let path = path.replace("moved", "app/moved");
+            assert_eq!(backend.model.borrow().key(&path), key, "{path}");
+        }
     }
 
     /// The whole of what leaves the machine, field by field.
@@ -1005,6 +1421,119 @@ pub(super) mod tests {
         }
     }
 
+    /// What a person does to make a file private: they move it to where the map does not
+    /// look. Then its name and its text are still in the graph, and they are told.
+    #[tokio::test]
+    async fn files_that_were_read_and_left_the_map_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for path in ["moved.md", "ignored.md", "deleted.md", "never read.md"] {
+            put(root, path, path);
+        }
+        for path in ["diary/x.md", "stays/y.md", "shut/z.md"] {
+            put(root, path, path);
+        }
+        let backend = InMemory::new();
+        map(&backend, root).await;
+        for path in [
+            "moved.md",
+            "ignored.md",
+            "deleted.md",
+            "diary/x.md",
+            "stays/y.md",
+        ] {
+            backend.model.borrow_mut().set_read(path);
+        }
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+        std::fs::create_dir_all(root.join("Safe")).unwrap();
+        std::fs::rename(root.join("moved.md"), root.join("Safe/moved.md")).unwrap();
+        std::fs::remove_file(root.join("deleted.md")).unwrap();
+        std::fs::remove_file(root.join("never read.md")).unwrap();
+        put(root, ".hadesignore", "ignored.md\n");
+        // The settings take back what was read below the diary, so it is not counted.
+        let settings = Settings {
+            private: vec!["Safe".into(), "diary".into()],
+            ..Settings::default()
+        };
+        let summary = map_with(&backend, root, &settings).await;
+        assert_eq!(summary.gone_and_read, 3);
+        // It is told until the person has decided, and a file that is back is not.
+        put(root, "deleted.md", "back");
+        let dry = run(&backend, &walk(root, &settings), &settings, DRY).await;
+        assert_eq!(dry.unwrap().gone_and_read, 2);
+        assert_eq!(map_with(&backend, root, &settings).await.gone_and_read, 2);
+        assert_eq!(map_with(&backend, root, &settings).await.gone_and_read, 2);
+    }
+
+    /// A slip in the settings takes text out of the graph. A dry run says how much, and a
+    /// real one says it before it sends, and goes on.
+    #[tokio::test]
+    async fn what_the_settings_would_take_back_is_told_first() {
+        thread_local! {
+            static TOLD: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) };
+        }
+        let tell: fn(&str) = |line| TOLD.with_borrow_mut(|told| told.push(line.into()));
+        let real = Asked {
+            tell: Some(tell),
+            ..REAL
+        };
+        for (closed, large) in [(2, false), (6, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let backend = InMemory::new();
+            let place = |n: usize| match n < closed {
+                true => format!("Taxes/{n}.md"),
+                false => format!("Notes/{n}.md"),
+            };
+            for n in 0..10 {
+                put(root, &place(n), "");
+            }
+            put(root, "Taxes/never read.md", "");
+            map(&backend, root).await;
+            for n in 0..10 {
+                backend.model.borrow_mut().set_read(&place(n));
+            }
+            let settings = Settings {
+                private: vec!["Taxes".into()],
+                ..Settings::default()
+            };
+            let now = walk(root, &settings);
+            let dry = run(&backend, &now, &settings, DRY).await.unwrap();
+            assert_eq!(dry.would_take_back, Some(closed as u64));
+            assert!(TOLD.with_borrow(Vec::is_empty));
+            let done = run(&backend, &now, &settings, real).await.unwrap();
+            assert_eq!(done.would_take_back, None);
+            assert!(done.sent.ops.gone > 0);
+            let told = TOLD.take();
+            assert_eq!(told.len(), usize::from(large), "{told:?}");
+            assert!(
+                told.iter()
+                    .all(|line| line.contains("make 6 of the 10 files"))
+            );
+        }
+        assert!(is_large_taking_back(100, 100_000) && !is_large_taking_back(99, 100_000));
+    }
+
+    /// Two batches, and the numbers of both are told (g13 step 3).
+    #[tokio::test]
+    async fn what_the_backend_took_back_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..=BATCH_OPS {
+            put(dir.path(), &format!("{n}.md"), "");
+        }
+        let backend = InMemory {
+            taken_back: Some(json!({"rows": 3, "readings": 2, "links_cut": 1})),
+            ..InMemory::new()
+        };
+        let summary = map(&backend, dir.path()).await;
+        let told = TakenBack {
+            readings: 4,
+            links_cut: 2,
+        };
+        assert_eq!(summary.taken_back, told);
+        assert!(summary.readings_left && summary.names_left);
+    }
+
     #[tokio::test]
     async fn the_summary_counts_what_was_walked_and_sent() {
         let dir = tempfile::tempdir().unwrap();
@@ -1022,7 +1551,9 @@ pub(super) mod tests {
             "walked": {"folders": 4, "files": 2, "links": 1, "closed": 2},
             "skipped": {"not_utf8": 0, "special": 1, "vanished": 0, "name_too_long": 0},
             "rules": {"left_out": 1, "notices": 1},
-            "stored": 6, "kept": 0, "copies_left": false,
+            "stored": 6, "kept": 0, "hashed": {"files": 0, "bytes": 0}, "copies_left": false,
+            "taken_back": {"readings": 0, "links_cut": 0}, "gone_and_read": 0,
+            "readings_left": false,
             "sent": {"add": 6, "move": 0, "change": 0, "gone": 0, "back": 0,
                      "batches": 1, "bytes": bytes},
             "content_bytes_sent": 0, "revision": 1, "dry_run": false,

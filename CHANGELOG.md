@@ -19,6 +19,54 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Reading the chosen files of a home map into the user's own database (g13 step 3).
+  One detached job reads the documents and the code of the kept copies, under keys of
+  the home map, so a file that is moved or renamed is not embedded again. Each file has
+  an edge from its row to what was read from it, and its state says whether that is
+  still what is on the disk. At most 20,000 files are read in one job and one job
+  runs for each user. A read of named files reads those alone. Code is read as text: no
+  build, no language server and no program of the project is started. A read that was
+  cut off is finished by the next one. A file that cannot be read, or at which the
+  process ended, is named by each read and holds up no other. New error code:
+  `READ_REFUSED`.
+- A code file with more than 1,000 levels of nesting is stored as text and not parsed, in
+  every code ingest (g13 step 3). Until now a few kilobytes of parentheses could end the
+  whole process with a stack overflow. Files are parsed on a thread with a larger stack.
+- `home_ingest` and `home_forget`, two MCP tools and daemon commands (g13 step 3). The
+  first starts a read of the chosen files, all of them or 1 to 20 by key, and counts
+  them with `dry_run`. The second removes what was read from files that are gone or not
+  chosen, 50 at a time, and first says what hangs on them. Both need the user's own
+  login: an agent of the user is refused, a dry run too.
+- `hades-viewer map ingest` (g13 step 3): map, upload and read the chosen files into the
+  user's own graph, one job after the other until none is left. It has a dry run, reads
+  everything again with `--again`, and names each file that could not be read by its
+  place. The job goes on when the program ends.
+- `hades-viewer map forget` (g13 step 3): list the files that were read and are gone, by
+  their last place, and remove what was read of them with `--yes`. Gone is a file that
+  was deleted, or moved or hidden to where the map does not look. `--with-links` and
+  `--not-chosen` take more. `hades-viewer map` says at the end of each run how many such
+  files there are, because their text is still in the graph, and counts them in
+  `gone_and_read`.
+- `hades-viewer map` knows a file again by its bytes (g13 step 3). A new file of the size
+  of a missing one that the backend has read is hashed on the user's machine. With the
+  same hash it keeps its row, its reading and its links, on a new computer too. The hash
+  is not sent, and the summary counts such files in `hashed`. `back` in `home.apply` has
+  the optional fields `parent` and `name`, for a file that returns at another place.
+- A search hit and a figure that were read from the home map say where their file is
+  now: `home_file` and `source_rel`, with `places_state` for the whole reply (g13 step
+  3). A search with no hit from a home map makes no query for places. `db_figure` makes
+  such a picture from the kept copy in the user's own folder.
+- A code ingest no longer writes the row of a file that it did not change and whose
+  relationships are complete (g13 step 3). Until now each run gave it a new revision.
+- `hades-viewer map` takes back what was read of a folder that the settings make private
+  or closed now (g13 step 3). It sends the keys of the rows with that reason, and the
+  backend removes their names, copies, text, chunks, vectors, symbols, edges and
+  pictures. A link that somebody made to such a reading stays, its end gets a key without
+  the file's name, and the run says how many. Workspaces and guided readings lose the
+  name too, and `names_left` says when that is not done yet. A dry run says how many files would lose their text, and a real run says it
+  first when they are many. A file that was only deleted keeps its reading. `gone` in
+  `home.apply` has the optional field `reason`, and the reply `withheld` and
+  `readings_left`. See `docs/daemon-protocol.md`.
 - Choosing what is read from the home folder, and taking the chosen files (g13 step
   2). The daemon command `home.choose` sets, removes and lists choices on folders and
   files, with file name patterns. `home.put` takes a chosen file in parts of at most
@@ -742,6 +790,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- **A client with its own database account ingests by no path** (g13 step 3).
+  `ingest_start` is refused to it, and `db_figure` shows it only the pictures in its own
+  folder. The ingest and attach folders of the endpoint are shared by all clients, so
+  one user could read what another put there. Its files come through `home_ingest`.
 - **Breaking:** `hades-viewer serve` is a client of the MCP endpoint (g9 step 2). It
   runs on the user's own machine, with no `hades` binary, no ArangoDB access and no
   ssh tunnel, and reads that user's one database. It takes `--mcp-endpoint` and

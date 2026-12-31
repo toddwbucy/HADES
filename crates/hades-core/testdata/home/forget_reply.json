@@ -1,0 +1,16 @@
+{
+  "dry_run": true,
+  "removed": 0,
+  "kept_for_links": 1,
+  "next": null,
+  "readings": [
+    {
+      "file": "e91b4d7a06c352f8b4a9d1c70e8f2a36",
+      "reading": "documents/e91b4d7a06c352f8b4a9d1c70e8f2a36",
+      "name": "a.pdf",
+      "why": "gone",
+      "links": {"notes_edges": 2},
+      "done": false
+    }
+  ]
+}

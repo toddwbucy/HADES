@@ -1,10 +1,14 @@
 //! Persisted phases and detached ownership of ingestion startup/completion.
-use super::{COLLECTION, Reservation, process::Process};
+use super::{COLLECTION, NotAdmitted, Reservation, process::Process};
 use crate::config::HadesConfig;
 use crate::db::{ArangoPool, crud, query};
 use crate::dispatch::HandlerError;
+use crate::home::HomeRead;
+use crate::home::files::UserFiles;
+use crate::home::reading::{self, Which};
 use futures::FutureExt;
 use serde_json::{Value, json};
+use std::os::unix::process::ExitStatusExt;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -216,12 +220,337 @@ async fn start_with(
         row,
         command,
         reservation,
-        state_file,
+        Leftovers::Checkpoint(state_file),
         reply,
     ));
     receive
         .await
         .map_err(|_| service("ingest startup owner stopped"))?
+}
+
+/// Start the child that reads one user's chosen files (g13 step 3).
+///
+/// The row names no path and no file but by key: a job row stays when a file is made
+/// private later.
+pub(crate) async fn start_home(
+    pool: &ArangoPool,
+    config: &HadesConfig,
+    files: UserFiles,
+    which: Which,
+) -> Result<Value, HandlerError> {
+    let exe = std::env::current_exe().map_err(service)?;
+    start_home_with(
+        pool,
+        config,
+        files,
+        which,
+        tokio::process::Command::new(exe),
+    )
+    .await
+}
+
+async fn start_home_with(
+    pool: &ArangoPool,
+    config: &HadesConfig,
+    files: UserFiles,
+    which: Which,
+    mut command: tokio::process::Command,
+) -> Result<Value, HandlerError> {
+    let database = config.effective_database().map_err(service)?.to_owned();
+    if database != pool.database() {
+        return Err(service(
+            "ingestion configuration and selected database differ",
+        ));
+    }
+    let reservation = super::reserve(&files.user_path()).map_err(|why| match why {
+        NotAdmitted::Overlap => read_runs(),
+        NotAdmitted::Full(limit) => HandlerError::ReadRefused {
+            reason: "busy",
+            detail: format!(
+                "{limit} ingest jobs are running on this backend, and it runs {limit} at a time"
+            ),
+        },
+        NotAdmitted::Unavailable | NotAdmitted::Closing => service(why),
+    })?;
+    if let Err(error) = crud::create_collection(pool, COLLECTION, Some(2)).await
+        && error.kind() != crate::db::ArangoErrorKind::Conflict
+    {
+        return Err(service(format!("cannot prepare ingest records: {error}")));
+    }
+
+    let job = format!("{:032x}", rand::random::<u128>());
+    let row = json!({"_key":job,"kind":HOME,"status":"starting","owner_instance":super::instance(),
+        "database":database,"older_than":which.older_than,"files":which.only,
+        "started_at":chrono::Utc::now().to_rfc3339()});
+    let mut child_config = config.clone();
+    child_config.ingest_binding = Some(super::Binding::Legacy);
+    child_config.home_read = Some(HomeRead {
+        files: files.clone(),
+        job: job.clone(),
+        which,
+    });
+    let snapshot = crate::config::snapshot::Snapshot::new(&child_config).map_err(service)?;
+    let fd = snapshot.inherit(&mut command);
+    command.arg("--resolved-config-fd").arg(fd.to_string());
+    command.arg("ingest");
+    match &config.gpu.cuda_visible_devices {
+        Some(mask) => command.env("CUDA_VISIBLE_DEVICES", mask),
+        None => command.env_remove("CUDA_VISIBLE_DEVICES"),
+    };
+    reservation.identify(&database, &job).map_err(service)?;
+    let (reply, receive) = oneshot::channel();
+    // As above: the owner is there before the first write of the row.
+    tokio::spawn(own_start(
+        pool.clone(),
+        row,
+        command,
+        reservation,
+        Leftovers::Home { files, job },
+        reply,
+    ));
+    receive
+        .await
+        .map_err(|_| service("ingest startup owner stopped"))?
+}
+
+/// The `kind` of a job that reads a user's chosen files.
+const HOME: &str = "home";
+
+pub(crate) fn read_runs() -> HandlerError {
+    HandlerError::ReadRefused {
+        reason: "busy",
+        detail: "a read of this user's chosen files is running".into(),
+    }
+}
+
+/// End the rows of reads whose process has died, and remove their trees. And settle the
+/// marks of ended reads whose owner could not: the next read would blame their files.
+/// For whoever holds the user's read lock: no read runs then.
+///
+/// A read that this service still owns is left alone: its outcome is on its way.
+pub(crate) async fn close_dead_reads(
+    pool: &ArangoPool,
+    files: &UserFiles,
+) -> Result<(), HandlerError> {
+    let found = query::query_fold(
+        pool,
+        "FOR j IN hades_ingest_jobs FILTER j.kind == @kind \
+           AND (j.status IN ['starting','running'] OR j.unsettled != null) \
+           LIMIT 100 RETURN {job: j._key, \
+             unsettled: j.status IN ['starting','running'] ? null : j.unsettled}",
+        json!({"kind": HOME}),
+        query::FoldLimits {
+            batch_size: 100,
+            response_bytes: 64 * 1024,
+            max_rows: 100,
+            server_memory_bytes: 8 * 1024 * 1024,
+        },
+        Vec::new(),
+        |jobs: &mut Vec<(String, Value)>, mut found: Value| {
+            let job = found["job"].as_str().map(String::from);
+            jobs.extend(job.map(|job| (job, found["unsettled"].take())));
+            Ok(())
+        },
+        (),
+    )
+    .await;
+    let jobs = match found {
+        Ok(jobs) => jobs,
+        // No job ever ran here.
+        Err(crate::db::ArangoError::Api {
+            error_num: 1203, ..
+        }) => return Ok(()),
+        Err(error) => return Err(service(format!("cannot look for ended reads: {error}"))),
+    };
+    for (job, unsettled) in jobs {
+        if super::owns(pool.database(), &job) {
+            continue;
+        }
+        // Before its row is closed, so that a failure here is made good the next time.
+        if unsettled == ITSELF {
+            reading::ended(pool, &job).await?;
+        } else {
+            reading::ended_from_outside(pool, &job).await?;
+        }
+        let update = if unsettled.is_null() {
+            failed("the backend stopped while this read was running")
+        } else {
+            json!({"unsettled": null})
+        };
+        if !persist(pool, &job, &update).await {
+            return Err(service("an ended read could not be closed"));
+        }
+        remove_tree(files, &job).await;
+    }
+    Ok(())
+}
+
+async fn remove_tree(files: &UserFiles, job: &str) {
+    let (files, name) = (files.clone(), job.to_owned());
+    let removed = tokio::task::spawn_blocking(move || files.remove_view(&name)).await;
+    if !matches!(removed, Ok(Ok(()))) {
+        // The next read and the next start of the daemon remove it.
+        tracing::warn!(job, "the named tree of an ended read was not removed");
+    }
+}
+
+/// What a child leaves on the disk. The owner removes it, because a child that is
+/// stopped cannot.
+enum Leftovers {
+    /// A job is never resumed, so its checkpoint has no reader once it ends.
+    Checkpoint(PathBuf),
+    /// The names of the copies that a home read took.
+    Home { files: UserFiles, job: String },
+}
+
+impl Leftovers {
+    async fn remove(&self) {
+        match self {
+            Self::Checkpoint(file) => {
+                let _ = std::fs::remove_file(file);
+            }
+            Self::Home { files, job } => remove_tree(files, job).await,
+        }
+    }
+
+    fn outcome(&self, output: super::process::Output) -> Value {
+        match self {
+            Self::Checkpoint(_) => outcome(output),
+            Self::Home { files, .. } => home_outcome(output, files),
+        }
+    }
+}
+
+/// How the process of a home read ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// By itself, with a report.
+    Itself,
+    /// Something outside of it ended it: this service, its time limit or a person.
+    Outside,
+    /// It died. A file did that most likely, by the depth of its nesting or its need
+    /// for memory.
+    Died,
+}
+
+impl End {
+    /// `None`: this service ended it.
+    fn of(output: Option<&super::process::Output>) -> Self {
+        // Nothing in a process sends itself one of these: hangup, interrupt, terminate.
+        const ASKED_TO_END: [i32; 3] = [1, 2, 15];
+        let Some(output) = output else {
+            return Self::Outside;
+        };
+        if output
+            .status
+            .signal()
+            .is_some_and(|signal| ASKED_TO_END.contains(&signal))
+        {
+            Self::Outside
+        } else if serde_json::from_slice::<Value>(&output.stdout).is_ok() {
+            Self::Itself
+        } else {
+            Self::Died
+        }
+    }
+}
+
+/// How the process of a home read ended, for the log of this service. No text of the
+/// process is in it, because that can name a file.
+fn log_end(job: &str, end: End, output: Option<&super::process::Output>) {
+    let code = output.and_then(|output| output.status.code());
+    let signal = output.and_then(|output| output.status.signal());
+    if end == End::Itself {
+        tracing::info!(job, ?code, "a home read ended");
+    } else {
+        tracing::warn!(
+            job,
+            ?end,
+            ?code,
+            ?signal,
+            "a home read ended without a report"
+        );
+    }
+}
+
+/// The values of `unsettled` in the row of a read, by how it ended.
+const ITSELF: &str = "itself";
+const OUTSIDE: &str = "outside";
+
+/// Settle the marks of a home read on the files that it was at when it ended. After a
+/// death they stay: the next read finds them, and names the file.
+///
+/// The answer is what its row must say in `unsettled` when that failed. Then
+/// [`close_dead_reads`] settles them before another read starts.
+async fn end_marks(pool: &ArangoPool, job: &str, end: End) -> Option<&'static str> {
+    let settled = async {
+        match end {
+            End::Itself => reading::ended(pool, job).await,
+            End::Outside => reading::ended_from_outside(pool, job).await,
+            End::Died => Ok(()),
+        }
+    };
+    if !matches!(timeout(WRITE_TIMEOUT, settled).await, Ok(Ok(()))) {
+        tracing::warn!(job, "the marks of an ended read were not settled yet");
+        return Some(if end == End::Itself { ITSELF } else { OUTSIDE });
+    }
+    None
+}
+
+/// Write how a job ended, and free its tree before that: see [`own_start`]. With marks
+/// that are not settled the tree is freed after it, because another read must find
+/// `unsettled` in the row.
+async fn close(
+    pool: &ArangoPool,
+    job: &str,
+    mut update: Value,
+    unsettled: Option<&str>,
+    reservation: &Reservation,
+) {
+    if let Some(end) = unsettled {
+        update["unsettled"] = json!(end);
+        persist(pool, job, &update).await;
+        reservation.release_tree();
+    } else {
+        reservation.release_tree();
+        persist(pool, job, &update).await;
+    }
+}
+
+/// The text for a home read that ended without a report.
+const NO_REPORT: &str = "it ended without a report. The next read names the file it was at, \
+     and goes on with the others";
+
+/// [`outcome`] of a home read. What the child wrote to stderr is dropped: it names
+/// files, the row stays when one of them is made private, and no one cleans it. The
+/// envelope says what failed, by key. The log of this service has the job and how its
+/// process ended, and no text of it.
+fn home_outcome(output: super::process::Output, files: &UserFiles) -> Value {
+    let died = End::of(Some(&output)) == End::Died;
+    let mut row = outcome(output);
+    if let Some(detail) = row["detail"].as_str() {
+        let first = detail.lines().next().unwrap_or_default().to_owned();
+        let told = row["result"]["data"]["error"].as_str();
+        row["detail"] = match told {
+            Some(told) => json!(format!("{first}\n{told}")),
+            None if died => json!(format!("{first}\n{NO_REPORT}")),
+            None => json!(first),
+        };
+    }
+    without_folder(&mut row, &files.user_path().to_string_lossy());
+    row
+}
+
+/// Take a user's folder out of every text of `value`.
+fn without_folder(value: &mut Value, folder: &str) {
+    match value {
+        Value::String(text) if text.contains(folder) => *text = text.replace(folder, "<files>"),
+        Value::Array(items) => items.iter_mut().for_each(|one| without_folder(one, folder)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|one| without_folder(one, folder)),
+        _ => {}
+    }
 }
 
 /// Require synchronous, primary-only job history before admitting a managed worker.
@@ -272,7 +601,7 @@ async fn own_start(
     row: Value,
     mut command: tokio::process::Command,
     reservation: Reservation,
-    state_file: PathBuf,
+    leftovers: Leftovers,
     reply: oneshot::Sender<Result<Value, HandlerError>>,
 ) {
     let job = row["_key"]
@@ -329,32 +658,45 @@ async fn own_start(
         Err(()) => {
             // The child may have checkpointed before confirmation failed. It is
             // reaped by now, so it cannot write the file again after this.
-            let _ = std::fs::remove_file(&state_file);
-            reservation.release_tree();
-            persist(
-                &pool,
-                job,
-                &failed("ingest stopped because running state was not confirmed"),
-            )
-            .await;
+            let unsettled = match &leftovers {
+                Leftovers::Home { .. } => end_marks(&pool, job, End::Outside).await,
+                Leftovers::Checkpoint(_) => None,
+            };
+            leftovers.remove().await;
+            let update = failed("ingest stopped because running state was not confirmed");
+            close(&pool, job, update, unsettled, &reservation).await;
             let _ = reply.send(Err(service(
                 "ingest running state not confirmed; child stopped",
             )));
             return;
         }
     };
-    let _ = reply.send(Ok(json!({"job_id":job,"status":"running","database":row["database"],"path":row["path"],"source_git":row["source_git"],"profile_pin":row["profile_pin"],"pid":pid,"poll":"ingest.status"})));
-    let update = match child.finish(shutdown).await {
-        Ok(output) => outcome(output),
+    let started = match &leftovers {
+        Leftovers::Checkpoint(_) => {
+            json!({"job_id":job,"status":"running","database":row["database"],"path":row["path"],"source_git":row["source_git"],"profile_pin":row["profile_pin"],"pid":pid,"poll":"ingest.status"})
+        }
+        Leftovers::Home { .. } => {
+            json!({"job_id":job,"status":"running","database":row["database"],"poll":"ingest_status"})
+        }
+    };
+    let _ = reply.send(Ok(started));
+    let finished = child.finish(shutdown).await;
+    // Before another read can start: it looks for the marks that this one left.
+    let mut unsettled = None;
+    if let Leftovers::Home { .. } = &leftovers {
+        let end = End::of(finished.as_ref().ok());
+        log_end(job, end, finished.as_ref().ok());
+        unsettled = end_marks(&pool, job, end).await;
+    }
+    let update = match finished {
+        Ok(output) => leftovers.outcome(output),
         Err(error) => failed(&error.to_string()),
     };
-    // A job is never resumed, so its checkpoint has no reader once it ends.
-    let _ = std::fs::remove_file(&state_file);
+    leftovers.remove().await;
     // The child is reaped. A client may read this outcome and start the next job
     // over the same tree before this write returns, so the tree is freed first; the
     // reservation, dropped on return, still holds shutdown drain over the write.
-    reservation.release_tree();
-    persist(&pool, job, &update).await;
+    close(&pool, job, update, unsettled, &reservation).await;
 }
 
 async fn confirm_child_running<E>(
@@ -431,7 +773,7 @@ fn outcome(output: super::process::Output) -> Value {
         let reason = if output.status.success() {
             "ingest returned malformed JSON".to_owned()
         } else {
-            format!("exit status {}", output.status)
+            output.status.to_string()
         };
         Some(format!("{reason}\n{diagnostic}"))
     };
@@ -524,6 +866,91 @@ mod tests {
 
     fn history_indexes() -> Value {
         json!({"indexes":[{"type":"primary","unique":true,"fields":["_key"]}]})
+    }
+
+    fn users_folder() -> UserFiles {
+        let limits = crate::home::files::FileLimits {
+            max_file: 1,
+            max_user: 1,
+            reserve: 0,
+        };
+        let root = std::path::Path::new("/srv/hades/files");
+        UserFiles::for_database(root, "alpha_kb", limits).unwrap()
+    }
+
+    fn ended(code: i32, stdout: Value, stderr: &str) -> crate::ingest_jobs::process::Output {
+        crate::ingest_jobs::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_string().into_bytes(),
+            stderr_tail: stderr.as_bytes().to_vec(),
+            stderr_bytes: stderr.len() as u64,
+        }
+    }
+
+    /// The row of a job can be read by the user's agents, and it stays when a file is
+    /// made private later (g13 step 3).
+    #[test]
+    fn the_users_folder_and_the_log_of_a_read_are_in_no_row() {
+        let folder = "/srv/hades/files/alpha_kb";
+        let failed = json!({"key": "k", "reason": "extract",
+            "detail": format!("cannot open {folder}/view-1/x")});
+        let data = json!({"outcome": "partial", "failed": [failed]});
+        let output = ended(
+            1,
+            json!({"success": false, "data": data}),
+            &format!("a tail\nWARN {folder}/view-1/documents/k/salary.pdf is odd\n"),
+        );
+        let row = home_outcome(output, &users_folder());
+        assert_eq!(row["status"], "partial");
+        assert_eq!(row["detail"], "exit status: 1");
+        let told = &row["result"]["data"]["failed"][0]["detail"];
+        assert_eq!(told, "cannot open <files>/view-1/x");
+        let row = row.to_string();
+        assert!(!row.contains(folder) && !row.contains("salary"), "{row}");
+    }
+
+    /// Only a process that ended without a report was ended by what it read, and a signal
+    /// that asks a process to end comes from outside.
+    #[test]
+    fn a_death_is_told_from_an_end_and_a_stop() {
+        let died = |raw: i32| {
+            let mut output = ended(0, Value::Null, "thread overflowed at salary.py");
+            output.stdout.clear();
+            output.status = std::process::ExitStatus::from_raw(raw);
+            output
+        };
+        let report = ended(1, json!({"data": {"outcome": "partial"}}), "");
+        for (output, end) in [
+            (Some(report), End::Itself),
+            (None, End::Outside),
+            // SIGTERM, SIGABRT of a stack that ran over, SIGKILL for memory, a panic.
+            (Some(died(15)), End::Outside),
+            (Some(died(6)), End::Died),
+            (Some(died(9)), End::Died),
+            (Some(died(101 << 8)), End::Died),
+        ] {
+            assert_eq!(End::of(output.as_ref()), end);
+        }
+        let row = home_outcome(died(6), &users_folder());
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["detail"], format!("signal: 6 (SIGABRT)\n{NO_REPORT}"));
+        assert!(!row.to_string().contains("salary"), "{row}");
+    }
+
+    #[test]
+    fn a_read_that_ended_early_says_why() {
+        let data = json!({"outcome": "failed", "error": "the embedding service is away"});
+        let output = ended(
+            1,
+            json!({"success": false, "data": data}),
+            "error_code: X\n",
+        );
+        let row = home_outcome(output, &users_folder());
+        assert_eq!(row["status"], "failed");
+        assert_eq!(
+            row["detail"],
+            "exit status: 1\nthe embedding service is away"
+        );
     }
 
     /// A losing first creator must validate the winner's collection before using it.
@@ -787,6 +1214,100 @@ mod tests {
             !checkpoint.exists(),
             "an unconfirmed job left its checkpoint"
         );
+    }
+
+    /// A job that reads the files of a user, with this child.
+    async fn start_read(pool: &ArangoPool, files: UserFiles, script: &str) -> Value {
+        let config = HadesConfig::with_database("fixture");
+        let which = Which::default();
+        start_home_with(pool, &config, files, which, python(script))
+            .await
+            .unwrap_or_else(|error| json!(error.to_string()))
+    }
+
+    fn made_up_folder(dir: &tempfile::TempDir) -> UserFiles {
+        let limits = crate::home::files::FileLimits {
+            max_file: 1,
+            max_user: 1,
+            reserve: 0,
+        };
+        UserFiles::for_database(dir.path(), "fixture", limits).unwrap()
+    }
+
+    /// The next read blames whoever still has a mark, and this service stopped the child.
+    #[tokio::test]
+    async fn a_read_that_was_not_confirmed_blames_no_file() {
+        let _test = super::super::TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let marks = Reply::page(json!({"result": [], "hasMore": false}));
+        let mut mock = Mock::new(vec![ok(), ok(), unavailable(), marks, ok()]).await;
+        let told = start_read(
+            &mock.pool,
+            made_up_folder(&dir),
+            "import time; time.sleep(10)",
+        );
+        assert!(told.await.to_string().contains("not confirmed"));
+        mock.event("POST collection").await;
+        let row = mock.event("POST document/hades_ingest_jobs").await;
+        let job = row["_key"].as_str().unwrap();
+        let place = format!("PATCH document/{COLLECTION}/{job}");
+        mock.event(&place).await;
+        let settled = mock.event("POST cursor").await;
+        assert_eq!(settled["bindVars"]["job"], job);
+        assert_eq!(settled["bindVars"]["stopped"]["doubt"], true);
+        let row = mock.event(&place).await;
+        assert_eq!(
+            (&row["status"], row.get("unsettled")),
+            (&json!("failed"), None)
+        );
+        released(job).await;
+    }
+
+    /// The marks of a stopped read that could not be settled are settled before the next
+    /// read looks for whom to blame.
+    #[tokio::test]
+    async fn marks_that_were_not_settled_are_settled_before_the_next_read() {
+        let _test = super::super::TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let files = made_up_folder(&dir);
+        let mut mock = Mock::new(vec![ok(), ok(), ok(), unavailable(), ok()]).await;
+        let script = "import os; os.kill(os.getpid(), 15)";
+        let started = start_read(&mock.pool, files.clone(), script).await;
+        let job = started["job_id"].as_str().unwrap();
+        let place = format!("PATCH document/{COLLECTION}/{job}");
+        for event in ["POST collection", "POST document/hades_ingest_jobs", &place] {
+            mock.event(event).await;
+        }
+        mock.event("POST cursor").await;
+        let row = mock.event(&place).await;
+        assert_eq!(
+            (&row["status"], &row["unsettled"]),
+            (&json!("failed"), &json!("outside"))
+        );
+        released(job).await;
+
+        let page = |rows: Value| Reply::page(json!({"result": rows, "hasMore": false}));
+        for (unsettled, blamed) in [("outside", true), ("itself", false)] {
+            let found = json!([{"job": job, "unsettled": unsettled}]);
+            let mut mock = Mock::new(vec![page(found), page(json!([])), ok()]).await;
+            close_dead_reads(&mock.pool, &files).await.unwrap();
+            let look = mock.event("POST cursor").await;
+            assert!(
+                look["query"]
+                    .as_str()
+                    .unwrap()
+                    .contains("j.unsettled != null")
+            );
+            let settled = mock.event("POST cursor").await;
+            assert_eq!(settled["bindVars"]["job"], job);
+            assert_eq!(settled["bindVars"].get("stopped").is_some(), blamed);
+            // How it ended stays.
+            assert_eq!(mock.event(&place).await, json!({"unsettled": null}));
+        }
+        // While they cannot be settled, no read starts.
+        let found = json!([{"job": job, "unsettled": "outside"}]);
+        let mock = Mock::new(vec![page(found), unavailable()]).await;
+        assert!(close_dead_reads(&mock.pool, &files).await.is_err());
     }
 
     fn ok() -> Reply {

@@ -80,6 +80,9 @@ impl Skipped {
 
 #[derive(Debug)]
 pub struct Walk {
+    /// The walked folder. It stays on this machine: a file of the walk is found
+    /// again from here, and no request holds a path.
+    pub(super) root: PathBuf,
     /// The root is first, and a parent comes before what it holds. The entries
     /// of one folder are in the order of their names' bytes.
     pub entries: Vec<Entry>,
@@ -367,6 +370,7 @@ fn walk_through(
          made. Start it again"
     );
     Ok(Walk {
+        root: walker.root,
         entries,
         skipped,
         rules_left_out: told.rules_left_out,
@@ -1675,6 +1679,7 @@ mod tests {
         let marked = Marked {
             private: vec![identity_of(&root.join("Secret")), identity_of(&odd)],
             closed: vec![identity_of(&root.join("Big"))],
+            ..Marked::default()
         };
         // A rule does not turn the private folder into a closed row.
         put(root, ".hadesignore", "Secret\n");
@@ -1696,10 +1701,12 @@ mod tests {
             let private = Marked {
                 private: folder.clone(),
                 closed: Vec::new(),
+                ..Marked::default()
             };
             let closed = Marked {
                 private: Vec::new(),
                 closed: folder,
+                ..Marked::default()
             };
             for marked in [private, closed] {
                 let mark = &mut |_: &Path| Ok(marked.clone());

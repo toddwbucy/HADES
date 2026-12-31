@@ -8,7 +8,11 @@
 
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
+
 use super::diff::Kept;
+use super::forget::{Forgotten, Reading};
+use super::ingest::{Failed, ReadSummary};
 use super::run::{self, Summary, Walked};
 use super::settings::Settings;
 use super::upload::{NotSent, UploadSummary};
@@ -212,8 +216,8 @@ pub fn folders(settings: &Settings, walk: &Walk, terminal: bool) -> Vec<String> 
     lines
 }
 
-/// The folders that keep their rows, because this run could not read them, and
-/// whether copies are left on the backend.
+/// The folders that keep their rows, because this run could not read them, what the
+/// backend took back for the settings, and whether anything is left there.
 pub fn kept(summary: &Summary) -> Vec<String> {
     let line = |kept: &Kept| {
         format!(
@@ -223,12 +227,39 @@ pub fn kept(summary: &Summary) -> Vec<String> {
             count(kept.rows, "entry")
         )
     };
-    let copies = summary.copies_left.then(|| {
-        let mut text = run::COPIES_LEFT.to_owned();
-        text.replace_range(..1, "T");
-        format!("{text}.")
+    let sentence = |text: &str| format!("T{}.", &text[1..]);
+    let copies = summary.copies_left.then(|| sentence(run::COPIES_LEFT));
+    let taken = &summary.taken_back;
+    let back = (taken.readings > 0).then(|| {
+        let links = match taken.links_cut {
+            0 => String::new(),
+            cut => format!(
+                " {} that a person or an agent had made to it now leads to nothing.",
+                count(cut, "link")
+            ),
+        };
+        format!(
+            "Your settings make {} private or closed now, and the backend removed what it had \
+             read there.{links}",
+            count(taken.readings, "file")
+        )
     });
-    summary.kept_in.iter().map(line).chain(copies).collect()
+    let readings = summary.readings_left.then(|| sentence(run::READINGS_LEFT));
+    let names = summary.names_left.then(names_left);
+    let gone = (summary.gone_and_read > 0).then(|| {
+        format!(
+            "{} that the backend has read: deleted, or moved or hidden to where the map does not \
+             look. The text of each is still in the graph. `hades-viewer map forget` lists them, \
+             and `hades-viewer map forget --yes` removes them.",
+            match summary.gone_and_read {
+                1 => "1 file is gone".to_owned(),
+                number => format!("{number} files are gone"),
+            }
+        )
+    });
+    let lines = summary.kept_in.iter().map(line);
+    let lines = lines.chain(back).chain(copies).chain(readings).chain(names);
+    lines.chain(gone).collect()
 }
 
 /// What a dry run found when it compared the walk with the stored map.
@@ -253,9 +284,32 @@ pub fn compared(summary: &Summary) -> Vec<String> {
     ] {
         lines.push(format!("  {number:>7} {word:<8}  {what}"));
     }
+    if summary.hashed.files > 0 {
+        lines.push(format!(
+            "A run would first open {} here, new and of the size of a missing one that the \
+             backend has read. One with the same bytes is moved or returned, and not new and gone.",
+            count(summary.hashed.files, "file")
+        ));
+    }
+    if let Some(files) = summary.would_take_back.filter(|files| *files > 0) {
+        lines.push(format!(
+            "A run would remove what the backend has read of {}, because your settings make them \
+             private or closed now. That is permanent: there is no undo, and only a backup made \
+             before can bring it back.",
+            count(files, "file")
+        ));
+    }
     if summary.would_stop == Some(true) {
         lines.push(format!(
             "A real run would stop here and send nothing, because it would {}.",
+            summary.stop_text
+        ));
+    }
+    if summary.stop_depends_on_bytes {
+        lines.push(format!(
+            "Whether a real run would stop here depends on the files that it opens first, and a \
+             dry run opens none. When they are not the missing ones at a new place, it would \
+             stop and send nothing, because it would {}.",
             summary.stop_text
         ));
     }
@@ -263,6 +317,114 @@ pub fn compared(summary: &Summary) -> Vec<String> {
         "This was a dry run. Nothing was sent, and no run changes a file on this computer.".into(),
     );
     lines
+}
+
+/// The most failed files that are told by name. All of them are in the summary.
+const MAX_FAILED: usize = 20;
+
+/// What the jobs of a read left unread.
+pub fn read(summary: &ReadSummary) -> Vec<String> {
+    let line = |file: &Failed| {
+        let place = file.place.as_deref();
+        format!(
+            "Not read: {}: {}.",
+            place.map_or_else(|| format!("the file with the key {}", file.key), plain),
+            plain(match file.detail.as_str() {
+                "" => &file.reason,
+                detail => detail,
+            })
+        )
+    };
+    let mut lines: Vec<String> = summary.failed.iter().take(MAX_FAILED).map(line).collect();
+    let more = summary.failed_total.saturating_sub(lines.len() as u64);
+    lines.extend(summary.names_left.then(names_left));
+    if more > 0 {
+        lines.push(format!("Not read: {}.", count(more, "more file")));
+    }
+    if summary.left > 0 {
+        lines.push(format!(
+            "Still to be read: {}. Run `hades-viewer map ingest` again.",
+            count(summary.left, "file")
+        ));
+    }
+    lines
+}
+
+/// What a dry run says of the read, from the backend's counts.
+pub fn would_read(counts: &Value) -> Vec<String> {
+    let number = |field: &str| counts[field].as_u64().unwrap_or(0);
+    let mut lines = vec![format!(
+        "Of what the backend holds now, a run would read {} and {}.",
+        count(number("documents"), "document"),
+        count(number("code_files"), "code file")
+    )];
+    if number("needs_bytes") > 0 {
+        lines.push(format!(
+            "{} would be sent first, and read then.",
+            count(number("needs_bytes"), "more chosen file")
+        ));
+    }
+    lines
+}
+
+/// Each reading that `map forget` lists or removed, by its place.
+pub fn forgotten(told: &Forgotten) -> Vec<String> {
+    let line = |reading: &Reading| {
+        let place = plain(reading.place.as_ref().unwrap_or(&reading.name));
+        let why = match reading.why.as_str() {
+            "gone" => "gone",
+            _ => "there, and not chosen",
+        };
+        let links = reading.links.values().sum::<u64>();
+        let links = match links {
+            0 => String::new(),
+            links => format!(", with {} to it", count(links, "link")),
+        };
+        let stays = !reading.done && links_hold(told, reading);
+        format!(
+            "  {place} ({why}{links}){}",
+            if stays { ": stays" } else { "" }
+        )
+    };
+    if told.readings.is_empty() {
+        return vec!["There is nothing to forget.".into()];
+    }
+    let mut lines = vec![match told.dry_run {
+        true => "Read, and still in the graph:".to_owned(),
+        false => format!(
+            "Removed from the graph: what was read of {}.",
+            count(told.removed, "file")
+        ),
+    }];
+    lines.extend(told.readings.iter().map(line));
+    if told.kept_for_links > 0 {
+        lines.push(format!(
+            "What was read of {} stays, because a person or an agent made a link to it. Add \
+             --with-links to remove that too. The links then lead to nothing.",
+            count(told.kept_for_links, "file")
+        ));
+    }
+    if told.names_left {
+        lines.push(names_left());
+    }
+    if told.dry_run {
+        lines.push(
+            "Nothing was removed. Add --yes to remove it. That is permanent: there is no undo, \
+             and only a backup made before can bring it back. A file that is still on this \
+             computer can be chosen and read again."
+                .into(),
+        );
+    }
+    lines
+}
+
+fn names_left() -> String {
+    format!("T{}.", &run::NAMES_LEFT[1..])
+}
+
+/// Whether a reading that was not removed stays for its links.
+fn links_hold(told: &Forgotten, reading: &Reading) -> bool {
+    told.kept_for_links > 0 && reading.links.values().any(|links| *links > 0)
 }
 
 /// What the person has to know of an upload beside its numbers. A file that the
@@ -437,6 +599,111 @@ mod tests {
     }
 
     #[test]
+    fn what_was_taken_back_is_told_in_numbers() {
+        let mut summary = Summary::default();
+        summary.taken_back.readings = 2;
+        assert_eq!(
+            kept(&summary),
+            [
+                "Your settings make 2 files private or closed now, and the backend removed what it \
+              had read there."
+            ]
+        );
+        summary.taken_back.links_cut = 1;
+        summary.readings_left = true;
+        let lines = kept(&summary);
+        assert!(
+            lines[0]
+                .ends_with("1 link that a person or an agent had made to it now leads to nothing.")
+        );
+        assert!(lines[1].starts_with("The backend could not yet remove"));
+    }
+
+    #[test]
+    fn files_that_are_gone_and_read_are_told_last_with_the_way_to_remove_them() {
+        let mut summary = Summary {
+            gone_and_read: 2,
+            readings_left: true,
+            ..Summary::default()
+        };
+        let lines = kept(&summary);
+        let last = lines.last().unwrap();
+        assert!(last.starts_with("2 files are gone that the backend has read"));
+        for part in ["still in the graph", "map forget`", "map forget --yes`"] {
+            assert!(last.contains(part), "{last}");
+        }
+        summary.gone_and_read = 1;
+        assert!(kept(&summary)[1].starts_with("1 file is gone that"));
+        summary.gone_and_read = 0;
+        assert_eq!(kept(&summary).len(), 1);
+        summary.names_left = true;
+        assert!(kept(&summary)[1].starts_with("The text of the files is out of the graph"));
+    }
+
+    #[test]
+    fn what_was_not_read_is_told_by_its_place() {
+        let failed = |place: Option<&str>, detail: &str| Failed {
+            key: "k".into(),
+            reason: "not_utf8".into(),
+            detail: detail.into(),
+            place: place.map(String::from),
+        };
+        let summary = ReadSummary {
+            failed: vec![
+                failed(Some("a/x\u{1b}[2J.md"), "it is not text in UTF-8"),
+                failed(None, ""),
+            ],
+            failed_total: 3,
+            left: 1,
+            ..ReadSummary::default()
+        };
+        assert_eq!(
+            read(&summary),
+            [
+                "Not read: a/x\\u{1b}[2J.md: it is not text in UTF-8.",
+                "Not read: the file with the key k: not_utf8.",
+                "Not read: 1 more file.",
+                "Still to be read: 1 file. Run `hades-viewer map ingest` again.",
+            ]
+        );
+        assert!(read(&ReadSummary::default()).is_empty());
+    }
+
+    #[test]
+    fn a_forget_names_each_file_and_says_what_stays() {
+        let reading = |place: &str, links: u64, done: bool| Reading {
+            file: "k".into(),
+            reading: Some("documents/k".into()),
+            name: "x.md".into(),
+            place: Some(place.into()),
+            why: "gone".into(),
+            links: (links > 0)
+                .then(|| ("notes".to_owned(), links))
+                .into_iter()
+                .collect(),
+            done,
+        };
+        let mut told = Forgotten {
+            names_left: false,
+            dry_run: true,
+            removed: 0,
+            kept_for_links: 1,
+            readings: vec![reading("a/x.md", 0, false), reading("b/x.md", 2, false)],
+        };
+        let lines = forgotten(&told);
+        assert_eq!(lines[0], "Read, and still in the graph:");
+        assert_eq!(lines[1], "  a/x.md (gone)");
+        assert_eq!(lines[2], "  b/x.md (gone, with 2 links to it): stays");
+        assert!(lines[3].contains("--with-links") && lines[4].contains("--yes"));
+        assert!(lines[4].contains("permanent") && lines[4].contains("only a backup"));
+        (told.dry_run, told.removed, told.readings[0].done) = (false, 1, true);
+        let lines = forgotten(&told);
+        assert!(lines[0].starts_with("Removed from the graph: what was read of 1 file"));
+        assert_eq!(lines.len(), 4);
+        assert_eq!(forgotten(&Forgotten::default()).len(), 1);
+    }
+
+    #[test]
     fn a_dry_run_lists_open_closed_and_private_folders() {
         let dir = tree();
         let settings = settings(&["Diary", "Documents/letters"], &["Photos"]);
@@ -555,8 +822,23 @@ mod tests {
         );
         assert!(lines[6].contains("would stop here"), "{}", lines[6]);
         assert!(lines[6].contains("--allow-large-removal"), "{}", lines[6]);
+        (summary.would_stop, summary.stop_depends_on_bytes) = (None, true);
+        let lines = compared(&summary);
+        assert!(lines[6].contains("depends on the files"), "{}", lines[6]);
+        assert!(!lines[6].contains("would stop here and"), "{}", lines[6]);
+        summary.stop_depends_on_bytes = false;
         summary.would_stop = Some(false);
         assert_eq!(compared(&summary).len(), 7);
+        summary.would_take_back = Some(0);
+        assert_eq!(compared(&summary).len(), 7);
+        summary.would_take_back = Some(12);
+        let lines = compared(&summary);
+        assert!(
+            lines[6].contains("read of 12 files, because your settings"),
+            "{}",
+            lines[6]
+        );
+        assert!(lines[6].contains("permanent") && lines[6].contains("only a backup"));
         // A real run has its summary and no such list.
         assert!(compared(&Summary::default()).is_empty());
     }

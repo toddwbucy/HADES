@@ -556,7 +556,7 @@ fn other_shape() -> anyhow::Error {
 
 /// The SHA-256 of a file as lowercase hex, or `None` when it does not hold this many
 /// bytes.
-fn hash(file: &mut File, size: u64) -> io::Result<Option<String>> {
+pub(super) fn hash(file: &mut File, size: u64) -> io::Result<Option<String>> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; MIB / 4];
     let mut held = 0;

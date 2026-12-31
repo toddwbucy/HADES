@@ -18,6 +18,7 @@ use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
 use super::files::UserFiles;
+use super::links::{Leaving, TakenOut, Tried, take_out};
 use super::put::{clear_lost_stamps, sweep_within};
 use super::{COLLECTION_NOT_FOUND, revision};
 use crate::db::{ArangoError, ArangoPool};
@@ -177,8 +178,9 @@ async fn tries(
     }
 }
 
-/// One comparison: remove the copies that no choice covers, and take the stamps off
-/// the rows whose copy is not there.
+/// One comparison: remove the copies that no choice covers, take the stamps off the
+/// rows whose copy is not there, and remove the readings that the user's settings took
+/// back and those that a cut off read left of a gone file (g13 step 3).
 ///
 /// A database without a map, or with one that was never written, is in doubt: it can
 /// be one that is only being restored. Then nothing is done. The same holds for all
@@ -215,8 +217,53 @@ pub async fn reconcile(pool: &ArangoPool, files: &UserFiles) -> Result<(), Handl
              files. The next upload sends them again. Is the disk of that folder mounted?"
         );
     }
+    // What the user's settings took back, and could not be removed at once.
+    let mut out = TakenOut::default();
+    let mut tried = Tried::default();
+    let all = Leaving::AllMarked;
+    let taken = take_out(pool, Some(files), None, all, None, &mut out, &mut tried).await;
+    if out.readings > 0 {
+        tracing::info!(
+            out.readings,
+            out.links_cut,
+            "removed readings of files that were made private or closed"
+        );
+    }
+    // And what a first read had stored when it was cut off, of a file that was deleted
+    // then. The map has no name for it any more, so nobody could be asked about it.
+    let mut lost = TakenOut::default();
+    let unrecorded = take_out(
+        pool,
+        Some(files),
+        None,
+        Leaving::Unrecorded,
+        None,
+        &mut lost,
+        &mut tried,
+    )
+    .await;
+    if lost.readings > 0 {
+        tracing::info!(
+            lost.readings,
+            lost.links_cut,
+            "removed what cut off reads had stored of files that are gone"
+        );
+    }
     swept?;
-    stamps
+    stamps?;
+    taken?;
+    unrecorded?;
+    if out.names_left || lost.names_left {
+        Err(HandlerError::Conflict(
+            "the names of files that are out are still in rows that others wrote".into(),
+        ))
+    } else if out.finished && lost.finished {
+        Ok(())
+    } else {
+        Err(HandlerError::Conflict(
+            "a read of this user runs, and can still store what is to go".into(),
+        ))
+    }
 }
 
 /// Whether a task runs for this folder.
@@ -351,11 +398,13 @@ mod tests {
             page(vec![Value::Null]),
             page(vec![stamped(1, 5), stamped(3, 5), stamped(4, 5)]),
             page(vec![json!(2)]),
+            page(vec![]),
+            page(vec![]),
         ])
         .await;
         reconcile(&mock.pool, &files).await.unwrap();
         assert!(holds(&files, 1) && !holds(&files, 2) && holds(&files, 3));
-        let sent = queries(&mut mock, 8).await;
+        let sent = queries(&mut mock, 10).await;
         assert_eq!(sent[5]["bindVars"]["keys"], json!([key(2)]));
         assert_eq!(sent[6]["bindVars"], json!({"after": ""}));
         // Only the rows whose copy is not there, and only as they were read.
@@ -389,13 +438,16 @@ mod tests {
             page(vec![]),
             page(vec![Value::Null]),
             page(vec![]),
+            // What was read of files that are gone: nothing.
+            page(vec![]),
+            page(vec![]),
         ])
         .await;
         reconcile(&mock.pool, &files).await.unwrap();
         let part = |n| files.home().join(format!("{}.part", key(n))).exists();
         assert!(part(1), "an upload under way was cut off");
         assert!(!part(2));
-        let sent = queries(&mut mock, 7).await;
+        let sent = queries(&mut mock, 9).await;
         assert_eq!(sent[5]["bindVars"]["keys"], json!([key(2)]));
     }
 
@@ -408,17 +460,21 @@ mod tests {
             at_revision(4),
             page(vec![stamped(1, 5)]),
             page(vec![json!(1)]),
+            page(vec![]),
+            page(vec![]),
         ])
         .await;
         reconcile(&mock.pool, &files).await.unwrap();
-        let sent = queries(&mut mock, 3).await;
+        let sent = queries(&mut mock, 5).await;
         assert_eq!(sent[2]["bindVars"]["keys"], json!([key(1)]));
         assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
     }
 
     #[tokio::test]
     async fn doubt_removes_nothing_and_clears_nothing() {
-        // The replies, whether it is a failure, and how the folder is spoiled.
+        // The replies, one for each query, whether it is a failure, and how the folder is
+        // spoiled.
+        let none = || page(vec![]);
         let half = || Reply::page(json!({"result": [stamped(1, 5), {}], "hasMore": false}));
         let cases: Vec<(Vec<Reply>, bool, &str)> = vec![
             // No map, or one that was never written.
@@ -426,21 +482,33 @@ mod tests {
             (vec![at_revision(0)], false, ""),
             (vec![fails(500, 4)], true, ""),
             // The choices cannot be read, then the rows of the sweep, and then the
-            // rows with a stamp cannot be read or are read in part.
-            (vec![at_revision(4), fails(500, 4), fails(500, 4)], true, ""),
+            // rows with a stamp cannot be read or are read in part. After each of them
+            // the two looks for readings that are to go follow.
             (
-                vec![at_revision(4), chosen(), fails(500, 4), half()],
+                vec![at_revision(4), fails(500, 4), fails(500, 4), none(), none()],
+                true,
+                "",
+            ),
+            (
+                vec![
+                    at_revision(4),
+                    chosen(),
+                    fails(500, 4),
+                    half(),
+                    none(),
+                    none(),
+                ],
                 true,
                 "",
             ),
             // The folder is open to others, and then the folder of all users is gone.
             (
-                vec![at_revision(4), page(vec![stamped(1, 5)])],
+                vec![at_revision(4), page(vec![stamped(1, 5)]), none(), none()],
                 true,
                 "open",
             ),
             (
-                vec![at_revision(4), page(vec![stamped(1, 5)])],
+                vec![at_revision(4), page(vec![stamped(1, 5)]), none(), none()],
                 true,
                 "away",
             ),

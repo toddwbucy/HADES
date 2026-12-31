@@ -38,6 +38,16 @@ pub enum Node {
     },
 }
 
+/// Why the user's own settings take something off the map (g13 step 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Withheld {
+    /// It is private: nothing of it may be known here, not even its name.
+    Private,
+    /// It is in a closed folder, of which only the name may be known.
+    Closed,
+}
+
 /// One change to the map.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -59,9 +69,20 @@ pub enum Op {
     },
     Gone {
         key: String,
+        /// Left out when the thing is only not there any more. With it, what the
+        /// database holds of it goes: the row, and for a file its reading. That is
+        /// also so for a thing that is gone already (g13 step 3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<Withheld>,
     },
+    /// `parent` and `name` are for a row that comes back at another place, and
+    /// both or neither are there. Without them it returns to its last place.
     Back {
         key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         node: Node,
     },
 }
@@ -126,6 +147,48 @@ impl fmt::Debug for PutParams {
             .field("data_characters", &data)
             .finish_non_exhaustive()
     }
+}
+
+/// The most files that one read may name.
+pub const MAX_NAMED_FILES: usize = 20;
+
+/// The arguments of one `home_ingest` call (g13 step 3).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestParams {
+    /// Count, and start and change nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// A time. A reading that was made before it is made again.
+    pub older_than: Option<String>,
+    /// 1 to [`MAX_NAMED_FILES`] row keys of `home_files`: read these and no other.
+    pub files: Option<Vec<String>>,
+    /// The caller's folder of kept copies, set by the service from the transport,
+    /// never read from a request. It has a name of its own, because `files` is taken.
+    #[serde(skip)]
+    pub user_files: Option<UserFiles>,
+}
+
+/// The arguments of one `home_forget` call (g13 step 3). It names no file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForgetParams {
+    /// Say what would go, and change nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Also the readings that authored links end at. The links stay.
+    #[serde(default)]
+    pub with_links: bool,
+    /// Only the files that are gone from the map, and not those that are only not
+    /// chosen.
+    #[serde(default)]
+    pub gone_only: bool,
+    /// The `next` of the call before.
+    pub cursor: Option<String>,
+    /// The caller's folder of kept copies, set by the service from the transport,
+    /// never read from a request.
+    #[serde(skip)]
+    pub files: Option<UserFiles>,
 }
 
 /// The arguments of one `home_list` call.
@@ -214,7 +277,7 @@ mod tests {
             });
         }
         kinds.sort_unstable();
-        assert_eq!(kinds, ["add", "back", "change", "gone", "move"]);
+        assert_eq!(kinds, ["add", "back", "back", "change", "gone", "move"]);
 
         let add = ops.iter().find(|op| op["op"] == "add").unwrap();
         let mut extra = add.clone();

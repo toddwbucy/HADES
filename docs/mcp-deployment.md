@@ -36,6 +36,7 @@ context for the whole session, so the surface has to earn its size.
 | `workspace_delete` | erases a discarded workspace, its entries and its history. Refused to an agent entry |
 | `home_list` / `home_apply` | page and change the stored map of a client's home folder, only for a [client with its own account](#the-home-map). An agent entry reads it and does not change it |
 | `home_choose` / `home_put` | choose what is read from the home folder, and take the front end's copy of a chosen file, for the same clients. Both are refused to an agent entry |
+| `home_ingest` / `home_forget` | read the chosen files into the client's database, and remove what was read from files that are gone or not chosen, for the same clients. Both are refused to an agent entry, a dry run too |
 
 The eleven workspace tools are listed for every client. The three that read are
 open to every client. The others write scratch space in the caller's own database,
@@ -56,7 +57,8 @@ may connect authored nodes to existing `documents` or `codebase_files` rows.
 not replace authored rows. An authored edge can become dangling if an ingested
 endpoint is later deleted. `home_apply` writes only the three collections of the
 home map, and `home_choose` only its choices. `home_put` writes a kept copy and
-marks its row. The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
+marks its row. `home_ingest` writes the rows that it reads from chosen files, and
+`home_forget` removes only such rows. The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
 section describes the remaining source and adapter ownership boundaries.
 A client whose entry is an [agent entry](#agent-entries) can change only
 workspaces, and none of the above.
@@ -357,7 +359,7 @@ An agent that calls a tool it does not hold gets `ACCESS_DENIED`:
 - `workspace_delete`: `workspace delete is held for the credential that owns database 'laptop_kb'. This credential is an agent of 'laptop'.`
 - `task_create` and `task_update`: `an agent credential writes only the workspace collections of database 'laptop_kb'. 'task.create' writes outside them.`
   with the name of the command.
-- the ten provisioning tools: `Agent session cannot invoke Provisioning-tier command on this endpoint`.
+- the twelve provisioning tools: `Agent session cannot invoke Provisioning-tier command on this endpoint`.
   With `--mcp-guided-reading`, all of them but `reading_propose` get
   `guided reading permits proposals, not direct graph or ingestion writes`.
 
@@ -493,16 +495,19 @@ gets the same two refusals, about its user's database.
 One that holds none gets `this client holds no database`, and a `tier: read`
 client that holds one is stopped by its tier first.
 
-The nine provisioning writes (`db_schema_init`, `ingest_start`, `kg_create`,
-`kg_add_node`, `kg_add_edge`, `reading_propose`, `home_apply`, `home_choose` and
-`home_put`) need
-`tier: provision` and land only in the client's own database. A call that names another database gets
+The ten provisioning writes (`db_schema_init`, `kg_create`, `kg_add_node`,
+`kg_add_edge`, `reading_propose`, `home_apply`, `home_choose`, `home_put`,
+`home_ingest` and `home_forget`) need `tier: provision` and land only in the client's own database. A call that names another database gets
 the "not held" refusal above. The service layer checks again and would refuse
 with `'{command}' runs only in this client's own database '{own}'; '{name}' is not it`.
 A `tier: provision` client still needs the endpoint started with provisioning
 on, as above, even though the prefix does not apply to this client.
-`ingest_start` still reads only from the ingest roots. A `tier: read` client
-with an account can still write tasks into its own database, and write and delete
+`ingest_start` is refused to a client with an account, whatever the path is: `a client
+with its own database account reads its files through the home map, and holds no ingest
+by path. home_ingest starts a read of the chosen files`. The ingest roots and the
+picture folders of the endpoint are shared by all clients, so none of them is open to
+an account. A document that such a client ingested by path before keeps its text, and
+its pictures are refused as `outside_attach_root`. A `tier: read` client with an account can still write tasks into its own database, and write and delete
 workspaces there. An agent of it can write workspaces, and no task.
 
 #### The home map
@@ -512,12 +517,13 @@ one row for each folder and file, with names, sizes and times and no file
 content. The map is in the client's own database.
 
 - `home_list` works for either tier, and for an [agent](#agent-entries) of the client.
-- `home_apply`, `home_choose` and `home_put` need `tier: provision` on the
+- `home_apply`, `home_choose`, `home_put`, `home_ingest` and `home_forget` need
+  `tier: provision` on the
   client's entry, and an endpoint
   started with provisioning on (`--mcp-db-prefix` and `--mcp-ingest-root`). A
   `tier: read` client is stopped by its tier, with an account or without one, and so is
-  an agent: the map is written, and files are chosen and sent, with its user's
-  credential.
+  an agent: the map is written, files are chosen, sent and read, and readings are
+  forgotten, with its user's credential.
 - A client without an account that gets past its tier is refused with
   `ACCESS_DENIED` and `the home map is held only for a client with its own database account, and this connection has none`.
 
@@ -605,11 +611,20 @@ extractor of the shipped units runs as the same Unix user as the daemon. Over MC
 `db_figure` shows a client the pictures in its own folder, and in no other user's. An
 [agent](#agent-entries) of a user sees that user's pictures, as it reads that user's
 database.
-No ingest by path reads the folder. `ingest_start` refuses a path that is in the user
+Only `home_ingest` reads the folder, for the user it belongs to. No ingest by path
+does. `ingest_start` refuses a path that is in the user
 files dir, that is the dir itself or that is around it, also through a shared folder
 that was turned into a link after startup. `db_figure` checks such links as well. When
 the user files dir itself is gone, both refuse every path until it is back. None of
 this limits the daemon's Unix socket or the `hades` CLI, whose caller is on the host.
+
+**What runs over an uploaded project.** Nothing of it. `home_ingest` parses code inside
+the ingest process, and starts no build tool, no language server and no git. A project
+that a user uploads can therefore not run a build script or a plugin on the host. The
+links between files are those that the parsers find, which is less than a language
+server finds. A file that ends the process, for example for lack of memory, is named by
+the next read, which goes on with the others. The daemon's log then has the job, the exit
+code and the signal, and no text of the process, because that can hold names.
 
 **What is kept and what is not.** The copies are in no database, so a backup of the
 databases does not hold them. HADES does not remove a user's folder when the user's
@@ -640,7 +655,7 @@ upload without being sent.
    Without that every file is sent again, and the old folder stays until you remove it.
 3. Start the daemon. It removes the copies of files that the restored map does not
    hold.
-4. Each user runs `hades-viewer map` and then `hades-viewer map upload`.
+4. Each user runs `hades-viewer map` and then `hades-viewer map ingest`.
 
 **When `--mcp-user-files-dir` is to name another folder.**
 
@@ -889,12 +904,10 @@ With the token of an agent of `laptop`, when it has one:
 HADES gives every one of these refusals before any login, so they say nothing about
 the `none` grants. [Check the grants](#check-the-grants) covers those.
 
-**One limit.** The ingest folders are set for the whole endpoint, so two
-`provision` users can each ingest the same folder. The picture folders
-(`--mcp-attach-root`) are set for the whole endpoint in the same way. An account
-keeps one user's database from another, not the files under either. The copies a user
-uploads are not in a shared folder, and no ingest by path reads them
-([Each user's own folder](#each-users-own-folder)).
+**Files.** The ingest folders (`--mcp-ingest-root`) and the picture folders
+(`--mcp-attach-root`) are set for the whole endpoint, and a client with an account
+reaches neither. Its files are the ones that it uploads to
+[its own folder](#each-users-own-folder).
 
 ### Client certificates
 
@@ -1555,11 +1568,11 @@ hades daemon \
   --mcp-ingest-root <allowed-source-root>
 ```
 
-Ten tools are Provisioning tier: `create_database`, `db_schema_init`,
+Twelve tools are Provisioning tier: `create_database`, `db_schema_init`,
 `ingest_start`, `kg_create`, `kg_add_node`, `kg_add_edge`, `reading_propose`,
-`home_apply`, `home_choose` and `home_put` (`DaemonCommand::access_tier`,
+`home_apply`, `home_choose`, `home_put`, `home_ingest` and `home_forget` (`DaemonCommand::access_tier`,
 `crates/hades-core/src/dispatch.rs`).
-`ingest_status` is Agent tier, so any client may poll a job. All ten are
+`ingest_status` is Agent tier, so any client may poll a job. All twelve are
 advertised on every endpoint and authorized on none by default, so a client
 without provisioning gets `ACCESS_DENIED` naming the tier the tool needs
 rather than concluding the capability does not exist. An [agent entry](#agent-entries)
@@ -1619,11 +1632,10 @@ environment.
 - It defaults to the `--mcp-ingest-root` list. A picture an agent could ingest
   is a picture it may see.
 - The default applies whether or not provisioning is on.
-- A client with its own folder for uploaded files also sees the pictures in that
-  folder, with or without these flags
-  ([Each user's own folder](#each-users-own-folder)). What follows is about every
-  other file.
-- With neither flag, the endpoint serves no picture. Every file read is
+- It is for clients without an account of their own. A client with one sees the
+  pictures in its own folder for uploaded files, with or without these flags, and in no
+  other ([Each user's own folder](#each-users-own-folder)).
+- With neither flag, the endpoint serves these clients no picture. Every file read is
   refused with `outside_attach_root`. A call can be answered before the read:
   an unknown figure key answers `NOT_FOUND`, a `kind: figure` row or a row
   with no image hash answers `unavailable`, and a row whose document records
@@ -1651,7 +1663,7 @@ operator can find the file.
 
 **What this does not change.** The tier ceiling stays at Agent, so raw AQL,
 `db.purge`, `db.insert` and `db.graph.drop` remain unavailable to the endpoint.
-Provisioning grants ten commands, `home.apply`, `home.choose` and `home.put` among
+Provisioning grants twelve commands, the five that write through the home map among
 them only for a client with its own database account, and not a promotion.
 
 **What it assumes.** That ArangoDB is enforcing its own access control. If the

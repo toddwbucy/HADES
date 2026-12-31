@@ -37,6 +37,11 @@ pub struct PipelineConfig {
     pub overwrite: bool,
     /// Explicit operator election to replace historical fallback extraction.
     pub reextract_fallback: bool,
+    /// What the row says of where the document came from, written in the same
+    /// transaction. With it the extractor's own `source` stays out of the row: that
+    /// is the path the extractor was given, and a document read through a home map
+    /// must not name the folder of the copies (g13).
+    pub origin: Option<&'static str>,
 }
 
 impl Default for PipelineConfig {
@@ -50,6 +55,7 @@ impl Default for PipelineConfig {
             extract_options: ExtractOptions::all(),
             overwrite: true,
             reextract_fallback: false,
+            origin: None,
         }
     }
 }
@@ -239,6 +245,21 @@ impl Pipeline {
                 }
             }
         }
+    }
+
+    /// [`process_document`](Self::process_document) with the error itself, for a
+    /// caller that tells the kinds apart (g13).
+    pub async fn process_keyed(
+        &self,
+        file_path: &Path,
+        doc_key: &str,
+        chunker: &(dyn ChunkingStrategy + Send + Sync),
+    ) -> Result<(), PipelineError> {
+        if let Err(refusal) = crate::db::segment::key_segment(doc_key) {
+            return Err(PipelineError::Other(refusal.to_string()));
+        }
+        self.process_inner(file_path, doc_key, chunker).await?;
+        Ok(())
     }
 
     /// Process a batch of documents with two-phase GPU optimization.
@@ -747,7 +768,7 @@ impl Pipeline {
             };
 
         // -- Metadata document ---------------------------------------------
-        let metadata_doc = json!({
+        let mut metadata_doc = json!({
             "_key": doc_key,
             "full_text": extract_result.full_text,
             "tables": extract_result.tables.len(),
@@ -759,6 +780,12 @@ impl Pipeline {
             "embedding_window_plan": window_plan,
             "extractor_metadata": extract_result.metadata,
         });
+        if let Some(origin) = self.config.origin {
+            metadata_doc["source"] = json!(origin);
+            if let Some(told) = metadata_doc["extractor_metadata"].as_object_mut() {
+                told.remove("source");
+            }
+        }
 
         // -- Chunk documents -----------------------------------------------
         let chunk_docs: Vec<Value> = chunks

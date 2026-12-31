@@ -12,8 +12,9 @@
 //! Domain-specific orchestration (custom source APIs, application-specific
 //! schemas) belongs in user scripts that compose this command + `hades db insert` etc.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -23,13 +24,18 @@ use tracing::{info, warn};
 use hades_core::HadesConfig;
 use hades_core::batch::{BatchProcessor, BatchProcessorConfig, RateLimiter};
 use hades_core::chunking::{ChunkingStrategy, TokenChunking};
-use hades_core::db::ArangoPool;
 use hades_core::db::collections::CollectionProfile;
 use hades_core::db::keys;
 use hades_core::db::vector_index;
+use hades_core::db::{ArangoError, ArangoPool};
+use hades_core::home::{
+    HOME_SOURCE,
+    fault::{Fault, database_text},
+    reading::Recorded,
+};
 use hades_core::persephone::embedding::EmbeddingClient;
 use hades_core::persephone::extraction::ExtractionClient;
-use hades_core::pipeline::{Pipeline, PipelineConfig};
+use hades_core::pipeline::{Pipeline, PipelineConfig, PipelineError};
 
 use super::codebase_ingest::{self, PhaseOutcome};
 use super::output::{self, OutputFormat};
@@ -251,7 +257,7 @@ pub async fn run_unified(
         Some(
             codebase_ingest::run_phase(
                 config,
-                root.clone(),
+                codebase_ingest::CodeSource::Tree(root.clone()),
                 None,
                 false,
                 unparsed_ext,
@@ -564,72 +570,15 @@ async fn run_phase(
         )
         .await;
     }
-    let embedder = EmbeddingClient::connect_at(&config.embedding.service.socket)
-        .await
-        .context("failed to connect to embedding service")?;
-
-    config.chunking.prechunk.from_backend(&embedder).await?;
-    ensure_document_collections(&db, profile).await?;
-
-    let extractor = ExtractionClient::connect_at(&config.extraction.service.socket)
-        .await
-        .with_context(|| {
-            format!(
-                "failed to connect to extraction service at {}",
-                config.extraction.service.socket
-            )
-        })?;
-
     let embed_task = determine_embed_task(task, profile);
-    let pipeline_config = PipelineConfig {
-        prechunk: config.chunking.prechunk.clone(),
-        late_chunking: config.chunking.document_late_chunking,
-        profile,
-        embed_task,
-        embed_batch_size: Some(config.embedding.batch.size),
-        extract_options: Default::default(),
-        // Always overwrite, because reaching the store means the skip above already
-        // decided this file needs (re)ingesting: it is new, its content hash moved,
-        // or `--force` was given. Tying this to `force` meant a changed document
-        // was re-extracted and re-embedded and then failed on insert, and it also
-        // skipped `delete_doc_chunks`, which is what removes the chunks a shorter
-        // new version no longer has.
-        overwrite: true,
-        reextract_fallback: force,
-    };
-
-    let pipeline = Arc::new(Pipeline::new(
-        extractor,
-        embedder,
-        db.clone(),
-        pipeline_config,
-    ));
-    let chunker = Arc::new(TokenChunking {
-        chunk_size: config.embedding.chunking.size_tokens as usize,
-        overlap: config.embedding.chunking.overlap_tokens as usize,
-    });
+    let (pipeline, chunker) = connect(config, &db, profile, embed_task, force, None).await?;
 
     // -- Configure batch processor ---------------------------------------------
-    let batch_concurrency = concurrency
-        .unwrap_or(config.batch_processing.concurrency)
-        .max(1);
-
-    let rate_limiter = if config.batch_processing.rate_limit_rps > 0.0 {
-        Some(Arc::new(RateLimiter::new(
-            config.batch_processing.rate_limit_rps,
-            config.batch_processing.rate_limit_retries,
-        )))
-    } else {
-        None
-    };
-
     let batch_config = BatchProcessorConfig {
-        concurrency: batch_concurrency,
         state_file: batch_state_file(config, batch, resume, file_paths.len()),
         resume,
         reset,
-        progress_interval: Duration::from_secs_f64(config.batch_processing.progress_interval_secs),
-        rate_limiter,
+        ..batch_config(config, concurrency)
     };
 
     let processor = BatchProcessor::new(batch_config);
@@ -685,6 +634,87 @@ async fn run_phase(
 
     // -- Output summary --------------------------------------------------------
     batch_outcome(summary, envelope_git, cmd_start)
+}
+
+/// The services and the chunker that documents go through.
+async fn connect(
+    config: &HadesConfig,
+    db: &ArangoPool,
+    profile: &'static CollectionProfile,
+    embed_task: String,
+    force: bool,
+    origin: Option<&'static str>,
+) -> Result<(Arc<Pipeline>, Arc<TokenChunking>)> {
+    let embedder = EmbeddingClient::connect_at(&config.embedding.service.socket)
+        .await
+        .context("failed to connect to embedding service")?;
+
+    config.chunking.prechunk.from_backend(&embedder).await?;
+    ensure_document_collections(db, profile).await?;
+
+    let extractor = ExtractionClient::connect_at(&config.extraction.service.socket)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to connect to extraction service at {}",
+                config.extraction.service.socket
+            )
+        })?;
+
+    let pipeline_config = PipelineConfig {
+        prechunk: config.chunking.prechunk.clone(),
+        late_chunking: config.chunking.document_late_chunking,
+        profile,
+        embed_task,
+        embed_batch_size: Some(config.embedding.batch.size),
+        extract_options: Default::default(),
+        // Always overwrite, because reaching the store means the skip above already
+        // decided this file needs (re)ingesting: it is new, its content hash moved,
+        // or `--force` was given. Tying this to `force` meant a changed document
+        // was re-extracted and re-embedded and then failed on insert, and it also
+        // skipped `delete_doc_chunks`, which is what removes the chunks a shorter
+        // new version no longer has.
+        overwrite: true,
+        reextract_fallback: force,
+        origin,
+    };
+
+    let pipeline = Arc::new(Pipeline::new(
+        extractor,
+        embedder,
+        db.clone(),
+        pipeline_config,
+    ));
+    let chunker = Arc::new(TokenChunking {
+        chunk_size: config.embedding.chunking.size_tokens as usize,
+        overlap: config.embedding.chunking.overlap_tokens as usize,
+    });
+    Ok((pipeline, chunker))
+}
+
+/// How a batch runs by the configuration, without a checkpoint.
+fn batch_config(config: &HadesConfig, concurrency: Option<usize>) -> BatchProcessorConfig {
+    let batch_concurrency = concurrency
+        .unwrap_or(config.batch_processing.concurrency)
+        .max(1);
+
+    let rate_limiter = if config.batch_processing.rate_limit_rps > 0.0 {
+        Some(Arc::new(RateLimiter::new(
+            config.batch_processing.rate_limit_rps,
+            config.batch_processing.rate_limit_retries,
+        )))
+    } else {
+        None
+    };
+
+    BatchProcessorConfig {
+        concurrency: batch_concurrency,
+        state_file: None,
+        resume: false,
+        reset: false,
+        progress_interval: Duration::from_secs_f64(config.batch_processing.progress_interval_secs),
+        rate_limiter,
+    }
 }
 
 /// Keep the foreground batch envelope consistent across legacy and bound ingestion.
@@ -956,6 +986,252 @@ async fn ingest_file(
     }))
 }
 
+// ── Documents under a given key ──────────────────────────────────────────
+
+/// The collections of the home map's documents, whatever the process has for its
+/// default: the edge of a file names them (g13).
+fn keyed_profile() -> &'static CollectionProfile {
+    CollectionProfile::find_by_metadata("documents").expect("the default profile is compiled in")
+}
+
+/// A document whose key is given, and the file to read. The key belongs to one file
+/// for good, so nothing is derived from the path and nothing is compared with it.
+#[derive(Debug, Clone)]
+pub(crate) struct KeyedDocument {
+    pub key: String,
+    pub path: PathBuf,
+}
+
+/// What became of one document.
+#[derive(Debug, Clone)]
+pub(crate) struct KeyedResult {
+    pub key: String,
+    /// The hash of the bytes that are stored now, `None` when the read failed.
+    pub hash: Option<String>,
+    /// The stored document has these bytes already.
+    pub unchanged: bool,
+    /// What the caller's `on_done` recorded of it.
+    pub recorded: Option<Recorded>,
+    pub error: Option<KeyedError>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct KeyedError {
+    /// `extract`, `embed` or `store`.
+    pub reason: &'static str,
+    /// It can hold the path of the file, so whoever shows it takes that out.
+    pub detail: String,
+    pub fault: Fault,
+}
+
+impl KeyedError {
+    pub fn new(reason: &'static str, detail: impl ToString, fault: Fault) -> Self {
+        Self {
+            reason,
+            detail: detail.to_string(),
+            fault,
+        }
+    }
+
+    fn database(error: ArangoError) -> Self {
+        Self::new("store", database_text(&error), Fault::from(&error))
+    }
+}
+
+impl From<PipelineError> for KeyedError {
+    fn from(error: PipelineError) -> Self {
+        let reason = match &error {
+            PipelineError::Extraction(_)
+            | PipelineError::EmptyChunks
+            | PipelineError::ImageRead { .. }
+            | PipelineError::Figure { .. } => "extract",
+            PipelineError::Embedding(_) => "embed",
+            PipelineError::Database(_) | PipelineError::Other(_) => "store",
+        };
+        let fault = Fault::from(&error);
+        match &error {
+            PipelineError::Database(error) => Self::new(reason, database_text(error), fault),
+            _ => Self::new(reason, &error, fault),
+        }
+    }
+}
+
+/// Documents for which the services are there, so that a missing service ends a
+/// read before anything changes.
+pub(crate) struct KeyedIngest {
+    db: ArangoPool,
+    pipeline: Arc<Pipeline>,
+    chunker: Arc<TokenChunking>,
+    batch: BatchProcessorConfig,
+}
+
+impl KeyedIngest {
+    pub fn pool(&self) -> &ArangoPool {
+        &self.db
+    }
+
+    pub async fn connect(config: &HadesConfig, force: bool) -> Result<Self> {
+        let db = ArangoPool::from_config(config).context("failed to connect to ArangoDB")?;
+        let profile = keyed_profile();
+        let task = determine_embed_task(None, profile);
+        let origin = Some(HOME_SOURCE);
+        let (pipeline, chunker) = connect(config, &db, profile, task, force, origin).await?;
+        Ok(Self {
+            db,
+            pipeline,
+            chunker,
+            batch: batch_config(config, None),
+        })
+    }
+
+    /// Read these documents. `on_start` runs before each one, with its key. `on_done`
+    /// runs after each one, and what it gives back is that document's result (g13).
+    pub async fn run<S, Started, F, Fut>(
+        &self,
+        documents: Vec<KeyedDocument>,
+        force: bool,
+        on_start: S,
+        on_done: F,
+    ) -> Result<Vec<KeyedResult>>
+    where
+        S: Fn(String) -> Started + Send + Sync + 'static,
+        Started: Future<Output = ()> + Send,
+        F: Fn(KeyedResult) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = KeyedResult> + Send,
+    {
+        let keys: Vec<String> = documents.iter().map(|one| one.key.clone()).collect();
+        // The item is named by its key, so no log line and no result has a path.
+        let items = documents.into_iter().map(|one| (one.key, one.path));
+        let done = Arc::new(Mutex::new(HashMap::new()));
+        let (all, on_done) = (done.clone(), Arc::new(on_done));
+        let on_start = Arc::new(on_start);
+        let (db, pipeline, chunker) =
+            (self.db.clone(), self.pipeline.clone(), self.chunker.clone());
+        BatchProcessor::new(BatchProcessorConfig {
+            rate_limiter: self.batch.rate_limiter.clone(),
+            state_file: None,
+            ..self.batch
+        })
+        .process(items.collect(), move |key, path| {
+            let (db, pipeline, chunker) = (db.clone(), pipeline.clone(), chunker.clone());
+            let (all, on_done) = (all.clone(), on_done.clone());
+            let on_start = on_start.clone();
+            async move {
+                on_start(key.clone()).await;
+                let read = ingest_keyed(&pipeline, &chunker, &db, &key, &path, force).await;
+                let (hash, unchanged, error) = match read {
+                    Ok((hash, unchanged)) => (Some(hash), unchanged, None),
+                    Err(error) => (None, false, Some(error)),
+                };
+                let result = on_done(KeyedResult {
+                    key: key.clone(),
+                    hash,
+                    unchanged,
+                    recorded: None,
+                    error,
+                })
+                .await;
+                let failed = result.error.as_ref().map(|error| error.reason);
+                all.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key, result);
+                match failed {
+                    // The text goes into the result alone: it can hold a path.
+                    Some(reason) => bail!("{reason}"),
+                    None => Ok(Value::Null),
+                }
+            }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("batch processing error: {e}"))?;
+        let mut done = std::mem::take(&mut *done.lock().unwrap_or_else(PoisonError::into_inner));
+        let ended = |key: String| KeyedResult {
+            hash: None,
+            unchanged: false,
+            recorded: None,
+            error: Some(KeyedError::new(
+                "store",
+                "the read of this file ended early",
+                Fault::Outside,
+            )),
+            key,
+        };
+        Ok(keys
+            .into_iter()
+            .map(|key| done.remove(&key).unwrap_or_else(|| ended(key)))
+            .collect())
+    }
+}
+
+/// Read one document under its key, and give the hash of what is stored, and whether
+/// it was stored before.
+async fn ingest_keyed(
+    pipeline: &Pipeline,
+    chunker: &TokenChunking,
+    db: &ArangoPool,
+    key: &str,
+    path: &Path,
+    force: bool,
+) -> std::result::Result<(String, bool), KeyedError> {
+    let profile = keyed_profile();
+    let hash_of = || async {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || file_content_hash(&path))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                KeyedError::new(
+                    "extract",
+                    "the copy of this file cannot be read",
+                    Fault::Outside,
+                )
+            })
+    };
+    let hash = hash_of().await?;
+    let stored = match hades_core::db::crud::get_document(db, profile.metadata, key).await {
+        Ok(stored) => stored,
+        Err(error) if error.is_not_found() => Value::Null,
+        Err(error) => return Err(KeyedError::database(error)),
+    };
+    // A row that a home read did not make is somebody else's, whatever its key is.
+    if !stored.is_null() && stored["source"] != HOME_SOURCE {
+        return Err(KeyedError::new(
+            "store",
+            "a document that was not read through the home map has this file's key",
+            Fault::Doubt,
+        ));
+    }
+    if !force && stored["content_hash"] == hash.as_str() {
+        return Ok((hash, true));
+    }
+    pipeline.process_keyed(path, key, chunker).await?;
+    // The tree keeps its bytes. This is the check that `ingest_file` makes as well.
+    if hash_of().await? != hash {
+        return Err(KeyedError::new(
+            "extract",
+            "the copy changed while it was read",
+            Fault::Outside,
+        ));
+    }
+    let meta = keyed_metadata(&hash);
+    hades_core::db::crud::update_document(db, profile.metadata, key, &meta)
+        .await
+        .map_err(KeyedError::database)?;
+    Ok((hash, false))
+}
+
+/// What is added to a document that was read under a key. Its place is not in it: a
+/// file moves and the document stays, so its place comes from the map.
+fn keyed_metadata(hash: &str) -> Value {
+    json!({
+        "source": HOME_SOURCE,
+        "content_hash": hash,
+        "ingested_at": chrono::Utc::now().to_rfc3339(),
+        "status": "PROCESSED",
+    })
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────────
 
 /// Merge user-provided extra metadata into a document, skipping protected keys.
@@ -1127,6 +1403,16 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect()
+    }
+
+    #[test]
+    fn a_keyed_row_names_no_path() {
+        let row = super::keyed_metadata(&hex_sha256(b"x"));
+        let mut fields: Vec<&String> = row.as_object().unwrap().keys().collect();
+        fields.sort();
+        assert_eq!(fields, ["content_hash", "ingested_at", "source", "status"]);
+        assert_eq!(row["source"], "home_map");
+        assert!(!row.to_string().contains('/'), "{row}");
     }
 
     /// A pool whose two sockets do not exist, and the config that made it.

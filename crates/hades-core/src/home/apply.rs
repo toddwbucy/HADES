@@ -18,6 +18,7 @@ use serde_json::{Map as Fields, Value, json};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::files::UserFiles;
+use super::links::{Leaving, TakenOut, Tried, take_out};
 use super::model::{ApplyParams, Node, Op};
 use super::put::{SWEEP_BUDGET, sweep_within};
 use super::reconcile::ReconcileLater;
@@ -27,7 +28,7 @@ use super::rules::{
 };
 use super::{
     APPLIES_AT_ONCE, APPLY_HELD_BYTES, APPLY_TURN_WAIT, CLOSED_REASONS, CONTAINS, FILES, FOLDERS,
-    KEY_BYTES, MAX_BATCH_OPS, MAX_DEPTH, MAX_NAME_BYTES, MAX_WALK_FOLDERS, ROOT_KEY, Stop,
+    KEY_BYTES, MAX_BATCH_OPS, MAX_DEPTH, MAX_NAME_BYTES, MAX_WALK_FOLDERS, READING, ROOT_KEY, Stop,
     TIME_BYTES, in_transaction,
 };
 use crate::db::query::{self, ExecutionTarget, FoldLimits};
@@ -36,6 +37,8 @@ use crate::dispatch::{HandlerError, REQUEST_DEADLINE};
 
 /// The collections a batch writes, and so the ones it locks.
 const WRITTEN: [&str; 3] = [FOLDERS, FILES, CONTAINS];
+/// Those of a batch with something that the user's settings take back (g13 step 3).
+const WRITTEN_WITH_READINGS: [&str; 4] = [FOLDERS, FILES, CONTAINS, READING];
 
 /// What the removal of copies leaves of a request's time, for the reply. Making
 /// and sending it takes milliseconds.
@@ -212,18 +215,25 @@ async fn apply_in_turn(
     }
     let caller = params.caller.unwrap_or_else(|| "local".into());
     let revision = params.revision;
-    let copies = params.files.map(|files| (files, gone_keys(&ops)));
+    let gone = gone_keys(&ops, false);
+    let withheld = gone_keys(&ops, true);
+    let files = params.files;
 
     // Armed before the commit. A batch whose outcome gets lost, and one whose request
     // is cut off, can be stored too, and its copies must not stay for that.
-    let later = copies
+    let later = files
         .as_ref()
-        .filter(|(_, gone)| !gone.is_empty())
-        .map(|(files, _)| ReconcileLater::new(pool, files));
+        .filter(|_| !gone.is_empty())
+        .map(|files| ReconcileLater::new(pool, files));
+    let written: &[&str] = if withheld.is_empty() {
+        &WRITTEN
+    } else {
+        &WRITTEN_WITH_READINGS
+    };
 
     let applied = in_transaction(
         pool,
-        &WRITTEN,
+        written,
         &[],
         "applying a batch to the home map",
         // A call that waits, for its locks or then for its turn, holds its parsed
@@ -247,22 +257,88 @@ async fn apply_in_turn(
         }
     };
     // The turn is free again: what follows holds little (see above).
-    if let (Some((files, gone)), Some(later)) = (copies, later) {
-        if remove_copies(pool, &files, &gone).await {
-            later.not_needed();
-        } else {
-            reply["copies_left"] = json!(true);
+    let start = tokio::time::Instant::now();
+    let budget = time_left();
+    let mut all_removed = true;
+    if let Some(files) = files.as_ref().filter(|_| !gone.is_empty())
+        && !remove_copies(pool, files, &gone, budget).await
+    {
+        reply["copies_left"] = json!(true);
+        all_removed = false;
+    }
+    if !withheld.is_empty() {
+        let budget = budget.saturating_sub(start.elapsed());
+        let out = remove_readings(pool, files.as_ref(), &withheld, budget).await;
+        reply["withheld"]["readings"] = json!(out.readings);
+        reply["withheld"]["links_cut"] = json!(out.links_cut);
+        if !out.finished {
+            reply["readings_left"] = json!(true);
+            all_removed = false;
         }
+        if out.names_left {
+            reply["names_left"] = json!(true);
+            all_removed = false;
+        }
+    }
+    if let Some(later) = later
+        && all_removed
+    {
+        later.not_needed();
     }
     Ok(reply)
 }
 
-fn gone_keys(ops: &[Op]) -> Vec<String> {
+/// The keys that the batch takes off, or those of them that the user's settings do.
+fn gone_keys(ops: &[Op], only_withheld: bool) -> Vec<String> {
     let gone = ops.iter().filter_map(|op| match op {
-        Op::Gone { key } => Some(key.clone()),
+        Op::Gone { key, reason } if reason.is_some() || !only_withheld => Some(key.clone()),
         _ => None,
     });
     gone.collect()
+}
+
+/// What the removals after a commit may take. The batch is stored, so its request must
+/// not run out of time here, which would tell the caller that it failed. Outside the
+/// service there is no deadline.
+fn time_left() -> Duration {
+    REQUEST_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .map_or(SWEEP_BUDGET, |left| {
+            left.saturating_sub(REPLY_RESERVE).min(SWEEP_BUDGET)
+        })
+}
+
+/// Take the readings of files out of the graph that the batch marked (g13 step 3). As
+/// for the copies, the batch is stored whatever happens here, and what is left has its
+/// mark and is finished by [`ReconcileLater`] or by the next read.
+///
+/// Links that a person or an agent made to them do not hold them back: the user's own
+/// settings are the one promise of privacy, and the number of cut links is reported.
+async fn remove_readings(
+    pool: &ArangoPool,
+    files: Option<&UserFiles>,
+    keys: &[String],
+    budget: Duration,
+) -> TakenOut {
+    let mut out = TakenOut::default();
+    let marked = Leaving::Marked(keys);
+    let mut tried = Tried::default();
+    let work = take_out(
+        pool,
+        files,
+        None,
+        marked,
+        Some(budget),
+        &mut out,
+        &mut tried,
+    );
+    let why = match tokio::time::timeout(budget, work).await {
+        Ok(Ok(())) => return out,
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "it took too long".into(),
+    };
+    tracing::warn!(%why, "the readings of files that were made private were not all removed");
+    out
 }
 
 /// Remove the kept copies of files that a batch took off the map, once it is
@@ -273,14 +349,12 @@ fn gone_keys(ops: &[Op]) -> Vec<String> {
 /// slow disk or database is left behind when the time is up: a call that is cut
 /// off would tell the mapper that its batch failed. The text of the error names
 /// no path.
-async fn remove_copies(pool: &ArangoPool, files: &UserFiles, gone: &[String]) -> bool {
-    // The batch is stored. Its request must not run out of time here, which would
-    // tell the caller that it failed. Outside the service there is no deadline.
-    let budget = REQUEST_DEADLINE
-        .try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
-        .map_or(SWEEP_BUDGET, |left| {
-            left.saturating_sub(REPLY_RESERVE).min(SWEEP_BUDGET)
-        });
+async fn remove_copies(
+    pool: &ArangoPool,
+    files: &UserFiles,
+    gone: &[String],
+    budget: Duration,
+) -> bool {
     let sweep = sweep_within(pool, files, Some(gone), Some(budget));
     let why = match tokio::time::timeout(budget, sweep).await {
         Ok(Ok(swept)) if swept.finished => {
@@ -349,11 +423,25 @@ async fn run_batch(
 
     let mut applied = json!({"add": 0, "move": 0, "change": 0, "gone": 0, "back": 0});
     let mut unchanged = 0_u64;
+    let mut withheld = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         let kind = op_name(op);
+        let was_gone = map.rows.get(op_key(op)).is_some_and(|row| !row.present());
         match map.step(op, &now) {
             Ok(true) => {
                 changed = true;
+                if let Op::Gone {
+                    key,
+                    reason: Some(_),
+                } = op
+                {
+                    withheld.push(key);
+                    // `gone` counts the rows that were present until now, so that a
+                    // caller can add up how many are.
+                    if was_gone {
+                        continue;
+                    }
+                }
                 applied[kind] = json!(applied[kind].as_u64().unwrap_or(0) + 1);
             }
             Ok(false) => unchanged += 1,
@@ -372,8 +460,22 @@ async fn run_batch(
             root.set("applied_by", json!(caller));
         }
         write(db, &stored, &map.rows).await?;
+        if !withheld.is_empty() {
+            // In the same transaction, so there is no moment at which the row is gone
+            // and nothing says that its reading must go.
+            let aql = format!(
+                "FOR e IN {READING} FILTER e._key IN @keys \
+                   UPDATE e WITH {{leaving: true}} IN {READING}"
+            );
+            let bind = json!({"keys": withheld});
+            query::query(db, &aql, Some(&bind), None, false, ExecutionTarget::Writer).await?;
+        }
     }
-    Ok(json!({"revision": current, "applied": applied, "unchanged": unchanged}))
+    let mut reply = json!({"revision": current, "applied": applied, "unchanged": unchanged});
+    if !withheld.is_empty() {
+        reply["withheld"] = json!({"rows": withheld.len()});
+    }
+    Ok(reply)
 }
 
 fn op_name(op: &Op) -> &'static str {
@@ -391,7 +493,7 @@ fn op_key(op: &Op) -> &str {
         Op::Add { key, .. }
         | Op::Move { key, .. }
         | Op::Change { key, .. }
-        | Op::Gone { key }
+        | Op::Gone { key, .. }
         | Op::Back { key, .. } => key,
     }
 }
@@ -754,7 +856,19 @@ impl Map {
                 }
                 self.put(key, Some(row));
             }
-            Op::Gone { .. } => {
+            Op::Gone {
+                reason: Some(_), ..
+            } => {
+                let Some(old) = self.rows.get(key) else {
+                    return Ok(false);
+                };
+                // No row stays for later here, present or gone: it holds the name.
+                if old.kind == Kind::Folder && self.inside(key).rows > 0 {
+                    return Err(format!("folder {key} still holds rows"));
+                }
+                self.put(key, None);
+            }
+            Op::Gone { reason: None, .. } => {
                 let Some(old) = self.rows.get(key).filter(|row| row.present()) else {
                     return Ok(false);
                 };
@@ -780,14 +894,22 @@ impl Map {
                 });
                 self.put(key, row);
             }
-            Op::Back { node, .. } => {
+            Op::Back {
+                parent, name, node, ..
+            } => {
+                let place = back_place(parent.as_deref(), name.as_deref())?;
                 check_node(node)?;
                 let old = self.row(key)?;
                 check_kind(key, old, node)?;
                 if old.present() {
-                    return Ok(false);
+                    return match place {
+                        Some((parent, name)) if !old.is_at(parent, name) => {
+                            Err(format!("key {key} is present at another place"))
+                        }
+                        _ => Ok(false),
+                    };
                 }
-                let (parent, name) = (old.text("parent"), old.text("name"));
+                let (parent, name) = place.unwrap_or((old.text("parent"), old.text("name")));
                 self.check_new_place(key, parent, name)?;
                 let mut row = old.clone();
                 row.set_place(parent, name);
@@ -820,6 +942,21 @@ fn check_name(name: &str) -> Result<(), String> {
     name_refusal(name).map_or(Ok(()), |text| Err(text.into()))
 }
 
+/// The place that a `back` names, if it names one.
+fn back_place<'a>(
+    parent: Option<&'a str>,
+    name: Option<&'a str>,
+) -> Result<Option<(&'a str, &'a str)>, String> {
+    match (parent, name) {
+        (Some(parent), Some(name)) => {
+            check_name(name)?;
+            Ok(Some((parent, name)))
+        }
+        (None, None) => Ok(None),
+        _ => Err("a back holds both parent and name, or neither".into()),
+    }
+}
+
 fn check_kind(key: &str, row: &Row, node: &Node) -> Result<(), String> {
     if row.kind == Kind::of(node) {
         Ok(())
@@ -848,6 +985,15 @@ fn node_texts(node: &Node) -> ([&String; 2], [Option<&String>; 2], Option<&Strin
     }
 }
 
+/// The parent and the name that an op names itself.
+fn place_texts(op: &Op) -> (Option<&str>, Option<&str>) {
+    match op {
+        Op::Add { parent, name, .. } | Op::Move { parent, name, .. } => (Some(parent), Some(name)),
+        Op::Back { parent, name, .. } => (parent.as_deref(), name.as_deref()),
+        Op::Change { .. } | Op::Gone { .. } => (None, None),
+    }
+}
+
 /// Refuse a text that is longer than any value a row can hold.
 ///
 /// The rules of an op are checked in [`Map::step`], after the reads. By then the
@@ -858,16 +1004,15 @@ fn check_lengths(op: &Op) -> Result<(), String> {
     if op_key(op).len() > KEY_BYTES {
         return Err(KEY_TEXT.into());
     }
-    if let Op::Add { parent, name, .. } | Op::Move { parent, name, .. } = op {
-        // Not the refusal of an unknown parent, which names it.
-        if parent.len() > KEY_BYTES {
-            return Err(format!(
-                "the key of a parent holds at most {KEY_BYTES} bytes"
-            ));
-        }
-        if name.len() > MAX_NAME_BYTES {
-            check_name(name)?;
-        }
+    let (parent, name) = place_texts(op);
+    // Not the refusal of an unknown parent, which names it.
+    if parent.is_some_and(|parent| parent.len() > KEY_BYTES) {
+        return Err(format!(
+            "the key of a parent holds at most {KEY_BYTES} bytes"
+        ));
+    }
+    if let Some(name) = name.filter(|name| name.len() > MAX_NAME_BYTES) {
+        check_name(name)?;
     }
     let (Op::Add { node, .. } | Op::Change { node, .. } | Op::Back { node, .. }) = op else {
         return Ok(());
@@ -966,9 +1111,7 @@ fn named_keys(ops: &[Op]) -> BTreeSet<String> {
     let mut keys = BTreeSet::from([ROOT_KEY]);
     for op in ops {
         keys.insert(op_key(op));
-        if let Op::Add { parent, .. } | Op::Move { parent, .. } = op {
-            keys.insert(parent);
-        }
+        keys.extend(place_texts(op).0);
     }
     // Text that is no key names no row. Its op is refused in its turn.
     keys.retain(|key| *key == ROOT_KEY || valid_key(key));
@@ -977,12 +1120,12 @@ fn named_keys(ops: &[Op]) -> BTreeSet<String> {
 
 /// The keys of the second read: the parents that only a stored row names.
 ///
-/// A `back` names no parent. It returns the row to its last place, so the folder
+/// A `back` that names no parent returns the row to its last place, so the folder
 /// there is checked like any other parent, and [`Map::check_place`] takes a row
 /// that was not read for one that is not in the map.
 fn unread_parents(ops: &[Op], stored: &HashMap<String, Row>) -> BTreeSet<String> {
     ops.iter()
-        .filter(|op| matches!(op, Op::Back { .. }))
+        .filter(|op| matches!(op, Op::Back { parent: None, .. }))
         .filter_map(|op| stored.get(op_key(op))?.parent())
         .filter(|parent| !stored.contains_key(*parent))
         .map(String::from)
@@ -1026,17 +1169,19 @@ async fn read_around(
     let mut places = BTreeSet::new();
     let mut closing = BTreeSet::new();
     for op in ops {
+        if let (Some(parent), Some(name)) = place_texts(op) {
+            places.insert(entry_of(parent, name));
+            continue;
+        }
         match op {
-            Op::Add { parent, name, .. } | Op::Move { parent, name, .. } => {
-                places.insert(entry_of(parent, name));
-            }
+            Op::Add { .. } | Op::Move { .. } => {}
             Op::Change { key, node } => {
                 if is_folder(key) && matches!(node, Node::Folder { closed, .. } if closed.is_some())
                 {
                     closing.insert(key.as_str());
                 }
             }
-            Op::Gone { key } => {
+            Op::Gone { key, .. } => {
                 if is_folder(key) {
                     closing.insert(key.as_str());
                 }
@@ -1323,6 +1468,7 @@ mod tests {
     use super::*;
     use crate::cursor_mock::{Mock, Reply};
     use crate::db::transaction;
+    use crate::home::model::Withheld;
 
     const NOW: &str = "2026-12-24T10:11:12.123456789Z";
     const LATER: &str = "2026-12-24T10:11:13.000000000Z";
@@ -1370,7 +1516,68 @@ mod tests {
     }
 
     fn gone(n: u32) -> Op {
-        Op::Gone { key: key(n) }
+        Op::Gone {
+            key: key(n),
+            reason: None,
+        }
+    }
+
+    /// A `back`, at its last place when none is given.
+    fn back_to(n: u32, place: Option<(&str, &str)>, node: Node) -> Op {
+        Op::Back {
+            key: key(n),
+            parent: place.map(|(parent, _)| parent.into()),
+            name: place.map(|(_, name)| name.into()),
+            node,
+        }
+    }
+
+    fn withheld(n: u32) -> Op {
+        Op::Gone {
+            key: key(n),
+            reason: Some(Withheld::Private),
+        }
+    }
+
+    /// What the user makes private leaves no row, whatever was read of it and also
+    /// when the disk lost it before: a row holds the name (g13 step 3).
+    #[test]
+    fn what_is_withheld_leaves_no_row() {
+        let ops = [
+            add(1, "root", "Work", folder(None)),
+            add(2, &key(1), "a.md", file(5)),
+            add(3, &key(1), "b.md", file(5)),
+        ];
+        let mut map = map(&ops);
+        for n in [2, 3] {
+            let row = map.rows.get_mut(&key(n)).unwrap();
+            row.set("state", json!("current"));
+        }
+        // A deleted file that was read keeps its row.
+        assert_eq!(map.step(&gone(2), NOW), Ok(true));
+        assert!(map.rows.contains_key(&key(2)));
+
+        let refused = map.step(&withheld(1), NOW).unwrap_err();
+        assert_eq!(refused, format!("folder {} still holds rows", key(1)));
+        assert_eq!(map.step(&withheld(3), NOW), Ok(true));
+        // A row that is gone and stays is a row that holds a name too.
+        assert!(map.step(&withheld(1), NOW).is_err());
+        assert_eq!(map.step(&withheld(2), NOW), Ok(true));
+        assert_eq!(map.step(&withheld(1), NOW), Ok(true));
+        assert_eq!(map.step(&withheld(1), NOW), Ok(false));
+        assert_eq!(map.rows.keys().collect::<Vec<_>>(), ["root"]);
+    }
+
+    /// Only the two reasons are known, and an op without one is sent as before.
+    #[test]
+    fn a_reason_is_private_or_closed() {
+        let op = |reason: Value| json!({"op": "gone", "key": key(1), "reason": reason});
+        for reason in ["private", "closed"] {
+            let read: Op = serde_json::from_value(op(json!(reason))).unwrap();
+            assert_eq!(json!(read), op(json!(reason)));
+        }
+        assert!(serde_json::from_value::<Op>(op(json!("deleted"))).is_err());
+        assert_eq!(json!(gone(1)), json!({"op": "gone", "key": key(1)}));
     }
 
     /// A map with the root and what `ops` add, every op having applied.
@@ -1506,10 +1713,7 @@ mod tests {
 
         let read = |n| change(n, folder(None));
         let into = |n, parent: u32| move_to(n, &key(parent), "x");
-        let back = Op::Back {
-            key: key(500),
-            node: folder(None),
-        };
+        let back = back_to(500, None, folder(None));
         let itself = || Some(Err("a folder cannot move into itself".to_string()));
         for (ops, refusal) in [
             (vec![into(1, 1)], itself()),
@@ -1598,10 +1802,13 @@ mod tests {
                 5 => change(30_000 + n, file(2)),
                 6 => gone(30_000 + n),
                 7 => gone(self.below(3) * 10_000 + n),
-                _ => Op::Back {
-                    key: key(40_000 + self.below(2) * 10_000 + n),
-                    node: file(3),
-                },
+                _ => {
+                    let row = 40_000 + self.below(2) * 10_000 + n;
+                    let elsewhere = self.below(2) == 0;
+                    let parent = elsewhere.then(|| folder_at(self));
+                    let place = parent.as_deref().map(|parent| (parent, name.as_str()));
+                    back_to(row, place, file(3))
+                }
             }
         }
     }
@@ -1614,7 +1821,7 @@ mod tests {
         let mut mixed = Mixed(2_026);
         let (mut applied, mut rings, mut too_deep) = (0, 0, 0);
         // The second tree has parents on both sides of the bound.
-        for (depth, batches, size) in [(70, 1_500, 12), (4_096, 5, 60)] {
+        for (depth, batches, size) in [(70, 1_500, 12), (4_096, 10, 60)] {
             let store = sound_tree(depth);
             for batch in 0..batches {
                 let ops: Vec<Op> = (0..size).map(|i| mixed.op(depth, 90_000 + i)).collect();
@@ -1690,7 +1897,7 @@ mod tests {
     #[test]
     fn a_back_alone_in_a_batch_finds_the_folder_it_returns_to() {
         let store = deep_store();
-        let back = |n, node| Op::Back { key: key(n), node };
+        let back = |n, node| back_to(n, None, node);
         assert_eq!(
             step_on_what_is_read(&store, &[back(3, file(1))]),
             [Ok(true)]
@@ -1707,6 +1914,63 @@ mod tests {
                 key(5)
             ))]
         );
+    }
+
+    /// A file with a reading that the front end knows again at a new place, by the hash
+    /// of its bytes (g13 step 3).
+    #[test]
+    fn back_to_another_place_checks_that_place() {
+        let store = deep_store();
+        let (sub, old) = (key(2), key(5));
+        let back = |parent: &str, name: &str| back_to(3, Some((parent, name)), file(1));
+        for (op, refusal) in [
+            (back(&sub, "b.md"), "is already in folder"),
+            (back(&old, "read.md"), "is not an open folder in the map"),
+            (
+                back(&key(77), "read.md"),
+                "is not an open folder in the map",
+            ),
+            (back(&sub, "a/b"), "name"),
+        ] {
+            let mut whole = Map::default();
+            for (key, row) in &store.rows {
+                whole.put(key, Some(row.clone()));
+            }
+            let told = whole.step(&op, LATER).unwrap_err();
+            assert!(told.contains(refusal), "{op:?}: {told}");
+        }
+        // The folder at its last place is not asked for.
+        let elsewhere = back_to(6, Some((ROOT_KEY, "new.md")), file(1));
+        assert_eq!(step_on_what_is_read(&store, &[elsewhere]), [Ok(true)]);
+
+        let mut store = store;
+        assert_eq!(store.step(&back(ROOT_KEY, "new.md"), NOW), Ok(true));
+        let row = &store.rows[&key(3)];
+        assert!(row.is_at(ROOT_KEY, "new.md") && row.present());
+        assert_eq!(row.text("entry"), entry_of(ROOT_KEY, "new.md"));
+        // The same op again has nothing to do, and one for another place is no move.
+        assert_eq!(store.step(&back(ROOT_KEY, "new.md"), NOW), Ok(false));
+        let other = store.step(&back(ROOT_KEY, "other.md"), NOW).unwrap_err();
+        assert!(other.contains("present at another place"), "{other}");
+    }
+
+    #[test]
+    fn back_with_only_a_name_is_refused() {
+        let mut store = deep_store();
+        for (parent, name) in [(None, Some("x.md")), (Some(key(2)), None)] {
+            let op = Op::Back {
+                key: key(3),
+                parent,
+                name: name.map(String::from),
+                node: file(1),
+            };
+            let told = store.step(&op, NOW).unwrap_err();
+            assert_eq!(told, "a back holds both parent and name, or neither");
+        }
+        let long = back_to(3, Some((ROOT_KEY, &"x".repeat(256))), file(1));
+        assert!(check_lengths(&long).is_err());
+        let long = back_to(3, Some((&"a".repeat(33), "x")), file(1));
+        assert!(check_lengths(&long).is_err());
     }
 
     #[test]
@@ -1771,10 +2035,7 @@ mod tests {
             row.set("parent", json!(key(parent)));
             row.fields.remove("entry");
         }
-        let back = |n| Op::Back {
-            key: key(n),
-            node: file(1),
-        };
+        let back = |n| back_to(n, None, file(1));
         put_folder(&mut store, 6_000, ROOT_KEY);
         for op in [
             add(9_000, &key(4_096), "x", folder(None)),
@@ -1989,6 +2250,7 @@ mod tests {
             (
                 Op::Gone {
                     key: "0".repeat(33),
+                    reason: None,
                 },
                 KEY,
             ),
@@ -2465,7 +2727,7 @@ mod tests {
         assert_eq!(row.text("gone_at"), LATER);
         assert!(!row.fields.contains_key("entry"));
         // The file cannot be back before the folder it is in.
-        let back = |n, node| Op::Back { key: key(n), node };
+        let back = |n, node| back_to(n, None, node);
         assert_eq!(
             map.step(&back(2, file(1)), LATER),
             Err(format!(
@@ -2515,7 +2777,10 @@ mod tests {
         };
         for (op, reason) in [
             (
-                Op::Gone { key: "root".into() },
+                Op::Gone {
+                    key: "root".into(),
+                    reason: None,
+                },
                 "the key is not 32 lowercase hex characters",
             ),
             (

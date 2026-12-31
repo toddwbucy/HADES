@@ -16,8 +16,6 @@ pub const BATCH_OPS: usize = 2_000;
 #[derive(Debug, Clone)]
 struct Held {
     row: StoredRow,
-    /// Whether something was read from the file. Its row is kept when it goes.
-    read: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -69,7 +67,14 @@ impl Model {
 
     pub fn set_read(&mut self, path: &str) {
         let key = self.key(path);
-        self.rows.get_mut(&key).unwrap().read = true;
+        read(&mut self.rows.get_mut(&key).unwrap().row);
+    }
+
+    /// The same, of these bytes.
+    pub fn set_read_of(&mut self, path: &str, hash: &str) {
+        self.set_read(path);
+        let key = self.key(path);
+        self.rows.get_mut(&key).unwrap().row.content_hash = Some(hash.into());
     }
 
     /// Marks the present file at this place in the order of the keys, if there
@@ -80,7 +85,7 @@ impl Model {
             .values_mut()
             .filter(|held| held.row.present && held.row.kind == RowKind::File);
         if let Some(held) = files.nth(at) {
-            held.read = true;
+            read(&mut held.row);
         }
     }
 
@@ -102,7 +107,13 @@ impl Model {
         let mut applied = json!({"add": 0, "move": 0, "change": 0, "gone": 0, "back": 0});
         let mut unchanged = 0;
         for op in ops {
+            let key = op["key"].as_str().unwrap_or_default();
+            let was_gone = next.rows.get(key).is_some_and(|held| !held.row.present);
             if next.apply(op)? {
+                // The counts are of present rows, so a row that was gone is in none.
+                if op["op"] == "gone" && was_gone {
+                    continue;
+                }
                 let count = &mut applied[op["op"].as_str().unwrap()];
                 *count = json!(count.as_u64().unwrap() + 1);
             } else {
@@ -130,7 +141,7 @@ impl Model {
                 self.check_place(&key, &parent, &name)?;
                 let row = row_of(&key, &parent, &name, &op["node"]);
                 self.taken.insert((parent, name));
-                self.rows.insert(key, Held { row, read: false });
+                self.rows.insert(key, Held { row });
             }
             "move" => {
                 let held = self.present_row(&key)?;
@@ -145,9 +156,15 @@ impl Model {
             }
             "change" => {
                 let old = self.present_row(&key)?.row.clone();
-                let row = row_of(&key, &old.parent, &old.name, &op["node"]);
+                let mut row = row_of(&key, &old.parent, &old.name, &op["node"]);
                 if row.kind != old.kind {
                     return Err("another kind".into());
+                }
+                (row.state, row.content_hash) = (old.state.clone(), old.content_hash.clone());
+                if row.state.as_deref() == Some("current")
+                    && (row.size, &row.mtime) != (old.size, &old.mtime)
+                {
+                    row.state = Some("drifted".into());
                 }
                 if row.closed.is_some() && self.holds(&key, true) {
                     return Err("the folder still holds present rows".into());
@@ -157,12 +174,29 @@ impl Model {
                 }
                 self.rows.get_mut(&key).unwrap().row = row;
             }
+            "gone" if op.get("reason").is_some() => {
+                let reason = text("reason");
+                if !matches!(reason.as_str(), "private" | "closed") {
+                    return Err("an unknown reason".into());
+                }
+                let Some(held) = self.rows.get(&key) else {
+                    return Ok(false);
+                };
+                if self.holds(&key, false) {
+                    return Err("the folder still holds rows".into());
+                }
+                if held.row.present {
+                    self.taken
+                        .remove(&(held.row.parent.clone(), held.row.name.clone()));
+                }
+                self.rows.remove(&key);
+            }
             "gone" => {
                 let Some(held) = self.rows.get(&key).filter(|held| held.row.present) else {
                     return Ok(false);
                 };
                 let kept = match held.row.kind {
-                    RowKind::File => held.read,
+                    RowKind::File => held.row.is_read(),
                     RowKind::Folder if self.holds(&key, true) => {
                         return Err("the folder still holds present rows".into());
                     }
@@ -171,7 +205,11 @@ impl Model {
                 self.taken
                     .remove(&(held.row.parent.clone(), held.row.name.clone()));
                 if kept {
-                    self.rows.get_mut(&key).unwrap().row.present = false;
+                    let row = &mut self.rows.get_mut(&key).unwrap().row;
+                    row.present = false;
+                    if row.kind == RowKind::File {
+                        row.state = Some("gone".into());
+                    }
                 } else {
                     self.rows.remove(&key);
                 }
@@ -181,12 +219,20 @@ impl Model {
                 if old.present {
                     return Ok(false);
                 }
-                let row = row_of(&key, &old.parent, &old.name, &op["node"]);
+                let (parent, name) = match (op.get("parent"), op.get("name")) {
+                    (Some(_), Some(_)) => (parent, name),
+                    (None, None) => (old.parent, old.name),
+                    _ => return Err("both parent and name, or neither".into()),
+                };
+                let mut row = row_of(&key, &parent, &name, &op["node"]);
                 if row.kind != old.kind {
                     return Err("another kind".into());
                 }
-                self.check_place(&key, &old.parent, &old.name)?;
-                self.taken.insert((old.parent, old.name));
+                if row.kind == RowKind::File {
+                    (row.state, row.content_hash) = (Some("drifted".into()), old.content_hash);
+                }
+                self.check_place(&key, &parent, &name)?;
+                self.taken.insert((parent, name));
                 self.rows.get_mut(&key).unwrap().row = row;
             }
             other => return Err(format!("unknown op {other:?}")),
@@ -237,6 +283,14 @@ impl Model {
     }
 }
 
+/// Something was read from the file. Its row is kept when it goes. What the bytes were
+/// follows from the inode, as in the tests of the comparison.
+fn read(row: &mut StoredRow) {
+    row.state = Some("current".into());
+    let ino: u64 = row.ino.parse().unwrap();
+    row.content_hash = Some(super::diff::tests::hash_of(ino));
+}
+
 /// The row that an op makes. A field that is not one of the contract is a fault
 /// of the test's subject.
 fn row_of(key: &str, parent: &str, name: &str, node: &Value) -> StoredRow {
@@ -246,5 +300,8 @@ fn row_of(key: &str, parent: &str, name: &str, node: &Value) -> StoredRow {
     fields.insert("parent".into(), json!(parent));
     fields.insert("name".into(), json!(name));
     fields.insert("present".into(), json!(true));
+    if node["kind"] == "file" {
+        fields.insert("state".into(), json!("mapped"));
+    }
     serde_json::from_value(row).expect("a node of the contract")
 }

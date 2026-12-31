@@ -788,6 +788,10 @@ pub fn policy_for(
     // rule back for it.
     if client.user().is_some() {
         policy.database_scope = DatabaseScope::Own(client.default_db.clone());
+        // The endpoint's folders are shared, and an account's files are its own: they
+        // come through its home map and from no folder of the host (g13 step 3).
+        policy.provisioning.ingest_roots.clear();
+        policy.attach_roots.clear();
     }
     if let Some(files) = files {
         policy.closed_dir = Some(files.dir().to_owned());
@@ -1419,7 +1423,7 @@ mod tests {
     }
 
     #[test]
-    fn an_account_client_sees_pictures_from_its_own_folder_and_the_shared_ones() {
+    fn an_account_client_sees_pictures_from_its_own_folder_only() {
         let endpoint = endpoint_with_provisioning();
         let (_tmp, files) = user_files();
         for tier in [ClientTier::Read, ClientTier::Provision] {
@@ -1444,15 +1448,17 @@ mod tests {
                 (&beta, "beta_kb", &homes[1]),
                 (&reader, "alpha_kb", &homes[0]),
             ] {
-                let mut roots = endpoint.attach_roots.clone();
-                roots.push(home.clone());
-                assert_eq!(policy.attach_roots, roots);
+                assert_eq!(policy.attach_roots.as_slice(), std::slice::from_ref(home));
+                assert!(policy.provisioning.ingest_roots.is_empty());
                 assert_eq!(policy.user_files, files.for_database(database));
                 assert_eq!(policy.closed_dir.as_deref(), Some(files.dir()));
             }
-            // What may be ingested stays as the tier has it.
+            // The rest of the tier stays, and so does a client without an account.
             let plain = policy_for(&endpoint, &client("plain", tier), None).unwrap();
-            assert_eq!(alpha.provisioning, plain.provisioning);
+            let prefixes =
+                |policy: &ConnectionPolicy| policy.provisioning.database_prefixes.clone();
+            assert_eq!(prefixes(&alpha), prefixes(&plain));
+            assert_eq!(plain.attach_roots, endpoint.attach_roots);
         }
     }
 
@@ -1466,10 +1472,10 @@ mod tests {
             // An account that holds no database yet has no folder either.
             let mut empty = client("empty", tier);
             empty.arango_user = Some("empty".into());
-            for client in [plain, empty] {
+            for (client, roots) in [(plain, &endpoint.attach_roots), (empty, &vec![])] {
                 let policy = policy_for(&endpoint, &client, Some(&files)).unwrap();
                 assert_eq!(policy.user_files, None);
-                assert_eq!(policy.attach_roots, endpoint.attach_roots);
+                assert_eq!(&policy.attach_roots, roots);
                 // The others' folders are closed to it all the same.
                 assert_eq!(policy.closed_dir.as_deref(), Some(files.dir()));
             }
@@ -1808,18 +1814,27 @@ mod tests {
                     assert!(m.contains("has provisioning off"), "{label}: {m}");
                     continue;
                 }
+                // An account reads no shared folder of the host (g13 step 3).
+                let shared = database_scope == DatabaseScope::Transport;
                 let want = ConnectionPolicy {
                     guided_reading: endpoint.guided_reading,
                     max_tier: SessionKind::Agent,
                     allow_provisioning: provisions,
-                    provisioning: if provisions {
-                        endpoint.provisioning.clone()
-                    } else {
-                        Default::default()
+                    provisioning: match (provisions, shared) {
+                        (true, true) => endpoint.provisioning.clone(),
+                        (true, false) => hades_core::service::ProvisioningLimits {
+                            ingest_roots: vec![],
+                            ..endpoint.provisioning.clone()
+                        },
+                        (false, _) => Default::default(),
                     },
                     database_scope,
                     reserved_databases: Vec::new(),
-                    attach_roots: endpoint.attach_roots.clone(),
+                    attach_roots: if shared {
+                        endpoint.attach_roots.clone()
+                    } else {
+                        vec![]
+                    },
                     user_files: None,
                     closed_dir: None,
                     caller: Some(client.name.clone()),

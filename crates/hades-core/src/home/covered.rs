@@ -17,7 +17,7 @@ use super::list::{
 use super::rules::valid_key;
 use super::{
     LIST_HELD_BYTES, LIST_MAX_LIMIT, LIST_PAGE_BYTES, MAX_CHOICES, MAX_NAME_BYTES, MAX_PATH_BYTES,
-    ROOT_KEY,
+    ROOT_KEY, VIEW_MAX_DEPTH,
 };
 use crate::db::query::{self, FoldLimits};
 use crate::db::{ArangoError, ArangoPool};
@@ -107,6 +107,137 @@ impl Way for Above {
     }
 }
 
+/// A folder on the way up from a file (g13 step 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Step {
+    pub key: String,
+    pub name: String,
+    pub repo: bool,
+}
+
+/// [`Above`], with the nearest folders themselves: a file that is read needs its
+/// place below its code root (g13 step 3).
+///
+/// Only [`ROAD_STEPS`] folders are kept. A root that is further up makes a tree
+/// that no read builds, so such a file is never read, whatever its root is.
+#[derive(Debug, Default)]
+pub(super) struct Road {
+    pub above: Above,
+    /// The folders above the file, nearest first. The home folder is not one.
+    pub steps: Vec<Step>,
+}
+
+/// One more than the levels of a named tree: the code root itself has no level.
+pub(super) const ROAD_STEPS: usize = VIEW_MAX_DEPTH + 1;
+/// The largest answer to one step of a group of roads: 32 climbs of 16 folders,
+/// a name of 255 control characters being 1,530 bytes, are 0.8 MiB.
+const ROAD_BYTES: usize = 1024 * 1024;
+const ROADS_IN_RESPONSE: u32 = 32;
+
+impl Way for Road {
+    fn under(mut self, above: &Self) -> Option<Self> {
+        self.above = self.above.under(&above.above)?;
+        let room = ROAD_STEPS - self.steps.len();
+        self.steps.extend(above.steps.iter().take(room).cloned());
+        Some(self)
+    }
+}
+
+impl Road {
+    /// Whether folders further up than [`ROAD_STEPS`] were left out.
+    pub fn cut(&self) -> bool {
+        self.above.depth > self.steps.len()
+    }
+
+    /// The keys that can hold a choice, for [`Choices::chosen_at`].
+    pub fn nodes(&self) -> impl Iterator<Item = &str> {
+        self.above.nodes.iter().map(|node| &**node)
+    }
+
+    pub fn in_repo(&self) -> bool {
+        self.above.repo
+    }
+
+    /// The road through these folders, made step by step as a climb makes it.
+    #[cfg(test)]
+    pub fn for_test(choices: &Choices, folders: Vec<Step>) -> Self {
+        let nodes = nodes_of(choices);
+        let mut road = Self::default();
+        for step in folders {
+            let above = Above {
+                nodes: nodes.get(step.key.as_str()).cloned().into_iter().collect(),
+                repo: step.repo,
+                depth: 1,
+            };
+            let steps = vec![step];
+            road = road.under(&Self { above, steps }).expect("a way up");
+        }
+        road.above.nodes.extend(nodes.get(ROOT_KEY).cloned());
+        road
+    }
+}
+
+/// [`above`] with the folders of each way, for at most [`CLIMBS_AT_ONCE`] folders.
+///
+/// What it holds beside the ways of `above`: 65 folders for each of 256 ways, each
+/// with a name of at most 255 bytes and a key, so 6 MiB, and a response of 1 MiB,
+/// twice as text and once parsed.
+pub(super) async fn roads(
+    pool: &ArangoPool,
+    folders: &BTreeSet<String>,
+    choices: &Choices,
+) -> Result<HashMap<String, Road>, HandlerError> {
+    if folders.len() > CLIMBS_AT_ONCE {
+        return Err(too_many(folders.len()));
+    }
+    let aql = &road_query();
+    let nodes = nodes_of(choices);
+    let fetch = |heads: BTreeSet<String>, climbs| {
+        let nodes = nodes.clone();
+        async move {
+            let limits = FoldLimits {
+                batch_size: ROADS_IN_RESPONSE,
+                response_bytes: ROAD_BYTES,
+                max_rows: heads.len() as u64,
+                server_memory_bytes: SERVER_BYTES,
+            };
+            let bind = json!({"keys": heads, "max_name": MAX_NAME_BYTES});
+            let pass = move |climbs: &mut Climbs<Road>, answer| climbs.pass_road(&nodes, answer);
+            query::query_fold(pool, aql, bind, limits, climbs, pass, ())
+                .await
+                .map_err(read_error)
+        }
+    };
+    let ways = climb_with(folders, None, fetch)
+        .await?
+        .ok_or_else(never_at_rest)?;
+    let found = ways.into_iter().filter_map(|(folder, way)| {
+        let mut road = way?;
+        // As in `above_with`.
+        road.above.nodes.extend(nodes.get(ROOT_KEY).cloned());
+        Some((folder, road))
+    });
+    Ok(found.collect())
+}
+
+/// [`above_query`], and the name of each folder. A name that is none ends the way
+/// as a folder that is not there does.
+fn road_query() -> String {
+    climb_aql("above", |d| {
+        format!(
+            "({d} == null ? null : [LEFT({d}._key, 33), {d}.repo == true, \
+               IS_STRING({d}.name) AND LENGTH({d}.name) <= @max_name ? {d}.name : null])"
+        )
+    })
+}
+
+fn too_many(folders: usize) -> HandlerError {
+    HandlerError::ServiceError(format!(
+        "the ways up of {folders} folders were asked for at once, and one group holds \
+         {CLIMBS_AT_ONCE}"
+    ))
+}
+
 /// What an upload would do with a stored file row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Upload {
@@ -168,11 +299,7 @@ async fn above_at(
     at: Option<u64>,
 ) -> Result<Option<HashMap<String, Above>>, HandlerError> {
     if folders.len() > CLIMBS_AT_ONCE {
-        return Err(HandlerError::ServiceError(format!(
-            "the ways up of {} folders were asked for at once, and one group holds \
-             {CLIMBS_AT_ONCE}",
-            folders.len()
-        )));
+        return Err(too_many(folders.len()));
     }
     let aql = &above_query();
     let nodes = nodes_of(choices);
@@ -250,6 +377,37 @@ impl Climbs<Above> {
             break;
         }
         self.take(&answer, &above, at_home, broken)
+    }
+}
+
+impl Climbs<Road> {
+    /// Take the answer of [`road_query`] for one head.
+    fn pass_road(&mut self, nodes: &Nodes, answer: Value) -> Result<(), ArangoError> {
+        let mut road = Road::default();
+        let (mut at_home, mut broken) = (false, false);
+        for folder in answer["above"]
+            .as_array()
+            .ok_or_else(|| ArangoError::Request("a home map climb returned no folders".into()))?
+        {
+            match (folder[0].as_str(), folder[2].as_str()) {
+                (Some(ROOT_KEY), _) => at_home = true,
+                (Some(key), Some(name)) if valid_key(key) => {
+                    let repo = folder[1] == true;
+                    road.above.depth += 1;
+                    road.above.repo |= repo;
+                    road.above.nodes.extend(nodes.get(key).cloned());
+                    road.steps.push(Step {
+                        key: key.into(),
+                        name: name.into(),
+                        repo,
+                    });
+                    continue;
+                }
+                _ => broken = true,
+            }
+            break;
+        }
+        self.take(&answer, &road, at_home, broken)
     }
 }
 

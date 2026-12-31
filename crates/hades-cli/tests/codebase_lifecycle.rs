@@ -29,12 +29,17 @@ include!("fixtures/lsp_request_outcomes.rs");
 include!("fixtures/libclang_edge_ownership_outcomes.rs");
 include!("fixtures/drift_unparsed_outcomes.rs");
 include!("fixtures/provisioning_scope_outcomes.rs");
+include!("fixtures/home_read_outcomes.rs");
 
 struct Embedder {
     fail: Arc<AtomicBool>,
     models_calls: Arc<AtomicUsize>,
     fail_repeated_models: Arc<AtomicBool>,
     hold: Arc<AtomicBool>,
+    /// Hold only the requests with this word in a text.
+    hold_on: Arc<std::sync::Mutex<Option<String>>>,
+    /// Every text that was sent to be embedded.
+    texts: Arc<std::sync::Mutex<Vec<String>>>,
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
     socket: PathBuf,
@@ -64,7 +69,15 @@ impl Embedder {
         let hold = Arc::new(AtomicBool::new(false));
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
+        let hold_on = Arc::new(std::sync::Mutex::new(None::<String>));
+        let texts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let hold_request = hold.clone();
+        // `pictures` takes images too, and every task of a read and of a search.
+        let modalities: &[&str] = match expected_task {
+            "pictures" => &["text", "image"],
+            _ => &["text"],
+        };
+        let (held_word, seen_texts) = (hold_on.clone(), texts.clone());
         let entered_request = entered.clone();
         let release_request = release.clone();
         let app = Router::new()
@@ -77,22 +90,31 @@ impl Embedder {
                             Json(json!({"error":"model metadata unavailable after preflight"})));
                     }
                     (axum::http::StatusCode::OK,
-                        Json(json!({"data":[{"id":MODEL,"dimension":2048,"max_seq_length":8192,"device":"cpu"}]})))
+                        Json(json!({"data":[{"id":MODEL,"dimension":2048,"max_seq_length":8192,"device":"cpu",
+                            "modalities":modalities}]})))
                 }
             }))
             .route("/v1/embeddings", post(move |Json(body): Json<Value>| {
                 let fault = fault.clone();
+                let sent: Vec<String> = body["input"].as_array().into_iter().flatten()
+                    .filter_map(|text| text.as_str().map(String::from)).collect();
+                let held = held_word.lock().unwrap().as_ref()
+                    .is_some_and(|word| sent.iter().any(|text| text.contains(word)));
+                seen_texts.lock().unwrap().extend(sent);
                 let hold = hold_request.clone();
                 let entered = entered_request.clone();
                 let release = release_request.clone();
                 async move {
-                if hold.load(Ordering::SeqCst) {
+                if held || hold.load(Ordering::SeqCst) {
                     entered.notify_one();
                     release.notified().await;
                 }
                 if fault.load(Ordering::SeqCst) { return Json(json!({"error":"injected embedding failure"})); }
                 if expected_task == "mixed" {
                     assert!(matches!(body["task"].as_str(), Some("code" | "retrieval.passage")));
+                } else if expected_task == "pictures" {
+                    assert!(matches!(body["task"].as_str(),
+                        Some("code" | "retrieval.passage" | "retrieval.query")));
                 } else { assert_eq!(body["task"], expected_task, "ingest/query must agree on the adapter"); }
                 let inputs = body["input"].as_array().unwrap();
                 let mut data = Vec::new();
@@ -120,6 +142,8 @@ impl Embedder {
             models_calls,
             fail_repeated_models,
             hold,
+            hold_on,
+            texts,
             entered,
             release,
             socket,
@@ -810,8 +834,11 @@ fn tool_envelope(result: &Value) -> Value {
 
 const ALPHA_TOKEN: &str = "fake-alpha-token-for-tests";
 const BETA_TOKEN: &str = "fake-beta-token-for-tests";
+/// The token of alpha's agent, whose entry has no login or database of its own.
+const AGENT_TOKEN: &str = "fake-token-of-alphas-agent-for-tests";
 
-/// A daemon with the clients alpha and beta, each with its own account of `fx`.
+/// A daemon with the clients alpha and beta, each with its own account of `fx`, and
+/// alpha's agent.
 struct WallDaemon {
     daemon: PrivateDaemon,
     address: std::net::SocketAddr,
@@ -854,6 +881,13 @@ async fn start_wall_daemon(
             account.database, account.user
         ));
     }
+    let hash: String = sha2::Sha256::digest(AGENT_TOKEN.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    entries.push_str(&format!(
+        "  - name: alpha-agent\n    tier: read\n    token_sha256: {hash}\n    agent_of: alpha\n"
+    ));
     std::fs::write(&clients, entries).unwrap();
     let users = private.path().join("users");
     std::fs::create_dir(&users).unwrap();
@@ -939,6 +973,25 @@ async fn start_wall_daemon(
     }
 }
 
+/// Wait until a job is over and give its last status.
+async fn ended_job(mcp: &PrivateMcp, seen: &mut Vec<String>, job: &str) -> Value {
+    let wait = async {
+        loop {
+            let status = call_seen(mcp, seen, "ingest_status", json!({"job_id":job})).await;
+            let status = tool_envelope(&status);
+            assert_eq!(status["success"], true, "{status}");
+            let now = status["data"]["status"].as_str();
+            if !matches!(now, Some("starting" | "running")) {
+                break status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(120), wait)
+        .await
+        .expect("the ingest did not finish")
+}
+
 /// Call a tool and keep its result for the secret check at the end.
 async fn call_seen(mcp: &PrivateMcp, seen: &mut Vec<String>, tool: &str, args: Value) -> Value {
     let result = mcp.call_tool_result(tool, args).await;
@@ -960,6 +1013,7 @@ fn assert_wall_kept_its_secrets(fx: &AccountFixture, log: &Path, seen: &[String]
         ("beta's password", fx.b.password.as_str()),
         ("alpha's token", ALPHA_TOKEN),
         ("beta's token", BETA_TOKEN),
+        ("the token of alpha's agent", AGENT_TOKEN),
     ] {
         assert!(!log.contains(secret), "the daemon log holds {kind}");
         assert!(
@@ -976,6 +1030,8 @@ fn assert_wall_kept_its_secrets(fx: &AccountFixture, log: &Path, seen: &[String]
 async fn account_wall_over_mcp() {
     with_temp_accounts("mcpwall", |fx| async move {
         let embedder = Embedder::new().await;
+        // A read of chosen files needs both services, also when it holds no document.
+        let extractor = home_read_outcomes::stand_in_extractor(&embedder);
         let tree = tempfile::tempdir().unwrap();
         let source = tree.path().join("source");
         std::fs::create_dir(&source).unwrap();
@@ -985,12 +1041,21 @@ async fn account_wall_over_mcp() {
         )
         .unwrap();
 
+        let users_files = tempfile::tempdir().unwrap();
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(users_files.path(), private).unwrap();
+        let extra = [
+            "--mcp-user-files-dir",
+            users_files.path().to_str().unwrap(),
+            "--mcp-user-files-reserve-mib",
+            "0",
+        ];
         let WallDaemon {
-            mut daemon,
+            daemon: _daemon,
             address,
             log,
             _private,
-        } = start_wall_daemon(&fx, "read", &embedder, tree.path(), &[]).await;
+        } = start_wall_daemon(&fx, "read", &embedder, tree.path(), &extra).await;
         let alpha = PrivateMcp::connect_as(address, ALPHA_TOKEN).await;
         let beta = PrivateMcp::connect_as(address, BETA_TOKEN).await;
         let mut seen = Vec::new();
@@ -999,33 +1064,73 @@ async fn account_wall_over_mcp() {
         let seeded = call_seen(&alpha, &mut seen, "db_schema_init", json!({"seed":"empty"})).await;
         assert_eq!(tool_envelope(&seeded)["success"], true, "{seeded}");
 
-        // 2. Alpha ingests. The daemon's own login holds `none` on alpha's
-        // database, so only a child that logged in as alpha can write there.
-        let started = call_seen(&alpha, &mut seen, "ingest_start", json!({"path":source})).await;
-        let started = tool_envelope(&started);
-        if let Some(pid) = started["data"]["pid"].as_u64() {
-            daemon.ingests.push((pid as u32, source.clone()));
+        // 2. No path is ingested for an account, whatever it is. Alpha's files come
+        // through its home map (g13 step 3).
+        let refused = call_seen(&alpha, &mut seen, "ingest_start", json!({"path":source})).await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        let refused = tool_envelope(&refused);
+        assert_eq!(refused["error_code"], "ACCESS_DENIED", "{refused}");
+        assert_eq!(
+            refused["error"],
+            "a client with its own database account reads its files through the home map, and \
+             holds no ingest by path. home_ingest starts a read of the chosen files"
+        );
+
+        // Alpha maps, chooses and uploads the same file, and has it read. The
+        // daemon's own login holds `none` on alpha's database, so only a child that
+        // logged in as alpha can write there.
+        let alpha_db = ArangoPool::new(
+            fx.client(&fx.a, &fx.a.database),
+            fx.client(&fx.a, &fx.a.database),
+        );
+        let schema = include_str!("../../../config/schemas/home.yaml");
+        let schema = hades_core::schema_apply::parse(schema).unwrap();
+        hades_core::schema_apply::apply(&alpha_db, &schema, Default::default())
+            .await
+            .expect("home.yaml must apply over the empty seed with alpha's own login");
+        let empty = call_seen(&alpha, &mut seen, "home_list", json!({})).await;
+        let empty = tool_envelope(&empty);
+        assert_eq!(empty["success"], true, "{empty}");
+        assert_eq!(empty["data"]["revision"], 0, "{empty}");
+        assert_eq!(empty["data"]["rows"], json!([]), "{empty}");
+        let project = "0d4c7e1f5a2b4983b6c8d0e2f4a69175";
+        let code = "1e5d8f206b3c4a94c7d9e1f3a5b7c286";
+        let bytes = std::fs::read(source.join("fixture.py")).unwrap();
+        let mtime = "2026-12-24T10:11:12.123456789Z";
+        let ops = json!([
+            {"op": "add", "key": project, "parent": "root", "name": "source",
+             "node": {"kind": "folder", "dev": "1", "ino": "1", "repo": true}},
+            {"op": "add", "key": code, "parent": project, "name": "fixture.py",
+             "node": {"kind": "file", "dev": "1", "ino": "2", "size": bytes.len(),
+                      "mtime": mtime, "link": false}},
+        ]);
+        let hash = <sha2::Sha256 as sha2::Digest>::digest(&bytes);
+        let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        let data = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        };
+        for (tool, args) in [
+            ("home_apply", json!({"revision": 0, "ops": ops})),
+            (
+                "home_choose",
+                json!({"set": [{"node": project, "rule": "include"}]}),
+            ),
+            (
+                "home_put",
+                json!({"key": code, "sha256": hash, "size": bytes.len(), "mtime": mtime,
+                       "data": data}),
+            ),
+        ] {
+            let done = call_seen(&alpha, &mut seen, tool, args).await;
+            assert_eq!(tool_envelope(&done)["success"], true, "{tool}: {done}");
         }
+        let started = call_seen(&alpha, &mut seen, "home_ingest", json!({})).await;
+        let started = tool_envelope(&started);
         assert_eq!(started["success"], true, "{started}");
         assert_eq!(started["data"]["database"], fx.a.database, "{started}");
         let job = started["data"]["job_id"].as_str().unwrap();
-        let finished = tokio::time::timeout(std::time::Duration::from_secs(120), async {
-            loop {
-                let status =
-                    call_seen(&alpha, &mut seen, "ingest_status", json!({"job_id":job})).await;
-                let status = tool_envelope(&status);
-                assert_eq!(status["success"], true, "{status}");
-                if !matches!(
-                    status["data"]["status"].as_str(),
-                    Some("starting" | "running")
-                ) {
-                    break status;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
-        })
-        .await
-        .expect("alpha's ingest did not finish");
+        let finished = ended_job(&alpha, &mut seen, job).await;
         assert_eq!(finished["data"]["status"], "completed", "{finished}");
         let files = hades_core::db::collections::CODEBASE.files;
         let stored = fx
@@ -1115,30 +1220,12 @@ async fn account_wall_over_mcp() {
         assert_eq!(oriented["success"], true, "{oriented}");
         assert_eq!(oriented["data"]["database"], fx.b.database, "{oriented}");
 
-        // 7. The home map (g13 step 1). The schema file is proven elsewhere: the
-        // two calls need only the three bare collections.
+        // 7. The home map (g13 step 1), which holds the project of block 2 already.
         use hades_core::db::crud;
-        use hades_core::home::{CONTAINS, FILES, FOLDERS, ROOT_KEY};
-        const DOCUMENT: u32 = 2;
-        const EDGE: u32 = 3;
-        let alpha_db = ArangoPool::new(
-            fx.client(&fx.a, &fx.a.database),
-            fx.client(&fx.a, &fx.a.database),
-        );
-        for (name, kind) in [(FOLDERS, DOCUMENT), (FILES, DOCUMENT), (CONTAINS, EDGE)] {
-            crud::create_collection(&alpha_db, name, Some(kind))
-                .await
-                .unwrap();
-        }
-        let empty = call_seen(&alpha, &mut seen, "home_list", json!({})).await;
-        let empty = tool_envelope(&empty);
-        assert_eq!(empty["success"], true, "{empty}");
-        assert_eq!(empty["data"]["revision"], 0, "{empty}");
-        assert_eq!(empty["data"]["rows"], json!([]), "{empty}");
-
+        use hades_core::home::{FILES, FOLDERS, ROOT_KEY};
         let folder = "3f8a1c5e9b2d4760a1c3e5f7092b4d68";
         let file = "5c0e7a21d9f64b8a93c1e4d6a8b02f75";
-        let batch = json!({"revision": 0, "ops": [
+        let batch = json!({"revision": 1, "ops": [
             {"op": "add", "key": folder, "parent": ROOT_KEY, "name": "café projects",
              "node": {"kind": "folder", "dev": "66306", "ino": "1835021", "repo": true}},
             {"op": "add", "key": file, "parent": folder, "name": "my notes.md",
@@ -1148,16 +1235,17 @@ async fn account_wall_over_mcp() {
         let applied = call_seen(&alpha, &mut seen, "home_apply", batch.clone()).await;
         let applied = tool_envelope(&applied);
         assert_eq!(applied["success"], true, "{applied}");
-        assert_eq!(applied["data"]["revision"], 1, "{applied}");
+        assert_eq!(applied["data"]["revision"], 2, "{applied}");
         assert_eq!(applied["data"]["applied"]["add"], 2, "{applied}");
 
         let listed = call_seen(&alpha, &mut seen, "home_list", json!({})).await;
         let listed = tool_envelope(&listed);
-        assert_eq!(listed["data"]["revision"], 1, "{listed}");
+        assert_eq!(listed["data"]["revision"], 2, "{listed}");
         let rows: Vec<_> = listed["data"]["rows"]
             .as_array()
             .unwrap_or_else(|| panic!("no rows: {listed}"))
             .iter()
+            .filter(|row| [json!(folder), json!(file)].contains(&row["_key"]))
             .map(|row| json!([row["kind"], row["_key"], row["path"]]))
             .collect();
         assert_eq!(
@@ -1178,7 +1266,7 @@ async fn account_wall_over_mcp() {
         let root = crud::get_document(&alpha_db, FOLDERS, ROOT_KEY)
             .await
             .unwrap();
-        assert_eq!(root["revision"], 1, "{root}");
+        assert_eq!(root["revision"], 2, "{root}");
         assert_eq!(root["applied_by"], "alpha", "{root}");
 
         // Beta's tier stops the write, the pool lookup keeps it out of alpha's
@@ -1215,6 +1303,7 @@ async fn account_wall_over_mcp() {
 
         // 8. No secret reached the log or a client.
         assert_wall_kept_its_secrets(&fx, &log, &seen);
+        extractor.abort();
     })
     .await;
 }
@@ -1391,13 +1480,14 @@ async fn account_wall_user_files() {
         assert_eq!(&std::fs::read(&betas_copy).unwrap(), betas);
         assert!(!on_disk(&alpha_home, BETAS));
 
-        // 6. No ingest reads a kept copy, of the other user or of its own. These
-        // two refusals repeat the path that was sent, so they are not kept.
+        // 6. No ingest reads a kept copy, of the other user or of its own, nor any
+        // other path (g13 step 3).
         for folder in [&beta_home, &alpha_home] {
-            let answer = alpha
-                .call_tool_result("ingest_start", json!({"path": folder}))
-                .await;
-            refused(&answer, "ACCESS_DENIED", "this endpoint may not ingest ");
+            let answer = json!({"path": folder});
+            let answer = call_seen(&alpha, &mut seen, "ingest_start", answer).await;
+            let text = "a client with its own database account reads its files through the \
+                        home map, and holds no ingest by path.";
+            refused(&answer, "ACCESS_DENIED", text);
         }
         let collections = alpha_db.reader().get("collection").await.unwrap();
         let names: Vec<_> = collections["result"]

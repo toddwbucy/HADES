@@ -165,7 +165,8 @@ limits](viewer-limits.md). The page's texts for a refusal:
 `hades-viewer map` brings a map of your home folder in step with the disk. The map
 is in your own database on the backend: one row for each folder and file, with its
 name, size and times. It sends no file content: only
-[`hades-viewer map upload`](#send-the-chosen-files) does, for the files that you chose.
+[`hades-viewer map upload`](#send-the-chosen-files) and
+[`hades-viewer map ingest`](#read-and-forget) do, for the files that you chose.
 One run makes one pass and ends. The next run sends only what changed.
 
 ```bash
@@ -272,10 +273,8 @@ What the promise does not cover:
   next run. That run takes its rows off the map, with everything below it. However many
   they are, they need no `--allow-large-removal`. But a run that stops for another reason
   sends nothing, so look at its message. A backup
-  of the database that was made before still holds the names. A later step of this
-  work lets you read files into the database. The row of a file that was read is
-  kept and marked as gone, with its name. Today no file is read that way, so no row
-  is kept.
+  of the database that was made before still holds the names. What was read
+  of such a file goes too, as [below](#when-you-make-a-folder-private-or-closed-later).
 
 ### What leaves the machine
 
@@ -283,7 +282,7 @@ What the promise does not cover:
 |---|---|
 | On every run that finds a change | For a new or changed file: its name, size and times, its device and inode numbers, and whether it is a link. For a folder: its name, birth time and numbers, and whether it is a repository. For a closed folder: the reason too. For a file or folder that is gone: the key of its row |
 | Only with `map choose` | The keys of the rows that you name, and your patterns. No path |
-| Only with `map upload` | What is in each chosen file, its SHA-256, and the key of its row |
+| Only with `map upload` and `map ingest` | What is in each chosen file, its SHA-256, and the key of its row |
 | Never | What is in any other file. A link's target. Anything inside a closed folder. Any trace of a private folder. The path of the mapped folder and its name, which can be your login name. Owners and permissions. The settings file, and the notices below |
 
 Every client that holds your credential can read every name in the map, an agent's
@@ -380,14 +379,32 @@ on the map until the new folder can be read.
 ### Files that the command opens
 
 The map needs names and metadata only. The command opens these files for their
-content, and no other file of the tree. `map upload` also opens the chosen files that
-the backend does not hold:
+content, and no other file of the tree. `map upload` and `map ingest` also open the
+chosen files that the backend does not hold:
 
+- a new file that has the size of a file that the backend has read and that is missing
+  now, as [below](#a-file-at-a-new-place),
 - the settings file and the files of the identity folder,
 - `.hadesignore`, `.ignore` and, in a repository, `.gitignore`, in each open folder,
 - `.git/info/exclude`, which is one file inside a hidden folder,
 - git's configuration and git's global ignore file, also when their folder is private,
   closed or hidden in the map.
+
+### A file at a new place
+
+A file keeps its row, and with it what was read from it and every link to it, when it is
+found again at another place. The run knows a file by its place first, then by the
+numbers that the disk gives it. Those change on a new computer, and when a file was
+copied and the old one deleted. So a run then compares bytes: it opens each new file
+that has exactly the size of a missing one that the backend has read, and makes its
+SHA-256 on this computer. With the same hash it is the same file. Its row moves, and
+nothing is read again.
+
+The hash is not sent. `hashed` in the summary counts these files and their bytes. A dry
+run opens none of them, and counts how many a run would open. An empty file is never
+matched this way, and neither is a file that your settings make private or closed now:
+what was read of it goes, also when there is a copy of it somewhere else. When several
+files have the same bytes, those with the same name belong together first.
 
 ### What you are told
 
@@ -398,7 +415,46 @@ place and a line number and never the text of the line. It stays on the machine.
 most 100 are shown. The summary goes to stdout as one JSON object that holds numbers
 and no names. Its `content_bytes_sent` is always 0. An upload has a count of its own.
 `copies_left` is true when the backend could not yet remove all [copies](#send-the-chosen-files)
-of files that left the map.
+of files that left the map. `taken_back` and `readings_left` say the same of what the
+backend had read, as below.
+
+### When you make a folder private or closed later
+
+**This deletes from the system, and [it is permanent](#deleting-is-permanent).** The next `hades-viewer map` takes back what the backend has of it, without another
+command: the names of all rows below it, the kept copies, and the text, chunks,
+vectors, symbols and pictures that were read from its files. For a private folder its
+own name goes too. That also holds for a file in it that you had deleted before, and
+whose reading was still there. The command sends the keys of the rows and the word
+`private` or `closed`, and no name.
+
+`taken_back.readings` is the number of files whose content the backend had read, and
+`taken_back.links_cut` the number of links that a person or an agent had made to them.
+Those links stay, with their notes. Their end at the file gets a key without a name and
+leads to nothing. Workspaces and guided readings lose the name in the same way. **What you
+or an agent wrote yourselves can still name the file or quote it**, for example the text of
+a link, a note or a node. HADES cannot know that, so look there yourself. `readings_left` is true when the backend could not
+remove everything yet, for example because it was reading. It goes on by itself.
+`names_left` is there and true when the text is out and a part of a file's name is still
+in something that you or an agent wrote. That is tried again too. A very long history of a
+workspace cannot be rewritten at once, and keeps the name.
+
+A slip in the settings can take back a lot. A dry run says how many files that were read
+would lose their text (`would_take_back`). A real run says it before it sends, when it is
+100 files or more, or most of what was read. It does not stop for that: private always
+wins.
+
+What was read of a file stays when the file was only deleted, or is not chosen any
+more. An ignore rule, and a hidden folder that you take off `open`, take names off the
+map and are no promise of privacy: only `private` and `closed` in the settings file are.
+
+**When you move a file into a private folder, its name and its text stay in the graph.**
+The run does not look into that folder, so for the map the file is deleted. The run tells
+you: at its end `hades-viewer map` says how many files that were read are gone, whether
+they were deleted, moved or hidden. The number is `gone_and_read` in the summary, and it
+is told on every run until you decide. [`hades-viewer map forget`](#read-and-forget) lists
+just these files by name, and `hades-viewer map forget --yes` removes their names and
+their text. Or make the old place of the file private for one run: then the run takes it
+back by itself.
 
 A dry run adds the folders directly in the mapped folder:
 
@@ -435,8 +491,10 @@ map, and the next run sends the rest.
   or the mapped folder is empty and the map is not. Likely causes are a disk or network
   folder that is not mounted, a `--root` that is not the folder mapped before, or a large
   folder that was deleted or is ignored now. Nothing is sent. Look with `--dry-run`,
-  which says that a real run would stop. If it is meant, add `--allow-large-removal`.
-  Entries that leave because the settings now make them, or a folder above them, private
+  which says that a real run would stop. When new files have the size of missing ones
+  that were read, only a real run opens them to see whether they are the same. The dry
+  run then says that the stop depends on it (`stop_depends_on_bytes`). If it is meant,
+  add `--allow-large-removal`. Entries that leave because the settings now make them, or a folder above them, private
   or closed are not counted. The half is half of the others. A
   wrong folder that holds half of the old map or more is not noticed.
 - **A folder of the map went away during the walk**, because it was moved, replaced or
@@ -537,8 +595,10 @@ each file is opened and before each part is sent. When a folder has become priva
 closed or hidden since the file was chosen, nothing more of its files is sent, and the
 run says how many it kept back. When the settings are in doubt then, or the file is
 gone after the run has read it once, the run stops. What the run had sent already of
-such a folder is on the backend until the next `hades-viewer map`. That takes its rows off the map, and the backend
-removes the copies right after. When it could not remove them all, the run says so on
+such a folder is on the backend until the next `hades-viewer map`. That takes its rows
+off the map, and the backend removes the copies right after. For a private or closed
+folder it also removes what it read of them. What it read of a hidden one stays.
+When it could not remove them all, the run says so on
 stderr and its summary has `copies_left: true`. The backend then tries again by itself,
 for about seven hours, and at each of its starts. The ignore files count only for the
 map pass at the start.
@@ -580,7 +640,96 @@ next one. A run stops only for what concerns every file: no room for the user, n
 kept, no access, a backend that does not know the call, no connection in four tries, no database, settings in doubt, or five
 files in a row that failed. The next run goes on from there.
 
-Reading the copies into the graph is a later step. Today they are kept and not read.
+### Read and forget
+
+```bash
+hades-viewer map ingest --dry-run     # what a run would send, and what it would read
+hades-viewer map ingest
+hades-viewer map ingest --again       # read every chosen file again
+```
+
+A run does what `map upload` does. Then it asks the backend to read the chosen files into
+the graph, waits for the end, and starts the next job while files are left. The backend
+reads in a job of its own. A line on stderr names the job. When you stop the program, the
+job goes on, and a later run reads what is left. When the connection fails, the program
+asks again, five times in a row at most, and then ends with the name of the job.
+
+Only what is new or changed is read. `--again` reads everything once more, for example
+after the backend got a better reader. Nothing is read when the upload stopped, for
+example because there is no room. While another read of your files runs, the backend
+answers `busy`, and the run stops.
+
+The summary is one JSON object. `upload` is the summary of `map upload`, and `read` holds:
+
+| Field | What it says |
+|---|---|
+| `rounds` | how many jobs ran |
+| `documents`, `code` | files that were `read`, and files that were `unchanged` because the graph held their content already |
+| `failed`, `failed_total` | the files that could not be read, each with its `key`, `reason`, `detail` and `place` in your home folder. This computer adds the place. A file that your settings came to hide during the run has none |
+| `needs_bytes`, `left` | after the last job: files whose bytes the backend does not hold, and files that still wait |
+| `drifted`, `not_read` | files that changed, or that were taken back, while a job ran. The next run reads them if they are still chosen |
+| `copies_removed` | copies of files that are no longer chosen |
+| `withheld` | what your settings made private or closed during a job, and the backend removed at its end |
+
+In a dry run `would_read` stands in place of `read`, with the backend's counts. The exit
+code is 0 only when every chosen file was sent and read. Files that failed are named on
+stderr too, up to 20.
+
+A file that could not be read is named again by each `map ingest`, and the exit code stays
+1. It is tried again when it changes, or with `--again`. A file that failed because a
+service was away is tried again by the next run. The reason `stopped` means that the
+reading process ended at this file, for example for lack of memory. When it ended while
+it made the links between the files of a project, that is said, and the project is tried
+again after a day.
+
+```bash
+hades-viewer map forget                # list, and remove nothing
+hades-viewer map forget --yes          # remove what was listed
+```
+
+`map forget` is for what stays in the graph after its file is gone: deleted, moved to
+where the map does not look, or hidden from it by a rule. These are the files that
+`hades-viewer map` counts at its end. The list names each with its last place. With `--yes`
+their text, chunks, vectors, symbols and pictures go, and their names leave the map. It
+never asks, and [it is permanent](#deleting-is-permanent). Run `hades-viewer map` first,
+because `map forget` knows only what the last run saw.
+
+| Option | What it does |
+|---|---|
+| `--yes` | remove, in place of listing |
+| `--with-links` | also remove what a person or an agent has made a link to. Without it such a file is listed and stays. The links are kept and lead to nothing, and the name of a gone file goes out of them |
+| `--not-chosen` | also take the files that are still there and that no choice covers any more |
+
+A chosen file that is there is never touched. Only your own login can read and forget. An
+agent of yours is refused.
+
+### Deleting is permanent
+
+**What HADES deletes from the system is gone for good. There is no undo and no trash. The
+only way to get it back is a backup of the system that was made before the deletion.
+Without a backup it cannot be recovered.**
+
+Two things delete:
+
+- `hades-viewer map forget --yes`. It does not ask again.
+- A file or folder that you make `private` or `closed` in the settings file. The next
+  `hades-viewer map` takes it out by itself, and does not ask.
+
+Look first. `hades-viewer map forget` without `--yes` lists what would go, and
+`hades-viewer map --dry-run` says how many files that were read would lose their text.
+
+- **Your own files are never touched.** HADES deletes what it holds: the text, the
+  vectors, the kept copy and the names. A file that is still on your computer can be read
+  again when it is on the map and chosen. If you deleted the file too, HADES held the last
+  copy, and only a backup has it.
+- **Links do not come back.** A link that you or an agent made to the file stays, with its
+  end leading to nothing. Reading the file again does not connect it.
+- **A backup that was made before still holds what you deleted,** also a file that you
+  made private. It is there until that backup is removed. Ask the person who runs the
+  backend how long backups are kept, and whether there is one.
+- **A backup brings back a whole database, not one file.** It is restored beside the
+  current one, under a new name. The [backup guide](operations/backend-backup-restore.md#4-restore-one-database)
+  says how.
 
 ## Focused validation
 

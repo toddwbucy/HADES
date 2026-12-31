@@ -192,6 +192,16 @@ pub enum HandlerError {
         reason: &'static str,
         detail: String,
     },
+
+    /// `home::ingest` starts no read, for the named reason (g13 step 3).
+    ///
+    /// One stable code, `READ_REFUSED`. The message starts with the reason: `off`,
+    /// `model_bound`, `busy` or `unavailable`.
+    #[error("{reason}: {detail}")]
+    ReadRefused {
+        reason: &'static str,
+        detail: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -284,6 +294,10 @@ pub struct DbFigureParams {
     /// dispatch. Its default permits nothing.
     #[serde(skip)]
     pub scope: crate::figures::AttachScope,
+    /// The caller's folder of kept copies, where the source of a home map file is.
+    /// Set by the service from the transport, like `scope` (g13 step 3).
+    #[serde(skip)]
+    pub files: Option<crate::home::files::UserFiles>,
 }
 
 /// Indexed equality lookup; keys remain storage identities (#173).
@@ -1081,6 +1095,14 @@ pub enum DaemonCommand {
     /// 2). Provisioning tier.
     #[serde(rename = "home.put")]
     HomePut(crate::home::model::PutParams),
+    /// Read the chosen files whose copies are held, or count them (g13 step 3).
+    /// Provisioning tier, a dry run too.
+    #[serde(rename = "home.ingest")]
+    HomeIngest(crate::home::model::IngestParams),
+    /// Remove what was read from files that are gone or not chosen (g13 step 3).
+    /// Provisioning tier, a dry run too.
+    #[serde(rename = "home.forget")]
+    HomeForget(crate::home::model::ForgetParams),
 
     // ── Codebase ────────────────────────────────────────────────────
     #[serde(rename = "codebase.stats")]
@@ -1283,6 +1305,9 @@ impl DaemonCommand {
             // `home.choose` with nothing to change only lists, and stays here: an
             // agent reads the choices as rows.
             Self::HomeChoose(_) | Self::HomePut(_) => AccessTier::Provisioning,
+            // When the files are read, and what is forgotten, is the person's too. A
+            // dry run names files and what hangs on them, for the same person only.
+            Self::HomeIngest(_) | Self::HomeForget(_) => AccessTier::Provisioning,
 
             // ── Admin: raw AQL ────────────────────────────────────
             Self::DbAql(_) => AccessTier::Admin,
@@ -1371,7 +1396,11 @@ impl DaemonCommand {
             // ── Home map (g13 step 1) ─────────────────────────────
             // The mapper sends it with the person's credential. An agent only
             // reads the map (g13 design, "MCP operations").
-            Self::HomeApply(_) | Self::HomeChoose(_) | Self::HomePut(_) => WriteScope::Other,
+            Self::HomeApply(_)
+            | Self::HomeChoose(_)
+            | Self::HomePut(_)
+            | Self::HomeIngest(_)
+            | Self::HomeForget(_) => WriteScope::Other,
 
             // ── Task board ────────────────────────────────────────
             // `task.dep` only shows blockers when it names neither `add` nor
@@ -1524,6 +1553,10 @@ pub async fn dispatch(
         DaemonCommand::HomeApply(p) => crate::home::apply(pool, p).await.map_err(Into::into),
         DaemonCommand::HomeChoose(p) => crate::home::choose(pool, p).await.map_err(Into::into),
         DaemonCommand::HomePut(p) => crate::home::put(pool, p).await.map_err(Into::into),
+        DaemonCommand::HomeIngest(p) => crate::home::ingest(pool, config, p)
+            .await
+            .map_err(Into::into),
+        DaemonCommand::HomeForget(p) => crate::home::forget(pool, p).await.map_err(Into::into),
 
         DaemonCommand::GraphEmbedEmbed(params) => {
             handlers::graph_embed_embed(pool, &params.node_id)
@@ -1553,11 +1586,9 @@ pub async fn dispatch(
         )
         .await
         .map_err(DispatchError::Handler),
-        DaemonCommand::DbFigure(params) => {
-            handlers::db_figure(pool, config, &params.figure_key, &params.scope)
-                .await
-                .map_err(DispatchError::Handler)
-        }
+        DaemonCommand::DbFigure(params) => handlers::db_figure(pool, config, &params)
+            .await
+            .map_err(DispatchError::Handler),
         DaemonCommand::DbCount(params) => handlers::db_count(pool, &params.collection)
             .await
             .map_err(DispatchError::Handler),
@@ -1911,6 +1942,12 @@ pub async fn dispatch(
 // Native handlers
 // ---------------------------------------------------------------------------
 
+/// The handler behind `db.purge`, for the readings of the home map (g13 step 3): one
+/// document or code file with everything that was made from it.
+pub(crate) async fn purge_document(pool: &ArangoPool, id: &str) -> Result<Value, HandlerError> {
+    handlers::db_purge(pool, id).await
+}
+
 mod handlers {
     use serde_json::{Value, json};
 
@@ -2097,14 +2134,18 @@ mod handlers {
     /// [`crate::figures::fetch_document_figure`]. A refusal names its reason, the
     /// figure key and `source_rel`. The absolute path goes to the server log
     /// only: the response and the refusal reach network agents.
+    ///
+    /// The document of a home map file has no path. Its file is found through the map,
+    /// and the kept copy gets a name for this one call. That name's folder is then all
+    /// that the call may read (g13 step 3).
     pub async fn db_figure(
         pool: &ArangoPool,
         config: &crate::config::HadesConfig,
-        figure_key: &str,
-        scope: &crate::figures::AttachScope,
+        params: &super::DbFigureParams,
     ) -> Result<Value, HandlerError> {
-        use crate::figures::{FIGURE_BASE64_BUDGET, FigureRefusal, fetch_file_figure};
+        use crate::figures::{AttachScope, FIGURE_BASE64_BUDGET, FigureRefusal, fetch_file_figure};
         use base64::Engine as _;
+        let figure_key = params.figure_key.as_str();
 
         if figure_key.is_empty() || figure_key.contains('/') {
             return Err(HandlerError::InvalidParameter {
@@ -2127,7 +2168,7 @@ mod handlers {
                    LET d = DOCUMENT(CONCAT(@metadata, '/', f[@fk])) \
                    RETURN { figure_key: f._key, parent_key: f[@fk], kind: f.kind, \
                             image_sha256: f.image_sha256, page_no: f.page_no, bbox: f.bbox, \
-                            content_hash: d.content_hash, \
+                            content_hash: d.content_hash, source: d.source, \
                             source_path: d.source_path, source_rel: d.source_rel }";
         let bind = json!({
             "@figures": figures_col,
@@ -2159,13 +2200,38 @@ mod handlers {
             .ok_or_else(not_found)?;
 
         let text = |field: &str| found.get(field).and_then(Value::as_str);
-        let source_rel = safe_source_rel(&found["source_rel"]);
+        let mut source_rel = safe_source_rel(&found["source_rel"]);
+        let mut home = None;
+        if text("source") == Some(crate::home::HOME_SOURCE) {
+            let document = format!(
+                "{}/{}",
+                profile.metadata,
+                text("parent_key").unwrap_or_default()
+            );
+            let source = crate::home::place::source_of(pool, &document).await?;
+            source_rel = json!(source.as_ref().and_then(|source| source.place.as_ref()));
+            home = Some(source);
+        }
         let refuse = |refusal: FigureRefusal| {
             let place = match source_rel.as_str() {
                 Some(rel) => format!("figure '{figure_key}' (source_rel '{rel}')"),
                 None => format!("figure '{figure_key}'"),
             };
             let detail = match &refusal {
+                FigureRefusal::Missing if let Some(source) = &home => {
+                    let gone = "its file is no longer on the home map";
+                    let why = source.as_ref().map_or(gone, |source| source.why_no_copy());
+                    format!("{place}: {why}")
+                }
+                FigureRefusal::Changed if home.is_some() => format!(
+                    "{place}: the file changed since it was read, and the next home_ingest \
+                     reads it again"
+                ),
+                FigureRefusal::PictureNotYielded if home.is_some() => format!(
+                    "{place}: the file is unchanged since it was read but no longer yields \
+                     this picture, as after an extractor upgrade; a home_ingest with \
+                     older_than stores its figures again"
+                ),
                 FigureRefusal::OutsideAttachRoot => format!(
                     "{place} is not under a folder this endpoint may read pictures from \
                      (--mcp-attach-root)"
@@ -2194,9 +2260,35 @@ mod handlers {
             }
         };
 
+        // Held until the picture is made: dropping it takes the name off the disk.
+        let mut copy = None;
+        if let Some(source) = &home {
+            let Some(source) = source else {
+                return Err(refuse(FigureRefusal::Missing));
+            };
+            copy = match source.copy(pool, params.files.as_ref()).await {
+                Ok(Some(copy)) => Some(copy),
+                Ok(None) => return Err(refuse(FigureRefusal::Missing)),
+                Err(()) => {
+                    return Err(refuse(FigureRefusal::Unavailable(
+                        "this endpoint cannot open the copies of this database's home map".into(),
+                    )));
+                }
+            };
+        }
+        let (source_path, scope) = match &copy {
+            Some(copy) => {
+                let folder = copy.path().parent().map(std::path::Path::to_owned);
+                let scope = AttachScope::Roots(folder.into_iter().collect());
+                (copy.path().to_str(), scope)
+            }
+            None => (text("source_path"), params.scope.clone()),
+        };
+        let scope = &scope;
+
         let fetched = match text("kind") {
             Some("file") => {
-                let Some(source_path) = text("source_path") else {
+                let Some(source_path) = source_path else {
                     // Its document is gone, or predates `source_path` being
                     // recorded: there is no file to read.
                     return Err(refuse(FigureRefusal::Missing));
@@ -2217,7 +2309,7 @@ mod handlers {
                 .map_err(|refusal| (source_path, refusal))
             }
             Some("figure") => {
-                let Some(source_path) = text("source_path") else {
+                let Some(source_path) = source_path else {
                     return Err(refuse(FigureRefusal::Missing));
                 };
                 render_pdf_figure(config, &found, source_path, scope)
@@ -2234,7 +2326,9 @@ mod handlers {
         let fetched = match fetched {
             Ok(fetched) => fetched,
             Err((source_path, refusal)) => {
-                // The absolute path is for the operator, not the agent.
+                // The absolute path is for the operator, not the agent. The name of a
+                // copy is gone in a moment and tells nothing.
+                let source_path = home.is_none().then_some(source_path);
                 tracing::info!(
                     figure_key,
                     source_path,
@@ -6373,6 +6467,7 @@ mod handlers {
                          total_chunks: chunk.total_chunks, \
                          title: meta.title, \
                          external_id: meta.external_id, \
+                         home_file: meta.home_file, \
                          score: item.score \
                      }}"
             );
@@ -6507,7 +6602,7 @@ mod handlers {
             }
         };
         let mut figures_ranking = None;
-        let (figures, figures_state, figures_error) = match scanned {
+        let (mut figures, figures_state, figures_error) = match scanned {
             FigureOutcome::Off => (Vec::new(), "off", None),
             FigureOutcome::Absent => (Vec::new(), "absent", None),
             FigureOutcome::Ok(ranked) => {
@@ -6523,6 +6618,29 @@ mod handlers {
                 (Vec::new(), "failed", Some(error))
             }
         };
+
+        // 8. Where the files of the home map are now (g13 step 3). It never costs the
+        //    search anything but these fields, and without a hit of a home map it
+        //    reads nothing.
+        let budget = figure_budget(
+            super::REQUEST_DEADLINE.try_with(|deadline| *deadline).ok(),
+            tokio::time::Instant::now(),
+        );
+        let budget = budget.map_or(PLACES_WAIT, |left| left.min(PLACES_WAIT));
+        let hits = results.iter_mut().chain(&mut figures).collect();
+        let places = crate::home::place::add_places(pool, hits, profile.metadata);
+        let mut places_state = tokio::time::timeout(budget, places)
+            .await
+            .unwrap_or("failed");
+        // They share the one budget, and make room before anything that was found.
+        let over = (encoded(&results)? + encoded(&figures)?).saturating_sub(1024 * 1024);
+        if over > 0 {
+            let hits = results.iter_mut().chain(&mut figures).collect();
+            crate::home::place::drop_places(hits, over);
+            if places_state == "ok" {
+                places_state = "cut";
+            }
+        }
 
         let mut response = json!({
             "query": text,
@@ -6540,6 +6658,7 @@ mod handlers {
             "figure_count": figures.len(),
             "figures": figures,
             "figures_state": figures_state,
+            "places_state": places_state,
         });
         // The figure vectors have their own index, so neither value can be
         // read off the passages' (s32).
@@ -6552,6 +6671,9 @@ mod handlers {
         }
         Ok(response)
     }
+
+    /// How long a finished search waits for the places of its hits.
+    const PLACES_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// How long the figure phase may run: what is left before `deadline`, less
     /// [`super::FIGURE_DEADLINE_MARGIN`] for building the response. `None`
@@ -8696,16 +8818,24 @@ mod tests {
         );
     }
 
-    /// Both write, so an agent's entry, which has no provisioning, gets neither
-    /// (g13 step 2).
+    /// They write, so an agent's entry, which has no provisioning, gets none of them
+    /// (g13 steps 2 and 3).
     #[test]
-    fn the_choose_and_put_commands_have_their_wire_names_and_tiers() {
+    fn the_writing_home_commands_have_their_wire_names_and_tiers() {
         for (name, call) in [
             (
                 "home.choose",
                 include_str!("../testdata/home/choose_call.json"),
             ),
             ("home.put", include_str!("../testdata/home/put_call.json")),
+            (
+                "home.ingest",
+                include_str!("../testdata/home/ingest_call.json"),
+            ),
+            (
+                "home.forget",
+                include_str!("../testdata/home/forget_call.json"),
+            ),
         ] {
             let params: Value = serde_json::from_str(call).unwrap();
             let wire = serde_json::json!({"command": name, "params": params});
@@ -8714,6 +8844,8 @@ mod tests {
                 (name, &cmd),
                 ("home.choose", DaemonCommand::HomeChoose(_))
                     | ("home.put", DaemonCommand::HomePut(_))
+                    | ("home.ingest", DaemonCommand::HomeIngest(_))
+                    | ("home.forget", DaemonCommand::HomeForget(_))
             ));
             assert_eq!(cmd.access_tier(), AccessTier::Provisioning);
             assert_eq!(serde_json::to_value(&cmd).unwrap()["command"], name);

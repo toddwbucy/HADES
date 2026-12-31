@@ -439,6 +439,11 @@ fn clear_unfinished_uploads(user_files: Vec<(String, UserFiles)>) {
                 tracing::warn!(%client, %error, "unfinished uploads could not be removed");
             }
         }
+        // The named copies of reads that ended with the last daemon (g13 step 3). A
+        // read that outlived it holds its lock, and keeps them.
+        if let Err(error) = files.clear_views(None) {
+            tracing::warn!(%client, %error, "the names of an ended read could not be removed");
+        }
     }
 }
 

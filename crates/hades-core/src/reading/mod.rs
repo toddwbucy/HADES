@@ -10,8 +10,8 @@ use base64::Engine;
 pub use model::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-const SESSIONS: &str = "hades_reading_sessions";
-const EVENTS: &str = "hades_reading_events";
+pub(crate) const SESSIONS: &str = "hades_reading_sessions";
+pub(crate) const EVENTS: &str = "hades_reading_events";
 const SOURCES: &str = "hades_reading_sources";
 fn hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes)

@@ -428,10 +428,10 @@ async fn every_agent_facing_text_reads_as_a_catalog_not_directions() {
         }
         descriptions(&value["result"]["tools"], &mut texts);
     }
-    // 232 today. Of the workspace and the home map tools, the one with the fewest
+    // 243 today. Of the workspace and the home map tools, the one with the fewest
     // texts has three, so this fails when the texts of any of them are not
     // collected (g8).
-    assert!(texts.len() > 229, "found only {} texts", texts.len());
+    assert!(texts.len() > 240, "found only {} texts", texts.len());
     let offending: Vec<String> = texts
         .iter()
         .filter_map(|text| {
@@ -558,6 +558,22 @@ async fn the_new_refusals_read_as_a_catalog() {
         "no_space: the backend's disk is at the reserve it keeps free",
         "busy: another upload of this user is being written",
         "unavailable: this user's folder on the backend is not usable",
+        // `home_ingest` and `home_forget`, from `home/ingest.rs`, `home/forget.rs` and
+        // `ingest_jobs/records.rs` (g13 step 3).
+        "a client with its own database account reads its files through the home map, and \
+         holds no ingest by path. home_ingest starts a read of the chosen files",
+        "off: this endpoint keeps no copies of chosen files, so there is nothing to read",
+        "off: this endpoint keeps no copies of chosen files, so nothing was read from any",
+        "model_bound: this database is bound to a model profile and holds no home map",
+        "busy: a read of this user's chosen files is running",
+        "a cursor is the `next` of the call before",
+        // `db_figure`, from `home/place.rs`.
+        "the backend holds no copy, because its file is gone from the home folder",
+        "the backend holds no copy, though the file is chosen. An upload brings one, for a copy \
+         that was lost only after the next start of the daemon",
+        "the backend holds no copy, because no choice covers its file",
+        "the file changed since it was read, and the next home_ingest reads it again",
+        "this endpoint cannot open the copies of this database's home map",
     ] {
         assert!(directive_phrases(text).is_empty(), "{text}");
     }
@@ -615,7 +631,7 @@ async fn home_apply_reaches_the_dispatcher_with_the_fixture_ops() {
         "../../../hades-core/testdata/home/apply_call.json"
     ))
     .unwrap();
-    assert_eq!(batch["ops"].as_array().unwrap().len(), 5);
+    assert_eq!(batch["ops"].as_array().unwrap().len(), 6);
     let expected = json!({"command": "home.apply", "params": batch});
     assert_eq!(
         dispatched_frame("home_apply", batch.clone()).await,
@@ -659,6 +675,55 @@ async fn home_choose_reaches_the_dispatcher_with_the_fixture() {
     let one = json!({"remove": [{"node": "root", "rule": "exclude"}]});
     let frame = dispatched_frame("home_choose", one).await;
     assert_eq!(frame["params"]["remove"][0]["rule"], "exclude");
+}
+
+#[tokio::test]
+async fn home_ingest_reaches_the_dispatcher_with_the_fixture() {
+    for (text, defaults) in [
+        (
+            include_str!("../../../hades-core/testdata/home/ingest_call.json"),
+            json!({"files": null}),
+        ),
+        (
+            include_str!("../../../hades-core/testdata/home/ingest_files_call.json"),
+            json!({"dry_run": false, "older_than": null}),
+        ),
+    ] {
+        let call = home_fixture(text);
+        let mut params = call.clone();
+        for (field, value) in defaults.as_object().unwrap() {
+            params[field] = value.clone();
+        }
+        let expected = json!({"command": "home.ingest", "params": params});
+        assert_eq!(dispatched_frame("home_ingest", call).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn home_forget_reaches_the_dispatcher_with_the_fixture() {
+    let call = home_fixture(include_str!(
+        "../../../hades-core/testdata/home/forget_call.json"
+    ));
+    let expected = json!({"command": "home.forget", "params": call});
+    assert_eq!(dispatched_frame("home_forget", call).await, expected);
+    let frame = dispatched_frame("home_forget", json!({})).await;
+    let none = json!({"dry_run": false, "with_links": false, "gone_only": false, "cursor": null});
+    assert_eq!(frame["params"], none);
+}
+
+/// `dryrun`, dropped without a word, would start what was only to be counted.
+#[tokio::test]
+async fn home_ingest_and_forget_refuse_a_field_they_do_not_know() {
+    for (tool, arguments) in [
+        ("home_ingest", json!({"dryrun": true})),
+        ("home_ingest", json!({"user_files": {"dir": "/"}})),
+        ("home_forget", json!({"dryrun": true})),
+        ("home_forget", json!({"files": ["x"]})),
+    ] {
+        let fake = ok_fake();
+        call_tool(&router(fake.clone()), 48, tool, arguments).await;
+        assert!(fake.calls().is_empty(), "{tool}");
+    }
 }
 
 /// A field that is dropped without a word would choose more than was asked for:
@@ -920,7 +985,7 @@ async fn modern_tools_list_has_no_session_header() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_json_content_type(&headers);
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 40);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 42);
 }
 
 #[tokio::test]
@@ -935,7 +1000,7 @@ async fn legacy_tools_list_without_session_succeeds() {
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 40);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 42);
 }
 
 /// The chat's one tool left with the chat (g9 step 2): it is not listed, and a
@@ -1045,9 +1110,9 @@ async fn db_query_describes_its_ranking() {
     let tools = value["result"]["tools"].as_array().unwrap();
     let tool = tools.iter().find(|t| t["name"] == "db_query").unwrap();
     assert!(
-        tool["description"].as_str().unwrap().ends_with(
+        tool["description"].as_str().unwrap().contains(
             " Vectors are ranked through a vector index where the database has one, \
-             and by exact scan otherwise."
+             and by exact scan otherwise. A hit read from a file of the home map carries "
         ),
         "{tool}"
     );
