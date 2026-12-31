@@ -1,52 +1,44 @@
 # Guided document reading
 
-HADES provides a human-led reading desk at `/reading`. The human marks source
+> **No page serves the reading desk now.** Since g9 step 2 `hades-viewer` is a client
+> of the MCP endpoint and does not serve `/reading`. The desk comes back with g10. The
+> backend keeps every reading, the `hades reading` commands and the two MCP tools,
+> `reading_context` and `reading_propose`. What this document says about the page
+> describes the desk as it was and as it will be again.
+
+HADES provides a human-led reading desk. The human marks source
 passages and their meaning. An agent in its own terminal reads those exact
 references and proposes notes or connections. Only human acceptance publishes
-interpretation to the graph. The optional [Codex Chat tab](codex-reading.md)
-connects a conversation to the reading; the daemon owns agent execution and credentials.
-See the [Codex conversation investigation](specs/codex-reading.md) for session
-ownership and recovery behavior.
+interpretation to the graph.
 
 ## Start a reading workspace
 
-Build the CLI and viewer, and run the extraction service,
+Build the CLI, and run the extraction service,
 [`hades-extractor`](installation.md#extraction-service-hades-extractor). Its
 gRPC bindings are compiled into the binaries, so no Python step is needed. Use
 a dedicated database for a trial. These are example names, not workstation
 settings:
 
 ```bash
-cargo build -p hades-cli -p hades-frontend
+cargo build -p hades-cli
 hades --db reading_trial db create-database reading_trial
 hades --db reading_trial daemon --socket /private/run/reading.sock \
   --mcp-bind 127.0.0.1:10444 --mcp-clients-file /private/mcp-clients.yaml \
   --mcp-tls-cert /private/mcp-tls.crt --mcp-tls-key /private/mcp-tls.key \
   --mcp-dbs reading_trial --mcp-db-prefix reading_trial --mcp-guided-reading
-hades-viewer serve --db reading_trial --reading-db reading_trial \
-  --reading-socket /private/run/reading.sock --password-file /private/viewer-password \
-  --bind 127.0.0.1:8089
 ```
 
 > **Since s11 the MCP endpoint serves only HTTPS**, loopback included, with one
 > credential per client (`--mcp-clients-file`, see
-> [MCP deployment](mcp-deployment.md#clients-and-credentials)). The reading chat
-> still accepts only an `http://` loopback `mcp_url`, so Codex cannot connect to
-> an s11 endpoint until the chat is given an `https://` URL and the endpoint's
-> certificate. The rest of the reading desk is unaffected.
+> [MCP deployment](mcp-deployment.md#clients-and-credentials)).
 
-Run the daemon and viewer in separate terminals or user services. Set `HADES_CONFIG`
+Run the daemon in its own terminal or as a user service. Set `HADES_CONFIG`
 explicitly and supply existing database credentials through `ARANGO_PASSWORD`.
 The database-creation command requires an account authorized to create it. For an
 existing authorized database, omit creation. Do not retarget another running daemon.
-The viewer verifies its expected database on the same socket connection used for
-an operation, without reconnecting that operation into a different database.
 
-The MCP token is separate from the browser password. Private LAN binds require
-viewer authentication. Guided reading refuses command-line passwords: use a file.
-Browser mutations require a matching Origin and custom header, deny cross-site
-Fetch Metadata when present, and grant no cross-origin CORS access. The Unix socket
-is an administrator interface; protect its directory with local permissions.
+The Unix socket is an administrator interface; protect its directory with local
+permissions.
 
 `--mcp-guided-reading` denies direct graph creation/writes and ingestion through
 that MCP endpoint, even when provisioning prefixes are configured. It permits
@@ -73,9 +65,12 @@ do not isolate a hostile process with the operator's filesystem or database acce
    Labels accompany colors. Highlight creation, recoloring, and removal append
    events. PDF figures can be selected by a page rectangle, with an optional
    source caption; a missing caption does not imply missing figure content was read.
-4. Share focus or have the agent poll `reading_context`. The agent uses
-   `reading_propose` to post a draft or a named pin set. Pins do not navigate until
-   the human chooses one. A notification/poll result does not execute the agent.
+4. Share focus or have the agent poll `reading_context`. An agent whose
+   credential has no `default_db` names the reading database in `db` on both
+   reading tools: they never fall back to the endpoint's own database. The agent
+   uses `reading_propose` to post a draft or a named pin set. Pins do not
+   navigate until the human chooses one. A notification/poll result does not
+   execute the agent.
 5. Review the proposal's evidence, boundaries, standing, and inferred rationale.
    Save edits, then accept that exact revision or reject it. Revision conflicts
    require rereading. Model origin and human editor/reviewer labels remain separate.
@@ -96,27 +91,24 @@ sources. Do not treat test acceptances as reviewed research.
 
 Adding the same document again resumes its saved reading, including when the
 filename changes but the bytes are identical. Existing readings keep their title,
-boundaries, notes, and conversation bindings. When several readings already exist,
+boundaries, and notes. When several readings already exist,
 HADES selects the oldest active reading, falling back to the oldest removed one.
 Changed file contents are a different source.
 
 Choose **Remove from desk** on a reading card to hide it from the active list.
 Use **Removed from desk → Restore to desk** to bring it back. Removal and restoration
 are recorded human actions; they retain the original, corrections, highlights,
-accepted graph objects, and conversation history. Save or clear unfinished edits
-and chat text before removing the selected reading. An interrupted action keeps
-its exact retry receipt. Removing a reading does not stop its conversation worker;
-release a running conversation separately when needed.
+and accepted graph objects. Save or clear unfinished edits before removing the
+selected reading. An interrupted action keeps its exact retry receipt.
 
 Under **Archived sources and recovery**, **Open saved reading** resumes or restores
 an existing reading. **Start a separate reading** deliberately creates fresh
 boundaries and notes for the same source. Existing duplicates are not merged;
 remove the copies you no longer want on the desk.
 
-On desktop screens, **Wide layout** expands both side panels, giving the chat panel
-more room for conversation text. Narrow screens retain the stacked layout.
-See the [wide-layout screenshot](screenshots/reading-desk-wide.png) and
-[browser regression evidence](specs/reading-desk-evidence.json).
+On desktop screens, **Wide layout** expands both side panels. Narrow screens retain
+the stacked layout. The [browser regression evidence](specs/reading-desk-evidence.json)
+was recorded before g9 step 2 removed the page's chat.
 
 ## Source fidelity and anchors
 
@@ -249,32 +241,8 @@ the archive collection, not only on the upload machine.
 ## Focused validation
 
 ```bash
-cargo test -p hades-frontend
 cargo test -p hades-proto --test proto_types
 python scripts/test_isolated_database.py --arangod /path/to/arangod --contract reading
 ```
 
-The browser flow runs on a private ArangoDB instance, CPU extractor, daemon, and
-viewer. It uses synthetic PDF/DOCX fixtures, real extraction, real MCP calls,
-human edit/acceptance actions, figures, pin/focus, export, and reload:
-
-```bash
-python scripts/test_isolated_database.py --arangod /path/to/arangod \
-  --reading-e2e-python /usr/bin/python3 \
-  --reading-node /path/to/node --reading-playwright /path/to/playwright \
-  --reading-chromium /path/to/chromium --reading-models-dir /private/docling-models
-```
-
-Build the three debug binaries first (`cargo build -p hades-cli -p hades-frontend
--p hades-extractor`) and set `CARGO_TARGET_DIR`. Fetch the docling.rs models
-beforehand with `scripts/install/fetch_docling_models.sh`. The test starts its
-own `hades-extractor` with one worker and OCR off. Any Python 3 runs it: the
-fixtures use only the standard library. This test is offline and never selects
-an ambient database.
-Screenshots and exported fixture records stay in the printed temporary directory.
-
-## Document conversations
-
-The optional [Codex Chat tab](codex-reading.md) associates a local conversation
-with a reading and sends selected highlights as immutable exchange context.
-Model proposals still require human review and acceptance in this workflow.
+The browser flow that drove the old page was removed with it in g9 step 2.

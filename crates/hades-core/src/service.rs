@@ -26,6 +26,8 @@ use crate::dispatch::{
     self, AccessTier, DaemonCommand, DaemonResponse, DispatchError, HandlerError, WriteScope,
 };
 use crate::figures::AttachScope;
+use crate::home::files::UserFiles;
+use crate::home::model::PUT_SHAPE;
 use crate::workspace::{Caller, CallerRole};
 
 // ---------------------------------------------------------------------------
@@ -105,6 +107,16 @@ pub struct ConnectionPolicy {
     /// without being able to ingest. The MCP endpoint defaults it to the
     /// ingest roots. See [`Self::attach_scope`] for what empty means.
     pub attach_roots: Vec<PathBuf>,
+    /// This user's folder of kept copies (g13 step 2). The transport makes it
+    /// from the client's entry. `None` for a client without its own database, on
+    /// an endpoint that keeps no copies, and in every constructor.
+    pub user_files: Option<UserFiles>,
+    /// The folder that holds the kept copies of every user (g13 step 2). Nothing
+    /// in it is read by a path, except by `db.figure` in this connection's own
+    /// `user_files`. The MCP endpoint sets it on every policy, because the shared
+    /// folders above can be links that lead there after the startup check. `None`
+    /// in every constructor.
+    pub closed_dir: Option<PathBuf>,
     /// The name of the client this connection authenticated as (s11).
     ///
     /// Set only by a transport that tells its clients apart, never from
@@ -161,6 +173,8 @@ impl ConnectionPolicy {
             database_scope: DatabaseScope::Transport,
             reserved_databases: Vec::new(),
             attach_roots: Vec::new(),
+            user_files: None,
+            closed_dir: None,
             caller: None,
             role: CallerRole::Operator,
             acts_for: None,
@@ -179,6 +193,8 @@ impl ConnectionPolicy {
             database_scope: DatabaseScope::Transport,
             reserved_databases: Vec::new(),
             attach_roots: Vec::new(),
+            user_files: None,
+            closed_dir: None,
             caller: None,
             role: CallerRole::Shared,
             acts_for: None,
@@ -200,6 +216,8 @@ impl ConnectionPolicy {
             database_scope: DatabaseScope::Transport,
             reserved_databases: Vec::new(),
             attach_roots: Vec::new(),
+            user_files: None,
+            closed_dir: None,
             caller: None,
             role: CallerRole::Shared,
             acts_for: None,
@@ -255,6 +273,10 @@ impl ConnectionPolicy {
     /// Canonicalizes first, so `..` and symlinks cannot walk out of a permitted
     /// root. A path that does not exist is refused: there is nothing to ingest,
     /// and resolving a missing path would have to guess.
+    ///
+    /// A path in `closed_dir`, equal to it or around it is refused, because an
+    /// ingest reads everything below its path (g13 step 2). When `closed_dir`
+    /// itself does not resolve, nothing can be told, and every path is refused.
     pub fn permits_ingest_path(&self, path: &Path) -> bool {
         if !self.allow_provisioning {
             return false;
@@ -265,6 +287,14 @@ impl ConnectionPolicy {
         let Ok(candidate) = std::fs::canonicalize(path) else {
             return false;
         };
+        if let Some(closed) = &self.closed_dir {
+            let Ok(closed) = std::fs::canonicalize(closed) else {
+                return false;
+            };
+            if candidate.starts_with(&closed) || closed.starts_with(&candidate) {
+                return false;
+            }
+        }
         self.provisioning.ingest_roots.iter().any(|root| {
             std::fs::canonicalize(root)
                 .map(|root| candidate.starts_with(root))
@@ -279,13 +309,25 @@ impl ConnectionPolicy {
     /// A local admin transport with no attach roots named is unrestricted,
     /// like its empty provisioning limits: the operator on that socket could
     /// read the file with the CLI. Every other policy gets exactly its roots,
-    /// and an empty list permits nothing, so a network endpoint started with
-    /// neither `--mcp-attach-root` nor `--mcp-ingest-root` serves no picture.
+    /// and an empty list permits nothing. So on a network endpoint started with
+    /// neither `--mcp-attach-root` nor `--mcp-ingest-root`, a client sees no
+    /// picture but those in its own folder of uploaded files, which the
+    /// transport adds to that client's roots (g13 step 2).
+    ///
+    /// With a `closed_dir`, a root that leads into it gives this user's own
+    /// folder at most, and never another user's (g13 step 2).
     pub fn attach_scope(&self) -> AttachScope {
         if self.max_tier == SessionKind::Admin && self.attach_roots.is_empty() {
-            AttachScope::Unrestricted
-        } else {
-            AttachScope::Roots(self.attach_roots.clone())
+            return AttachScope::Unrestricted;
+        }
+        let roots = self.attach_roots.clone();
+        match &self.closed_dir {
+            None => AttachScope::Roots(roots),
+            Some(closed) => AttachScope::RootsAround {
+                roots,
+                closed: closed.clone(),
+                own: self.user_files.as_ref().map(UserFiles::home),
+            },
         }
     }
 
@@ -302,16 +344,38 @@ impl ConnectionPolicy {
 
 /// Put the authority the transport grants onto a parsed command.
 ///
-/// Today that is `db.figure`'s attach scope, and the caller that a workspace
-/// write or decision is recorded as (g8). Their params skip the field on the
-/// wire, so a request cannot name one, and this overwrites whatever the
-/// command held, so a command built in-process cannot carry one past here
+/// Today that is `db.figure`'s attach scope, the caller that a workspace write
+/// or decision is recorded as (g8), and the client name that `home.apply` and
+/// `home.choose` store (g13). `home.put`, `home.apply`, `home.ingest`,
+/// `home.forget` and `db.figure` get the user's folder of kept copies, and
+/// `home.list` its limit for one file. Their params skip the
+/// field on the wire, so a request cannot name one, and this overwrites whatever
+/// the command held, so a command built in-process cannot carry one past here
 /// either.
+///
+/// A skipped field is lost when a command is serialized, so this has to run
+/// after the last parse.
 pub fn apply_transport_authority(cmd: &mut DaemonCommand, policy: &ConnectionPolicy) {
     match cmd {
-        DaemonCommand::DbFigure(params) => params.scope = policy.attach_scope(),
+        DaemonCommand::DbFigure(params) => {
+            params.scope = policy.attach_scope();
+            params.files.clone_from(&policy.user_files);
+        }
         DaemonCommand::WorkspaceWrite(request) => request.caller = Some(policy.caller_stamp()),
         DaemonCommand::WorkspaceDecide(request) => request.caller = Some(policy.caller_stamp()),
+        DaemonCommand::HomeApply(params) => {
+            params.caller = policy.caller.clone();
+            params.files = policy.user_files.clone();
+        }
+        DaemonCommand::HomeChoose(params) => params.caller = policy.caller.clone(),
+        DaemonCommand::HomePut(params) => params.files = policy.user_files.clone(),
+        // Its `files` are the row keys that the caller names.
+        DaemonCommand::HomeIngest(params) => params.user_files = policy.user_files.clone(),
+        DaemonCommand::HomeForget(params) => params.files = policy.user_files.clone(),
+        DaemonCommand::HomeList(params) => {
+            let files = policy.user_files.as_ref();
+            params.max_file = files.map(|files| files.limits().max_file);
+        }
         _ => {}
     }
 }
@@ -367,6 +431,14 @@ pub struct ParsedRequest {
 pub fn parse_request(payload: &[u8]) -> Result<ParsedRequest, DaemonResponse> {
     let frame: Value = serde_json::from_slice(payload)
         .map_err(|e| DaemonResponse::err("MALFORMED_JSON", e.to_string()))?;
+    // serde reads a list as the command too, and the check for a `home.put` below
+    // would not see it (g13 step 2).
+    if !frame.is_object() {
+        return Err(DaemonResponse::err(
+            "MALFORMED_JSON",
+            "a request is a JSON object",
+        ));
+    }
 
     let request_id = frame
         .get("request_id")
@@ -386,8 +458,12 @@ pub fn parse_request(payload: &[u8]) -> Result<ParsedRequest, DaemonResponse> {
         }
     };
 
+    // serde repeats a value of the wrong type and a name it does not know, whole.
+    // In a `home.put` either can be a part of a file (g13 step 2).
+    let put = frame["command"] == "home.put";
     let command: DaemonCommand = serde_json::from_value(frame).map_err(|e| {
-        DaemonResponse::err("UNKNOWN_COMMAND", e.to_string()).with_request_id(request_id.clone())
+        let error = if put { PUT_SHAPE.into() } else { e.to_string() };
+        DaemonResponse::err("UNKNOWN_COMMAND", error).with_request_id(request_id.clone())
     })?;
 
     Ok(ParsedRequest {
@@ -428,6 +504,20 @@ fn tier_refusal(
             .into();
     }
     format!("{session:?} session cannot invoke {tier:?}-tier command on this endpoint")
+}
+
+/// Why a command that is held to the caller's own database was refused on
+/// `name`. It says nothing about prefixes, which do not apply to such a client.
+fn own_database_refusal(cmd: &DaemonCommand, own: Option<&str>, name: &str) -> String {
+    let command = cmd.wire_name();
+    match own {
+        Some(own) => {
+            format!(
+                "'{command}' runs only in this client's own database '{own}'; '{name}' is not it"
+            )
+        }
+        None => format!("this client holds no database, so '{command}' cannot run in '{name}'"),
+    }
 }
 
 /// Render a prefix list for an error message, saying so when it is empty.
@@ -561,84 +651,87 @@ async fn handle_request_in_span(
         return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
     }
 
-    // A workspace write lands only in the caller's own database (g8). The scope
-    // is read here and not through `permits_database`, which answers for
-    // provisioning and is false for every policy without it. It covers the two
-    // tiers and not the commands by name, so a later command of either tier
-    // cannot miss it.
-    if matches!(
-        cmd.access_tier(),
-        AccessTier::Workspace | AccessTier::Commit
-    ) && let DatabaseScope::Own(own) = &policy.database_scope
-        && own.as_deref() != Some(pool.database())
-    {
-        let name = pool.database();
-        let message = match own {
-            Some(own) => format!(
-                "workspace writes land only in this credential's own database '{own}'. \
-                 '{name}' is not it."
-            ),
-            None => format!(
-                "this credential holds no database, so no workspace write can land. \
-                 '{name}' was refused."
-            ),
-        };
-        return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
-    }
-
-    // Provisioning limits. The tier check above says the connection may
-    // provision; these say what it may name. Enforced here rather than in the
-    // handler because it is authorization, and authorization belongs beside the
-    // policy that granted it, not beside the operation that obeys it.
-    //
-    // A provisioning write may only land in a database this connection could
-    // have created, or for a client with its own account in that client's own
-    // database, which it never creates (s34). Checking only the name
-    // `db.create_database` is given left `ingest.start` and `db.schema.init`
-    // free to write into any database the transport served, including the MCP
-    // default that is exposed only for reading: one `db_schema_init` with no
-    // `db` wiped a production schema (#193). `ingest.start` writes into the config's database and
-    // `db.schema.init` through the pool, so both names are checked.
+    // The home map is one user's own, so only a client with its own database
+    // account reaches one, and an agent of it (g13 step 1). This comes before the
+    // provisioning limits, because their refusal names prefixes: a prefix-scoped
+    // client would read there that a prefix-named database helps, and none does.
     if matches!(
         cmd,
-        DaemonCommand::DbSchemaInit(_)
-            | DaemonCommand::IngestStart(_)
-            | DaemonCommand::KgCreate(_)
-            | DaemonCommand::KgAddNode(_)
-            | DaemonCommand::KgAddEdge(_)
-            | DaemonCommand::ReadingPropose(_)
-    ) {
-        let targets = [Some(pool.database()), config.database.name.as_deref()];
-        if let Some(name) = targets
-            .into_iter()
-            .flatten()
-            .find(|name| !policy.permits_database(name))
+        DaemonCommand::HomeList(_)
+            | DaemonCommand::HomeApply(_)
+            | DaemonCommand::HomeChoose(_)
+            | DaemonCommand::HomePut(_)
+            | DaemonCommand::HomeIngest(_)
+            | DaemonCommand::HomeForget(_)
+    ) && policy.database_scope == DatabaseScope::Transport
+    {
+        return DaemonResponse::err(
+            "ACCESS_DENIED",
+            "the home map is held only for a client with its own database account, and this \
+             connection has none",
+        )
+        .with_request_id(request_id);
+    }
+
+    // Where a write may land. The tier check above says what the connection may
+    // do; this says in which database. Enforced here rather than in the handler
+    // because it is authorization, and authorization belongs beside the policy
+    // that granted it, not beside the operation that obeys it.
+    //
+    // Checking only the name `db.create_database` is given left `ingest.start`
+    // and `db.schema.init` free to write into any database the transport served,
+    // including the MCP default that is exposed only for reading: one
+    // `db_schema_init` with no `db` wiped a production schema (#193).
+    // `ingest.start` writes into the config's database and `db.schema.init`
+    // through the pool, so both names are checked.
+    //
+    // `db.create_database` names its target in the payload and is judged below.
+    let provisions = cmd.access_tier() == AccessTier::Provisioning
+        && !matches!(cmd, DaemonCommand::DbCreateDatabase(_));
+    let targets = [Some(pool.database()), config.database.name.as_deref()];
+    let mut targets = targets.into_iter().flatten();
+    let refusal = match &policy.database_scope {
+        // A client with its own account, or an agent of one: one rule and one
+        // text for every command that is held to the own database (s34, g8,
+        // g13). It goes by tier, so a later command of these tiers cannot miss
+        // it. `home.list` is the one read among them: its tier is Agent, and it
+        // reads one user's own map.
+        DatabaseScope::Own(own)
+            if provisions
+                || matches!(
+                    cmd.access_tier(),
+                    AccessTier::Workspace | AccessTier::Commit
+                )
+                || matches!(cmd, DaemonCommand::HomeList(_)) =>
         {
-            // The refusal states what this connection holds (s34). An account
-            // client is never told about prefixes, which do not apply to it.
-            let message = match &policy.database_scope {
-                DatabaseScope::Own(Some(own)) => format!(
-                    "provisioning writes land only in this client's own database '{own}'; \
-                     '{name}' is not it"
-                ),
-                DatabaseScope::Own(None) => format!(
-                    "this client holds no database, so no provisioning write can land; \
-                     '{name}' was refused"
-                ),
-                // A reserved name may well match a prefix, so the text below
-                // would be false for it. No owner is named (g7, s34).
-                DatabaseScope::Transport if policy.reserves(name) => format!(
-                    "provisioning writes may target only a database this endpoint may \
-                     create; '{name}' is not one"
-                ),
-                DatabaseScope::Transport => format!(
-                    "provisioning writes may target only a database this endpoint may \
-                     create; '{name}' matches no provisioning prefix. Permitted prefixes: {}",
-                    describe_prefixes(&policy.provisioning.database_prefixes),
-                ),
-            };
-            return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
+            let stray = targets.find(|name| own.as_deref() != Some(*name));
+            stray.map(|name| own_database_refusal(&cmd, own.as_deref(), name))
         }
+        DatabaseScope::Own(_) => None,
+        // On the shared login a provisioning write may only land in a database
+        // this connection could have created.
+        DatabaseScope::Transport if provisions => targets
+            .find(|name| !policy.permits_database(name))
+            .map(|name| {
+                // A reserved name may well match a prefix, so the second text
+                // would be false for it. No owner is named (g7, s34).
+                if policy.reserves(name) {
+                    format!(
+                        "provisioning writes may target only a database this endpoint may \
+                         create; '{name}' is not one"
+                    )
+                } else {
+                    format!(
+                        "provisioning writes may target only a database this endpoint may \
+                         create; '{name}' matches no provisioning prefix. Permitted prefixes: {}",
+                        describe_prefixes(&policy.provisioning.database_prefixes),
+                    )
+                }
+            }),
+        DatabaseScope::Transport => None,
+    };
+    if let Some(message) = refusal {
+        return DaemonResponse::err("ACCESS_DENIED", message).with_request_id(request_id);
     }
     match &cmd {
         // Replacing a populated schema is an operator decision, taken at the
@@ -679,6 +772,16 @@ async fn handle_request_in_span(
             )
             .with_request_id(request_id);
         }
+        // Before the path is looked at, so the answer says nothing about it. A shared
+        // folder is nobody's own (g13 step 3).
+        DaemonCommand::IngestStart(_) if matches!(policy.database_scope, DatabaseScope::Own(_)) => {
+            return DaemonResponse::err(
+                "ACCESS_DENIED",
+                "a client with its own database account reads its files through the home map, \
+                 and holds no ingest by path. home_ingest starts a read of the chosen files",
+            )
+            .with_request_id(request_id);
+        }
         DaemonCommand::IngestStart(p) if !policy.permits_ingest_path(Path::new(&p.path)) => {
             return DaemonResponse::err(
                 "ACCESS_DENIED",
@@ -694,8 +797,7 @@ async fn handle_request_in_span(
         _ => {}
     }
 
-    // Preserve command payload for NotImplemented subprocess fallback.
-    let cmd_value = serde_json::to_value(&cmd).ok();
+    let cmd_value = fallback_payload(&cmd);
 
     // The deadline is published to the handlers as well as enforced here, so
     // a handler with optional work (db.query's figures) can stop that work in
@@ -718,6 +820,18 @@ async fn handle_request_in_span(
         }
         Err(_) => DaemonResponse::err("INTERNAL", "request timed out").with_request_id(request_id),
     }
+}
+
+/// The command as it came, for the subprocess fallback of a command without a
+/// native handler (`NotImplemented`).
+///
+/// `home.put` has a handler, and it gets none: that would hold a second copy of
+/// its part, up to 10.7 MiB, for as long as the handler runs (g13 step 2).
+fn fallback_payload(cmd: &DaemonCommand) -> Option<Value> {
+    if matches!(cmd, DaemonCommand::HomePut(_)) {
+        return None;
+    }
+    serde_json::to_value(cmd).ok()
 }
 
 /// Map a [`HandlerError`] to a protocol error code string.
@@ -749,6 +863,8 @@ pub fn handler_error_code(e: &HandlerError) -> &'static str {
         HandlerError::ServiceError(_) => "SERVICE_ERROR",
         HandlerError::Conflict(_) => "CONFLICT",
         HandlerError::FigureRefused { .. } => "FIGURE_REFUSED",
+        HandlerError::UploadRefused { .. } => "UPLOAD_REFUSED",
+        HandlerError::ReadRefused { .. } => "READ_REFUSED",
     }
 }
 
@@ -877,6 +993,15 @@ mod tests {
         let resp = parse_request(b"not json at all").unwrap_err();
         assert!(!resp.success);
         assert_eq!(resp.error_code.as_deref(), Some("MALFORMED_JSON"));
+    }
+
+    /// serde would read this list as a `home.put` and repeat what is in it.
+    #[test]
+    fn parse_rejects_a_list_and_repeats_nothing_of_it() {
+        let payload = br#"["home.put", {"offset": "c2VjcmV0"}]"#;
+        let resp = parse_request(payload).unwrap_err();
+        assert_eq!(resp.error_code.as_deref(), Some("MALFORMED_JSON"));
+        assert_eq!(resp.error.as_deref(), Some("a request is a JSON object"));
     }
 
     #[test]
@@ -1066,6 +1191,49 @@ mod tests {
         );
     }
 
+    /// Building, forcing and dropping a vector index are writes (s32). A drop
+    /// has no command of its own: it happens only inside this one.
+    #[tokio::test]
+    async fn an_agent_session_cannot_build_force_or_drop_a_vector_index() {
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+
+        for params in [
+            serde_json::json!({}),
+            serde_json::json!({"force": true}),
+            serde_json::json!({"collection": "embeddings", "force": true}),
+        ] {
+            let request = serde_json::json!({"command": "db.create_index", "params": params});
+            let command: DaemonCommand = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(command.access_tier(), AccessTier::Admin);
+
+            let payload = serde_json::to_vec(&request).unwrap();
+            // The provisioning policy permits this very database, so it is the
+            // tier that refuses and not the database bound.
+            let provisioning = ConnectionPolicy::agent_with_provisioning(ProvisioningLimits {
+                database_prefixes: vec!["fixture".to_string()],
+                ingest_roots: vec![std::env::temp_dir()],
+            });
+            for policy in [ConnectionPolicy::agent_only(), provisioning] {
+                let mut mock = cursor_mock::Mock::new(Vec::new()).await;
+                let resp = handle_request(
+                    &mock.pool,
+                    &config,
+                    policy,
+                    &payload,
+                    Duration::from_secs(5),
+                )
+                .await;
+                assert!(!resp.success, "{request}");
+                assert_eq!(resp.error_code.as_deref(), Some("ACCESS_DENIED"));
+                assert!(
+                    mock.events.try_recv().is_err(),
+                    "rejected command reached database mock"
+                );
+            }
+        }
+    }
+
     // ── Provisioning limits ─────────────────────────────────────────────
 
     #[test]
@@ -1196,6 +1364,7 @@ mod provisioning_target_tests {
     //! (#193). Every refusal here happens before the database is touched.
     use super::*;
     use crate::cursor_mock;
+    use crate::home::files::FileLimits;
     use serde_json::json;
 
     fn bident_only() -> ConnectionPolicy {
@@ -1265,18 +1434,30 @@ mod provisioning_target_tests {
     #[tokio::test]
     async fn an_account_client_writes_only_into_its_own_database() {
         for request in [schema_init(false), ingest_start()] {
-            let error = refused(own(Some("alpha_kb")), Some("fixture"), request).await;
+            let name = request["command"].as_str().unwrap().to_string();
+            let error = refused(own(Some("alpha_kb")), Some("fixture"), request.clone()).await;
             assert_eq!(
                 error,
-                "provisioning writes land only in this client's own database 'alpha_kb'; \
-                 'fixture' is not it"
+                format!(
+                    "'{name}' runs only in this client's own database 'alpha_kb'; \
+                     'fixture' is not it"
+                )
+            );
+            // The pool is on the client's own database, and only the config
+            // names another one.
+            let error = refused(own(Some("fixture")), Some("other"), request.clone()).await;
+            assert_eq!(
+                error,
+                format!(
+                    "'{name}' runs only in this client's own database 'fixture'; 'other' is not it"
+                )
+            );
+            let error = refused(own(None), Some("fixture"), request).await;
+            assert_eq!(
+                error,
+                format!("this client holds no database, so '{name}' cannot run in 'fixture'")
             );
         }
-        let error = refused(own(None), Some("fixture"), schema_init(false)).await;
-        assert!(
-            error.starts_with("this client holds no database"),
-            "{error}"
-        );
     }
 
     #[tokio::test]
@@ -1317,6 +1498,89 @@ mod provisioning_target_tests {
         });
         let error = refused(policy, Some("WeaverTools_v6"), ingest_start()).await;
         assert!(error.contains("'WeaverTools_v6'"), "{error}");
+    }
+
+    /// Make `link` lead to `target`, whatever it was before.
+    fn turn(link: &Path, target: &Path) {
+        let _ = std::fs::remove_file(link);
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// An ingest reads whatever its path resolves to, so a shared folder that is
+    /// a link must not lead to the kept copies when it is turned after the
+    /// startup check (g13 step 2).
+    #[tokio::test]
+    async fn no_ingest_by_path_reaches_the_user_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let around = tmp.path().join("around");
+        let files = around.join("files");
+        let shared = tmp.path().join("shared");
+        let root = tmp.path().join("root");
+        let limits = FileLimits {
+            max_file: 1,
+            max_user: 1,
+            reserve: 0,
+        };
+        let user = |database| UserFiles::for_database(&files, database, limits).unwrap();
+        let (own_home, other_home) = (user("fixture").home(), user("beta_kb").home());
+        for folder in [&own_home, &other_home, &shared.join("papers")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        turn(&root, &shared);
+
+        let mut policy = ConnectionPolicy::agent_with_provisioning(ProvisioningLimits {
+            database_prefixes: vec!["fix".into()],
+            ingest_roots: vec![root.clone()],
+        });
+        // A client without an account: one with its own ingests by no path at all
+        // (g13 step 3).
+        assert_eq!(policy.database_scope, DatabaseScope::Transport);
+        policy.closed_dir = Some(files.clone());
+        assert!(policy.permits_ingest_path(&root.join("papers")));
+
+        let refuse_all = async || {
+            for path in [&other_home, &own_home, &files, &around] {
+                let request = json!({"command":"ingest.start",
+                    "params":{"path": path.display().to_string()}});
+                let error = refused(policy.clone(), Some("fixture"), request).await;
+                assert_eq!(
+                    error,
+                    format!(
+                        "this endpoint may not ingest '{}'. It must exist and lie inside \
+                         one of the permitted roots: {}",
+                        path.display(),
+                        root.display()
+                    )
+                );
+            }
+        };
+        refuse_all().await;
+        // Now the root itself holds the files, or lies among them.
+        for target in [files.clone(), around.clone(), files.join("beta_kb")] {
+            turn(&root, &target);
+            refuse_all().await;
+            assert!(!policy.permits_ingest_path(&root), "{target:?}");
+        }
+
+        // A folder next to the user files, in the same root, stays open.
+        turn(&root, &around);
+        let beside = around.join("files2");
+        std::fs::create_dir(&beside).unwrap();
+        assert!(policy.permits_ingest_path(&beside));
+        // Where the user files are cannot be told any more, so nothing passes.
+        std::fs::rename(&files, around.join("moved")).unwrap();
+        assert!(!policy.permits_ingest_path(&beside));
+        policy.closed_dir = None;
+        assert!(policy.permits_ingest_path(&beside));
+    }
+
+    #[test]
+    fn a_closed_folder_does_not_limit_the_local_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut admin = ConnectionPolicy::local_admin();
+        admin.closed_dir = Some(tmp.path().to_path_buf());
+        assert!(admin.permits_ingest_path(tmp.path()));
+        assert_eq!(admin.attach_scope(), AttachScope::Unrestricted);
     }
 
     #[tokio::test]
@@ -1386,6 +1650,508 @@ mod provisioning_target_tests {
                  'fixture' is not one"
             );
         }
+    }
+
+    // ── The home map (g13 step 1) ───────────────────────────────────────
+
+    const NO_ACCOUNT: &str = "the home map is held only for a client with its own database \
+                              account, and this connection has none";
+
+    fn home_list() -> Value {
+        json!({"command":"home.list","params":{}})
+    }
+
+    fn home_apply() -> Value {
+        json!({"command":"home.apply","params":{"revision":0,"ops":[]}})
+    }
+
+    #[tokio::test]
+    async fn home_commands_are_refused_without_an_own_database() {
+        for request in [home_list(), home_apply()] {
+            let error = refused(bident_only(), Some("fixture"), request).await;
+            assert_eq!(error, NO_ACCOUNT);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_local_socket_cannot_reach_a_home_map() {
+        for request in [home_list(), home_apply()] {
+            let error = refused(ConnectionPolicy::local_admin(), Some("fixture"), request).await;
+            assert_eq!(error, NO_ACCOUNT);
+        }
+    }
+
+    #[tokio::test]
+    async fn home_list_is_refused_to_a_client_that_holds_no_database() {
+        let error = refused(own(None), Some("fixture"), home_list()).await;
+        assert_eq!(
+            error,
+            "this client holds no database, so 'home.list' cannot run in 'fixture'"
+        );
+    }
+
+    #[tokio::test]
+    async fn home_list_reads_only_the_own_database() {
+        let error = refused(own(Some("other")), Some("fixture"), home_list()).await;
+        assert_eq!(
+            error,
+            "'home.list' runs only in this client's own database 'other'; 'fixture' is not it"
+        );
+    }
+
+    #[tokio::test]
+    async fn home_apply_lands_only_in_the_own_database() {
+        let error = refused(own(Some("other")), Some("fixture"), home_apply()).await;
+        assert_eq!(
+            error,
+            "'home.apply' runs only in this client's own database 'other'; 'fixture' is not it"
+        );
+    }
+
+    #[tokio::test]
+    async fn home_apply_needs_the_provisioning_tier() {
+        // The database is this client's own, so only the tier refuses.
+        let mut policy = ConnectionPolicy::agent_only();
+        policy.database_scope = DatabaseScope::Own(Some("fixture".to_string()));
+        let error = refused(policy, Some("fixture"), home_apply()).await;
+        assert_eq!(
+            error,
+            "Agent session cannot invoke Provisioning-tier command on this endpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_service_stamps_the_caller_on_home_apply() {
+        let mut policy = own(Some("fixture"));
+        policy.caller = Some("laptop".to_string());
+        // A name already on a command built in-process is overwritten too.
+        let mut cmd = DaemonCommand::HomeApply(crate::home::model::ApplyParams {
+            revision: 0,
+            ops: Vec::new(),
+            caller: Some("reader".to_string()),
+            files: None,
+        });
+        apply_transport_authority(&mut cmd, &policy);
+        let DaemonCommand::HomeApply(params) = &cmd else {
+            panic!("{cmd:?}");
+        };
+        assert_eq!(params.caller.as_deref(), Some("laptop"));
+
+        // The same policy and database, so only the extra field refuses.
+        let mut mock = cursor_mock::Mock::new(Vec::new()).await;
+        let mut request = home_apply();
+        request["params"]["caller"] = json!("reader");
+        let resp = handle_request(
+            &mock.pool,
+            &HadesConfig::with_database("fixture"),
+            policy,
+            &serde_json::to_vec(&request).unwrap(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(!resp.success, "{resp:?}");
+        assert_eq!(resp.error_code.as_deref(), Some("UNKNOWN_COMMAND"));
+        assert!(resp.error.unwrap_or_default().contains("caller"));
+        assert!(
+            mock.events.try_recv().is_err(),
+            "a request naming its caller reached the database"
+        );
+    }
+
+    // ── Choices and uploads (g13 step 2) ────────────────────────────────
+
+    /// The call of the wire fixture, whose data is the base64 of `hello`.
+    fn home_put() -> Value {
+        let params: Value =
+            serde_json::from_str(include_str!("../testdata/home/put_call.json")).unwrap();
+        json!({"command":"home.put","params":params})
+    }
+
+    fn home_choose() -> Value {
+        let params: Value =
+            serde_json::from_str(include_str!("../testdata/home/choose_call.json")).unwrap();
+        json!({"command":"home.choose","params":params})
+    }
+
+    /// A user files dir with nothing in it, and the folder of `database` there.
+    fn user_files(database: &str) -> (tempfile::TempDir, UserFiles) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
+        let limits = FileLimits {
+            max_file: 1_000,
+            max_user: 1 << 20,
+            reserve: 0,
+        };
+        let files = UserFiles::for_database(dir.path(), database, limits).unwrap();
+        (dir, files)
+    }
+
+    /// The two commands of step 3, each as a dry run and as itself.
+    fn home_reads() -> Vec<Value> {
+        let key = "3f8a1c5e9b2d4760a1c3e5f7092b4d68";
+        let mut reads = vec![
+            json!({"command":"home.ingest","params":{"files":[key]}}),
+            json!({"command":"home.ingest","params":{"files":[key],"dry_run":true}}),
+            json!({"command":"home.forget","params":{"with_links":true}}),
+        ];
+        for command in ["home.ingest", "home.forget"] {
+            for dry_run in [true, false] {
+                reads.push(json!({"command":command,"params":{"dry_run":dry_run}}));
+            }
+        }
+        reads
+    }
+
+    /// Every name below `dir` with its size and times.
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            let times = (meta.modified().unwrap(), meta.len());
+            found.push(format!("{} {times:?}", entry.path().display()));
+            if meta.is_dir() {
+                found.extend(listing(&entry.path()));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Only the person's own login starts a read or a forget. The database and the
+    /// folder of an agent's entry are its user's, so only the tier refuses.
+    #[tokio::test]
+    async fn home_ingest_and_forget_from_an_agent_entry_touch_nothing() {
+        let (dir, files) = user_files("fixture");
+        std::fs::create_dir_all(files.home()).unwrap();
+        let copy = files.home().join("3f8a1c5e9b2d4760a1c3e5f7092b4d68");
+        std::fs::write(copy, "a copy").unwrap();
+        let before = listing(dir.path());
+        let mut requests = home_reads();
+        requests.extend([home_apply(), home_choose(), home_put()]);
+        for request in requests {
+            for role in [CallerRole::Shared, CallerRole::Agent] {
+                let mut policy = ConnectionPolicy::agent_only();
+                policy.database_scope = DatabaseScope::Own(Some("fixture".to_string()));
+                policy.user_files = Some(files.clone());
+                policy.role = role;
+                assert_eq!(
+                    refused(policy, Some("fixture"), request.clone()).await,
+                    "Agent session cannot invoke Provisioning-tier command on this endpoint"
+                );
+            }
+        }
+        assert_eq!(listing(dir.path()), before);
+    }
+
+    #[tokio::test]
+    async fn home_ingest_and_forget_land_only_in_the_own_database() {
+        let (dir, files) = user_files("other");
+        for request in home_reads() {
+            let mut policy = own(Some("other"));
+            policy.user_files = Some(files.clone());
+            let command = request["command"].as_str().unwrap().to_owned();
+            assert_eq!(
+                refused(policy, Some("fixture"), request).await,
+                format!(
+                    "'{command}' runs only in this client's own database 'other'; 'fixture' is \
+                     not it"
+                )
+            );
+        }
+        assert!(holds_nothing(&dir));
+    }
+
+    #[tokio::test]
+    async fn the_local_socket_has_no_home_read() {
+        for request in home_reads() {
+            for policy in [bident_only(), ConnectionPolicy::local_admin()] {
+                let error = refused(policy, Some("fixture"), request.clone()).await;
+                assert_eq!(error, NO_ACCOUNT);
+            }
+        }
+    }
+
+    /// One text, whatever the path is, so it says nothing about the backend's disk.
+    #[tokio::test]
+    async fn an_ingest_by_path_from_an_account_client_is_refused_before_the_path() {
+        let shared = tempfile::tempdir().unwrap();
+        let inside = shared.path().join("papers");
+        std::fs::create_dir(&inside).unwrap();
+        for path in ["/", "/no/such/folder", inside.to_str().unwrap()] {
+            let mut policy = own(Some("fixture"));
+            policy.provisioning.ingest_roots = vec![shared.path().to_owned()];
+            let request = json!({"command":"ingest.start","params":{"path":path}});
+            assert_eq!(
+                refused(policy, Some("fixture"), request).await,
+                "a client with its own database account reads its files through the home map, \
+                 and holds no ingest by path. home_ingest starts a read of the chosen files"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_service_stamps_the_folder_on_each_home_command() {
+        let (dir, files) = user_files("fixture");
+        let (_other_dir, others) = user_files("other");
+        let mut policy = own(Some("fixture"));
+        for given in [Some(files.clone()), None] {
+            policy.user_files = given.clone();
+            let named = Some(vec!["3f8a1c5e9b2d4760a1c3e5f7092b4d68".to_owned()]);
+            let mut ingest = DaemonCommand::HomeIngest(crate::home::model::IngestParams {
+                files: named.clone(),
+                user_files: Some(others.clone()),
+                ..Default::default()
+            });
+            apply_transport_authority(&mut ingest, &policy);
+            assert!(matches!(
+                &ingest,
+                DaemonCommand::HomeIngest(p) if p.user_files == given && p.files == named
+            ));
+            let mut forget = DaemonCommand::HomeForget(crate::home::model::ForgetParams {
+                files: Some(others.clone()),
+                ..Default::default()
+            });
+            apply_transport_authority(&mut forget, &policy);
+            assert!(matches!(&forget, DaemonCommand::HomeForget(p) if p.files == given));
+            let mut figure = DaemonCommand::DbFigure(dispatch::DbFigureParams {
+                figure_key: "f".into(),
+                scope: AttachScope::Unrestricted,
+                files: Some(others.clone()),
+            });
+            apply_transport_authority(&mut figure, &policy);
+            assert!(matches!(&figure, DaemonCommand::DbFigure(p) if p.files == given));
+        }
+
+        let place = json!({"dir": "/", "database": "other"});
+        for (command, field, value) in [
+            ("home.ingest", "user_files", json!("x")),
+            ("home.ingest", "user_files", place.clone()),
+            ("home.ingest", "files", place.clone()),
+            ("home.forget", "files", json!(["x"])),
+            ("home.forget", "files", place),
+            ("home.forget", "file", json!("x")),
+        ] {
+            let request = json!({"command": command, "params": {field: value}});
+            let resp = sent_by_the_owner(Some(files.clone()), &request).await;
+            assert_eq!(resp.error_code.as_deref(), Some("UNKNOWN_COMMAND"));
+        }
+        // A list is only ever a list of row keys.
+        let request = json!({"command": "home.ingest", "params": {"files": ["../other"]}});
+        let resp = sent_by_the_owner(Some(files.clone()), &request).await;
+        assert_eq!(resp.error_code.as_deref(), Some("INVALID_PARAMS"));
+        assert!(!resp.error.unwrap().contains("../other"));
+        assert!(holds_nothing(&dir));
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_without_copies_reads_and_forgets_nothing() {
+        for request in home_reads() {
+            let resp = sent_by_the_owner(None, &request).await;
+            assert_eq!(resp.error_code.as_deref(), Some("READ_REFUSED"));
+            assert!(resp.error.unwrap().starts_with("off: "));
+        }
+    }
+
+    fn holds_nothing(dir: &tempfile::TempDir) -> bool {
+        std::fs::read_dir(dir.path()).unwrap().next().is_none()
+    }
+
+    #[tokio::test]
+    async fn home_choose_and_put_land_only_in_the_own_database() {
+        let (dir, files) = user_files("other");
+        for request in [home_choose(), home_put()] {
+            let mut policy = own(Some("other"));
+            policy.user_files = Some(files.clone());
+            let error = refused(policy, Some("fixture"), request.clone()).await;
+            let command = request["command"].as_str().unwrap();
+            assert_eq!(
+                error,
+                format!(
+                    "'{command}' runs only in this client's own database 'other'; 'fixture' is \
+                     not it"
+                )
+            );
+            let error = refused(own(None), Some("fixture"), request.clone()).await;
+            assert_eq!(
+                error,
+                format!("this client holds no database, so '{command}' cannot run in 'fixture'")
+            );
+        }
+        assert!(holds_nothing(&dir));
+    }
+
+    #[tokio::test]
+    async fn home_choose_and_put_are_refused_without_an_own_database() {
+        for request in [home_choose(), home_put()] {
+            for policy in [bident_only(), ConnectionPolicy::local_admin()] {
+                let error = refused(policy, Some("fixture"), request.clone()).await;
+                assert_eq!(error, NO_ACCOUNT);
+            }
+        }
+    }
+
+    /// An agent's entry has the tier `read`. The database and the folder are its
+    /// own here, so only the tier refuses.
+    #[tokio::test]
+    async fn home_choose_and_put_from_a_read_entry_touch_nothing() {
+        let (dir, files) = user_files("fixture");
+        for request in [home_choose(), home_put()] {
+            let mut policy = ConnectionPolicy::agent_only();
+            policy.database_scope = DatabaseScope::Own(Some("fixture".to_string()));
+            policy.user_files = Some(files.clone());
+            let error = refused(policy, Some("fixture"), request.clone()).await;
+            assert_eq!(
+                error,
+                "Agent session cannot invoke Provisioning-tier command on this endpoint"
+            );
+
+            let mut guided = own(Some("fixture"));
+            guided.guided_reading = true;
+            guided.user_files = Some(files.clone());
+            let error = refused(guided, Some("fixture"), request).await;
+            assert_eq!(
+                error,
+                "guided reading permits proposals, not direct graph or ingestion writes"
+            );
+        }
+        assert!(holds_nothing(&dir));
+    }
+
+    /// Send `request` as the client `laptop` that owns the database `fixture`.
+    /// The database must not be asked.
+    async fn sent_by_the_owner(files: Option<UserFiles>, request: &Value) -> DaemonResponse {
+        let mut policy = own(Some("fixture"));
+        policy.caller = Some("laptop".to_string());
+        policy.user_files = files;
+        let mut mock = cursor_mock::Mock::new(Vec::new()).await;
+        let resp = handle_request(
+            &mock.pool,
+            &HadesConfig::with_database("fixture"),
+            policy,
+            &serde_json::to_vec(request).unwrap(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(!resp.success, "{resp:?}");
+        assert!(mock.events.try_recv().is_err(), "the database was asked");
+        resp
+    }
+
+    #[tokio::test]
+    async fn the_service_stamps_the_folder_and_a_request_cannot() {
+        let (dir, files) = user_files("fixture");
+        let (_other_dir, others) = user_files("other");
+        let mut policy = own(Some("fixture"));
+        policy.caller = Some("laptop".to_string());
+
+        // What a command built in-process holds is overwritten, also by nothing.
+        for given in [Some(files.clone()), None] {
+            policy.user_files = given.clone();
+            let params = home_put()["params"].take();
+            let mut params: crate::home::model::PutParams = serde_json::from_value(params).unwrap();
+            params.files = Some(others.clone());
+            let mut put = DaemonCommand::HomePut(params);
+            apply_transport_authority(&mut put, &policy);
+            assert!(matches!(&put, DaemonCommand::HomePut(p) if p.files == given));
+
+            let mut list = DaemonCommand::HomeList(crate::home::model::ListParams {
+                max_file: Some(7),
+                ..Default::default()
+            });
+            apply_transport_authority(&mut list, &policy);
+            let max = given.as_ref().map(|files| files.limits().max_file);
+            assert!(matches!(&list, DaemonCommand::HomeList(p) if p.max_file == max));
+
+            let mut apply = DaemonCommand::HomeApply(crate::home::model::ApplyParams {
+                revision: 0,
+                ops: Vec::new(),
+                caller: None,
+                files: Some(others.clone()),
+            });
+            apply_transport_authority(&mut apply, &policy);
+            assert!(matches!(&apply, DaemonCommand::HomeApply(p) if p.files == given));
+        }
+        let mut choose = DaemonCommand::HomeChoose(crate::home::model::ChooseParams {
+            caller: Some("reader".to_string()),
+            ..Default::default()
+        });
+        apply_transport_authority(&mut choose, &policy);
+        assert!(matches!(
+            &choose,
+            DaemonCommand::HomeChoose(p) if p.caller.as_deref() == Some("laptop")
+        ));
+
+        for (mut request, field) in [
+            (home_put(), "files"),
+            (home_put(), "caller"),
+            (home_put(), "path"),
+            (home_choose(), "caller"),
+        ] {
+            request["params"][field] = json!("x");
+            let resp = sent_by_the_owner(Some(files.clone()), &request).await;
+            assert_eq!(resp.error_code.as_deref(), Some("UNKNOWN_COMMAND"));
+        }
+        assert!(holds_nothing(&dir));
+    }
+
+    #[tokio::test]
+    async fn an_upload_refusal_has_its_own_code() {
+        let resp = sent_by_the_owner(None, &home_put()).await;
+        assert_eq!(resp.error_code.as_deref(), Some("UPLOAD_REFUSED"));
+        assert_eq!(
+            resp.error.as_deref(),
+            Some("off: this endpoint keeps no copies of chosen files")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folder_of_another_database_is_refused_by_the_service_too() {
+        let (dir, others) = user_files("other");
+        let resp = sent_by_the_owner(Some(others), &home_put()).await;
+        assert_eq!(resp.error_code.as_deref(), Some("SERVICE_ERROR"));
+        assert!(holds_nothing(&dir));
+    }
+
+    /// serde repeats a value of the wrong type and a name it does not know, and
+    /// either can be a part of a file.
+    #[tokio::test]
+    async fn a_refused_put_repeats_nothing_of_what_was_sent() {
+        let (_dir, files) = user_files("fixture");
+        let bytes = "aGVsbG8gd29ybGQh".repeat(1_000);
+        let mut cases = Vec::new();
+        for field in ["offset", "size", "key", "sha256", "mtime", "data", "other"] {
+            let mut request = home_put();
+            request["params"][field] = json!(bytes);
+            cases.push(request);
+        }
+        for value in [json!([bytes]), json!({"x": bytes})] {
+            let mut request = home_put();
+            request["params"]["data"] = value;
+            cases.push(request);
+        }
+        let mut named = home_put();
+        named["params"][&bytes] = json!(1);
+        cases.push(named);
+        let mut bare = home_put();
+        bare["params"] = json!(bytes);
+        cases.push(bare);
+
+        for request in cases {
+            let resp = sent_by_the_owner(Some(files.clone()), &request).await;
+            let shown = serde_json::to_string(&resp).unwrap();
+            assert!(!shown.contains("aGVsbG8"), "{:.300}", shown);
+            assert!(shown.len() < 500, "{} bytes", shown.len());
+        }
+    }
+
+    #[test]
+    fn no_second_copy_of_a_part_is_kept() {
+        let command = |request| serde_json::from_value::<DaemonCommand>(request).unwrap();
+        assert_eq!(fallback_payload(&command(home_put())), None);
+        let list = fallback_payload(&command(home_list())).unwrap();
+        assert_eq!(list["command"], "home.list");
     }
 }
 
@@ -2327,6 +3093,7 @@ mod db_figure_tests {
     use super::*;
     use crate::cursor_mock;
     use crate::figures::AttachScope;
+    use crate::home::files::FileLimits;
     use serde_json::json;
     use sha2::{Digest, Sha256};
 
@@ -2463,6 +3230,7 @@ mod db_figure_tests {
         let mut cmd = DaemonCommand::DbFigure(dispatch::DbFigureParams {
             figure_key: "k".into(),
             scope: AttachScope::Unrestricted,
+            files: None,
         });
         apply_transport_authority(&mut cmd, &ConnectionPolicy::agent_only());
         let DaemonCommand::DbFigure(params) = cmd else {
@@ -2496,6 +3264,79 @@ mod db_figure_tests {
                 "{message}"
             );
         }
+    }
+
+    /// A user sees the pictures of its own folder and of the shared ones. No
+    /// link, in a shared folder or in its own, shows it another user's
+    /// (g13 step 2).
+    #[tokio::test]
+    async fn a_picture_comes_from_the_own_folder_or_a_shared_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = tmp.path().join("files");
+        let shared = tmp.path().join("shared");
+        let limits = FileLimits {
+            max_file: 1,
+            max_user: 1,
+            reserve: 0,
+        };
+        let user = |database| UserFiles::for_database(&files, database, limits).unwrap();
+        let (own_home, other_home) = (user("alpha_kb").home(), user("beta_kb").home());
+        for folder in [&other_home, &shared] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let mut policy = ConnectionPolicy::agent_only();
+        policy.attach_roots = vec![shared.clone(), own_home.clone()];
+        policy.user_files = Some(user("alpha_kb"));
+        policy.closed_dir = Some(files.clone());
+
+        let get = async |policy: &ConnectionPolicy, path: &Path, sha: &str| {
+            let resp = call(policy.clone(), row(path, sha, "file"), figure_request()).await;
+            let said = resp.error.unwrap_or_default();
+            assert!(!said.contains(&files.display().to_string()), "{said}");
+            said.split(':').next().unwrap().to_string()
+        };
+
+        // The own folder is not there yet, and a shared picture is served.
+        let (path, sha) = lake(&shared);
+        assert_eq!(get(&policy, &path, &sha).await, "");
+        std::fs::create_dir_all(&own_home).unwrap();
+        let (path, sha) = lake(&own_home);
+        assert_eq!(get(&policy, &path, &sha).await, "");
+
+        // The other user's picture, by its path and through a shared link.
+        let (path, sha) = lake(&other_home);
+        assert_eq!(get(&policy, &path, &sha).await, "outside_attach_root");
+        let link = shared.join("link");
+        std::os::unix::fs::symlink(&files, &link).unwrap();
+        let linked = link.join("beta_kb/home/lake.png");
+        assert_eq!(get(&policy, &linked, &sha).await, "outside_attach_root");
+        // The same when the shared folder itself is turned into such a link.
+        policy.attach_roots[0] = link;
+        assert_eq!(get(&policy, &path, &sha).await, "outside_attach_root");
+        // A client without a folder reaches neither one there.
+        let mut plain = policy.clone();
+        plain.user_files = None;
+        assert_eq!(get(&plain, &path, &sha).await, "outside_attach_root");
+        let own_picture = own_home.join("lake.png");
+        assert_eq!(get(&plain, &own_picture, &sha).await, "outside_attach_root");
+
+        // The own folder turned into a link to the other one shows nothing.
+        std::fs::remove_dir_all(&own_home).unwrap();
+        std::os::unix::fs::symlink(&other_home, &own_home).unwrap();
+        assert_eq!(get(&policy, &path, &sha).await, "outside_attach_root");
+        assert_eq!(
+            get(&policy, &own_picture, &sha).await,
+            "outside_attach_root"
+        );
+
+        // Where the user files are cannot be told, so nothing is read.
+        policy.attach_roots[0] = shared.clone();
+        policy.closed_dir = Some(tmp.path().join("gone"));
+        let shared_picture = shared.join("lake.png");
+        assert_eq!(
+            get(&policy, &shared_picture, &sha).await,
+            "outside_attach_root"
+        );
     }
 
     #[tokio::test]
@@ -2794,7 +3635,7 @@ pub(crate) mod workspace_gate_tests {
     /// test varies them. It never changes two fields together, so a client that
     /// really holds several, as a provisioning one does, is a case of its own.
     pub(crate) fn with_each_other_field(base: ConnectionPolicy) -> Vec<ConnectionPolicy> {
-        let changes: [fn(&mut ConnectionPolicy); 15] = [
+        let changes: [fn(&mut ConnectionPolicy); 17] = [
             |_| {},
             |p| p.allow_provisioning = true,
             |p| p.provisioning.database_prefixes = vec!["fix".into()],
@@ -2802,6 +3643,8 @@ pub(crate) mod workspace_gate_tests {
             |p| p.guided_reading = true,
             |p| p.attach_roots = vec![std::env::temp_dir()],
             |p| p.reserved_databases = vec!["other".into()],
+            |p| p.closed_dir = Some(std::env::temp_dir()),
+            |p| p.user_files = Some(kept_files()),
             |p| p.caller = Some("desk".into()),
             |p| p.caller = None,
             |p| p.acts_for = Some("desk".into()),
@@ -2909,26 +3752,31 @@ pub(crate) mod workspace_gate_tests {
             policy.database_scope = DatabaseScope::Own(own.map(str::to_string));
             policy
         };
+        let stray = |request: &Value| {
+            format!(
+                "{} runs only in this client's own database 'laptop_kb'; 'fixture' is not it",
+                request["command"].to_string().replace('"', "'")
+            )
+        };
         for request in [create(), delete()] {
             assert_eq!(
                 refused(scoped(Some("laptop_kb")), request.clone()).await,
-                "workspace writes land only in this credential's own database 'laptop_kb'. \
-                 'fixture' is not it."
-            );
-            assert_eq!(
-                refused(scoped(None), request).await,
-                "this credential holds no database, so no workspace write can land. \
-                 'fixture' was refused."
+                stray(&request)
             );
         }
-
-        let mut stray = agent();
-        stray.database_scope = DatabaseScope::Own(Some("laptop_kb".into()));
         assert_eq!(
-            refused(stray, create()).await,
-            "workspace writes land only in this credential's own database 'laptop_kb'. \
-             'fixture' is not it."
+            refused(scoped(None), create()).await,
+            "this client holds no database, so 'workspace.write' cannot run in 'fixture'"
         );
+
+        let mut agent = agent();
+        agent.database_scope = DatabaseScope::Own(Some("laptop_kb".into()));
+        for request in [create(), home_list()] {
+            assert_eq!(
+                refused(agent.clone(), request.clone()).await,
+                stray(&request)
+            );
+        }
 
         // The names are compared whole and exactly.
         for near in ["fix", "fixture2", "Fixture", ""] {
@@ -2939,20 +3787,107 @@ pub(crate) mod workspace_gate_tests {
         admin.database_scope = DatabaseScope::Own(Some("laptop_kb".into()));
         for base in [scoped(Some("laptop_kb")), admin] {
             for policy in with_each_other_field(base) {
-                let own = "workspace writes land only in this credential's own database \
-                     'laptop_kb'. 'fixture' is not it.";
                 // No real agent holds the grant to decide. One that did meets
                 // the write scope first, which refuses it on every database.
-                let decision = if policy.role == CallerRole::Agent {
-                    "an agent credential writes only the workspace collections of database \
-                     'fixture'. 'workspace.decide' writes outside them."
-                } else {
-                    own
-                };
-                for (request, expected) in [(create(), own), (delete(), decision)] {
-                    assert_eq!(refused(policy.clone(), request).await, expected);
+                for request in [create(), delete(), home_list()] {
+                    let expected = if request == delete() && policy.role == CallerRole::Agent {
+                        "an agent credential writes only the workspace collections of database \
+                         'fixture'. 'workspace.decide' writes outside them."
+                            .to_string()
+                    } else {
+                        stray(&request)
+                    };
+                    assert_eq!(refused(policy.clone(), request.clone()).await, expected);
                 }
             }
+        }
+    }
+
+    fn home_list() -> Value {
+        json!({"command": "home.list", "params": {}})
+    }
+
+    fn home_apply() -> Value {
+        json!({"command": "home.apply", "params": {"revision": 0, "ops": []}})
+    }
+
+    /// A user's folder of kept copies, which is never made (g13 step 2).
+    fn kept_files() -> UserFiles {
+        let limits = crate::home::files::FileLimits {
+            max_file: 1,
+            max_user: 1,
+            reserve: 0,
+        };
+        let dir = std::env::temp_dir().join("hades-no-such-user-files");
+        UserFiles::for_database(&dir, "fixture", limits).unwrap()
+    }
+
+    /// Every command that changes the map, or the copies of its files.
+    fn home_writes() -> [Value; 7] {
+        let key = "00000000000000000000000000000001";
+        [
+            home_apply(),
+            json!({"command": "home.choose",
+                "params": {"set": [{"node": "root", "rule": "include"}]}}),
+            json!({"command": "home.put", "params": {"key": key, "sha256": "0".repeat(64),
+                "size": 1, "mtime": "2026-12-24T10:11:12.123456789Z"}}),
+            json!({"command": "home.ingest", "params": {}}),
+            json!({"command": "home.ingest", "params": {"dry_run": true}}),
+            json!({"command": "home.forget", "params": {}}),
+            json!({"command": "home.forget", "params": {"dry_run": true}}),
+        ]
+    }
+
+    /// The map is read by the user and by its agent, and written with the
+    /// user's own credential (g13 design, "MCP operations").
+    #[tokio::test]
+    async fn an_agent_reads_the_home_map_and_only_its_user_writes_it() {
+        for policy in [person(), person_provisioner(), agent(), guided(agent())] {
+            assert_eq!(code(policy, home_list()).await, passed("POST cursor"));
+        }
+        assert_eq!(
+            code(person_provisioner(), home_apply()).await,
+            passed("POST transaction/begin")
+        );
+        for write in home_writes() {
+            assert_eq!(
+                refused(agent(), write).await,
+                "Agent session cannot invoke Provisioning-tier command on this endpoint"
+            );
+        }
+        // An agent on a policy that provisions, which no transport builds: the
+        // scope gate refuses without the tier check.
+        let mut raised = person_provisioner();
+        raised.role = CallerRole::Agent;
+        raised.user_files = Some(kept_files());
+        for write in home_writes() {
+            let name = write["command"].as_str().unwrap().to_owned();
+            assert_eq!(
+                refused(raised.clone(), write).await,
+                format!(
+                    "an agent credential writes only the workspace collections of database \
+                     'fixture'. '{name}' writes outside them."
+                )
+            );
+        }
+
+        // Choosing and uploading are the user's too, and which files are chosen is
+        // a read (g13 step 2).
+        let chosen = json!({"command": "home.list", "params": {"chosen": true}});
+        for policy in [person(), agent()] {
+            assert_eq!(code(policy, chosen.clone()).await, passed("POST cursor"));
+        }
+        let mut owner = person_provisioner();
+        owner.user_files = Some(kept_files());
+        for write in home_writes() {
+            let (code, reached) = code(owner.clone(), write).await;
+            // The folder is never made, and a read or a forget may lock it before it
+            // asks the database.
+            let past_the_gates = match code.as_str() {
+                "QUERY_FAILED" => reached.is_some(),
+                code => code == "READ_REFUSED",
+            };
+            assert!(past_the_gates, "{code}");
         }
     }
 

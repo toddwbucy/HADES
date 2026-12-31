@@ -1,0 +1,36 @@
+{
+  "_key": "7d1f0b6c2a9e4d58b3c7e1f5a8d20694",
+  "kind": "home",
+  "status": "partial",
+  "database": "alpha_kb",
+  "older_than": null,
+  "files": null,
+  "detail": "exit status: 1",
+  "error_code": null,
+  "result": {
+    "success": false,
+    "command": "ingest",
+    "data": {
+      "outcome": "partial",
+      "copies_removed": 0,
+      "analyzers": "in_process",
+      "documents": { "read": 2, "unchanged": 0, "failed": 0 },
+      "code": { "roots": 1, "read": 1, "unchanged": 0, "failed": 1 },
+      "needs_bytes": 0,
+      "left": 3,
+      "drifted": 0,
+      "kept_for_links": 0,
+      "withheld": { "readings": 0, "links_cut": 0 },
+      "not_read": [{ "key": "5c0e7a21d9f64b8a93c1e4d6a8b02f75", "reason": "not_chosen" }],
+      "failed": [
+        {
+          "key": "3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+          "reason": "not_utf8",
+          "detail": "it is not text in UTF-8"
+        }
+      ],
+      "failed_total": 1,
+      "names_left": false
+    }
+  }
+}

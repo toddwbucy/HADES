@@ -807,7 +807,6 @@ roll back, see docs/installation-thinkpad.md, Roll back 52d04d4, with $backup."
       hades-daemon hades-viewer
     run python3 "$LOCAL_INSTALL/check-installed-services.py"
     run node "$LOCAL_INSTALL/check-installed-reading-desk.cjs"
-    run node "$LOCAL_INSTALL/check-installed-workspace-chat.cjs"
     run_to "$backup/after.json" "${snapshot[@]}"
     run cmp "$backup/before.json" "$backup/after.json"
     mark install-main.checked "$backup"
@@ -1001,10 +1000,10 @@ record_graphs() {
 }
 
 # Record one database's content digest of each moving collection, as [[name, sha256],
-# ...] in $RECORD/<name>.json. Counts cannot see a record updated in place, as the desk's
-# chat reconcile updates exchanges, so a copy is accepted only on equal contents. The
-# projection and digest are the backup manifest's, so a live digest also compares with
-# a backup (#225). Each query runs while the daemon and the viewer are stopped.
+# ...] in $RECORD/<name>.json. Counts cannot see a record updated in place, as
+# extracting an archived source updates its row, so a copy is accepted only on equal
+# contents. The projection and digest are the backup manifest's, so a live digest also
+# compares with a backup (#225). Each query runs while the daemon and the viewer are stopped.
 CONTENTS_AQL='FOR d IN @@c SORT d._key RETURN UNSET(d, "_rev")'
 record_contents() {
   local name names
@@ -1089,7 +1088,7 @@ docs/installation-thinkpad.md describes and start them by hand."
   run_to "$RECORD/moving.txt" helper moving-aql "$RECORD/collections.json"
   run_to "$RECORD/moving-dump.txt" helper moving-dump "$backup/dump"
   if ((!DRY_RUN)); then
-    [[ -s $RECORD/moving.txt ]] || refuse "no reading collections to move"
+    [[ -s $RECORD/moving.txt ]] || refuse "no reading or workspace collections to move"
     cmp "$RECORD/moving.txt" "$RECORD/moving-dump.txt" ||
       refuse "the database and the dump disagree on what moves; take the backup again"
   fi
@@ -1138,8 +1137,9 @@ docs/installation-thinkpad.md describes and start them by hand."
     if [[ -n $present ]]; then
       # An earlier run restored the collections. Accept them only when identical; a
       # failed graph restore after them is resumed, anything else is the operator's.
-      local differ="$DB holds reading collections that differ from $SOURCE_DB; drop them,"
-      differ+=" and any reading graph definitions in its _graphs, by hand, then re-run"
+      local differ="$DB holds reading or workspace collections that differ from"
+      differ+=" $SOURCE_DB; drop them, and any reading graph definitions in its _graphs,"
+      differ+=" by hand, then re-run"
       record_counts "$SOURCE_DB" counts-before
       record_counts "$DB" counts-after
       same counts-before counts-after || refuse "$differ"
@@ -1154,7 +1154,7 @@ docs/installation-thinkpad.md describes and start them by hand."
       elif [[ $graphs_count != "[0]" ]]; then
         refuse "$DB holds graph definitions that differ from $SOURCE_DB; inspect by hand"
       fi
-      say "$DB already holds an identical copy of the reading collections"
+      say "$DB already holds an identical copy of the reading and workspace collections"
     elif [[ $graphs_count != "[0]" ]]; then
       refuse "$DB already holds graph definitions"
     fi

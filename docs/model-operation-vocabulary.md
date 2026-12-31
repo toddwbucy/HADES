@@ -45,11 +45,15 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 | `codebase_symbols` and the four code edge collections | `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
 | `hades_schema` | `graph_list` and `orient` show derived parts, raw documents by key only | PARTIAL |
 | Authored graphs `NAME_nodes`, `NAME_edges`, and reading-workspace graphs | `graph_list`, `graph_neighbors`, `graph_traverse`, `db_get` | ROUTE |
+| `home_folders`, `home_files`, `home_contains_edges` (g13 step 1, only in the database of a client with its own account) | `home_list`, `db_get`, `db_lookup` (not on `home_contains_edges`), `graph_neighbors`, `graph_traverse` | ROUTE |
+| `home_choices` (g13 step 2, the same databases) | `home_choose` with no change, `db_lookup` on `node` | ROUTE |
+| `home_reading_edges` (g13 step 3, the same databases) | `graph_neighbors` and `graph_traverse` on the graph `home_map`, `db_get` by the file's key | ROUTE |
+| The kept copies of chosen files (g13 step 2, files and not rows) | `db_figure` for a stored picture | PARTIAL |
 | Graphable `NAME_imports` | `db_get` or `db_lookup` by key only | PARTIAL |
 | `hades_ingest_jobs` | `ingest_status` by job id (no list of jobs) | ROUTE |
-| `hades_reading_sessions`, `hades_reading_events`, `hades_reading_exchanges` | `reading_context`, `reading_exchange_context` | ROUTE |
-| `hades_reading_sources` | `reading_context` lists metadata, content only through `db_get` | PARTIAL |
-| `hades_reading_conversations` | `db_get` by key only | PARTIAL |
+| `hades_reading_sessions`, `hades_reading_events` | `reading_context`, on the database `db` names or the credential's own default, never the endpoint's by omission | ROUTE |
+| `hades_reading_sources` | `reading_context` lists metadata (same database rule), content only through `db_get` | PARTIAL |
+| `hades_reading_conversations`, `hades_reading_exchanges` (rows of the reading chat removed in g9 step 2: kept where a database has them, and nothing writes them) | `db_get` by key only | PARTIAL |
 | `persephone_tasks` | `task_list`, `task_show` | ROUTE |
 | `persephone_logs`, `persephone_handoffs`, `persephone_edges` | `db_get` by key only (TaskLog and TaskHandoffShow are agent-tier commands with no MCP tool) | PARTIAL |
 | `smell_specs` | `smell_report` returns the name only | PARTIAL |
@@ -59,6 +63,7 @@ Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveye
 | `hades_ws_events` | `workspace_history` | ROUTE |
 | `hades_ws_proposals` | `db_get` by key only (the collection is made with the other three, and nothing writes a row to it yet) | PARTIAL |
 | `hades_workspace`, `hades_setup` | `db_get` by key only | PARTIAL |
+| `hades_user_mark` | `db_get` by key only | PARTIAL |
 | Batch and ingest checkpoint files | none: files on the host, not database rows | NO ROUTE |
 | graph-embed checkpoints and model files | none: files on the host (GraphEmbedEmbed and GraphEmbedNeighbors have no MCP tool) | NO ROUTE |
 
@@ -79,21 +84,23 @@ Every daemon command is classified into exactly one tier:
 
 | Tier | Who | What | Count |
 |------|-----|------|-------|
-| **Agent** | Model/AI agents | Bounded reads, task management, semantic search, graph traversal, code quality | 43 |
+| **Agent** | Model/AI agents | Bounded reads, task management, semantic search, graph traversal, code quality, the home map | 43 |
 | **Workspace** | A client with its own database account, and an agent of one | Writes that land only in the four workspace collections | 1 |
 | **Commit** | A client with its own database account | Erasing a workspace | 1 |
-| **Provisioning** | A `tier: provision` client | Creating a database, seeding its schema, ingest, authored graph writes, reading proposals | 7 |
-| **Admin** | Human operators | Raw AQL, schema mutation, unbounded writes, destructive operations | 19 |
+| **Provisioning** | A `tier: provision` client | Creating a database, seeding its schema, ingest, authored graph writes, reading proposals, writing the home map, choosing, sending and reading its files, and forgetting what was read | 12 |
+| **Admin** | Human operators | Raw AQL, schema mutation, unbounded writes, destructive operations | 18 |
 | **Internal** | Admin sessions on the daemon socket | System diagnostics, health checks — not part of model vocabulary | 6 |
 
-The counts are the code's, 77 commands in all (`crates/hades-core/src/command_table.rs`). Sections 3 to 5 describe a part of them. An admin session on the daemon socket holds all six tiers.
+The Provisioning commands are `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `reading.propose`, `home.apply`, `home.choose`, `home.put`, `home.ingest` and `home.forget`. `home.apply` applies one batch of changes to the home map, `home.choose` changes which of its files are chosen, `home.put` takes the copy of a chosen file, `home.ingest` starts a read of the chosen files, and `home.forget` removes what was read from files that are gone or not chosen. Only a client with its own database account reaches these five. `ingest.start` is refused to such a client: it reads by path from folders that all clients share.
+
+The counts are the code's, 81 commands in all (`crates/hades-core/src/command_table.rs`). Sections 3 to 5 describe a part of them. An admin session on the daemon socket holds all six tiers.
 
 **Enforcement**: `DaemonCommand::access_tier()` returns the tier. The daemon rejects a command whose tier the connection does not hold with `ACCESS_DENIED`.
 
-**An agent's credential.** A clients file entry with `agent_of` is an agent of the user it names. It holds the `Agent` and `Workspace` tiers, and it writes nothing outside the workspace collections, whatever the tier of a command (`DaemonCommand::write_scope()`). Of the 37 MCP tools, ten are refused to it:
+**An agent's credential.** A clients file entry with `agent_of` is an agent of the user it names. It holds the `Agent` and `Workspace` tiers, and it writes nothing outside the workspace collections, whatever the tier of a command (`DaemonCommand::write_scope()`). Of the 42 MCP tools, fifteen are refused to it:
 
 - `workspace_delete`, which is `Commit` tier.
-- `create_database`, `db_schema_init`, `kg_create`, `kg_add_node`, `kg_add_edge`, `ingest_start` and `reading_propose`, which are `Provisioning` tier.
+- `create_database`, `db_schema_init`, `kg_create`, `kg_add_node`, `kg_add_edge`, `ingest_start`, `reading_propose`, `home_apply`, `home_choose`, `home_put`, `home_ingest` and `home_forget`, which are `Provisioning` tier. That holds for a dry run of the last two as well.
 - `task_create` and `task_update`, which are `Agent` tier and write the task board.
 
 ---
@@ -111,7 +118,7 @@ The counts are the code's, 77 commands in all (`crates/hades-core/src/command_ta
 
 | Command | Parameters | Returns | Purpose |
 |---------|-----------|---------|---------|
-| `db.query` | `text`, `limit?`, `collection?`, `hybrid?`, `figure_limit?` | Ranked document list with scores, plus a text-only `figures` list | Primary search: vector similarity, with a hybrid of vector and keyword term frequency by default where the database supports it (`hybrid: false` for plain) |
+| `db.query` | `text`, `limit?`, `collection?`, `hybrid?`, `figure_limit?`, `ranking?` | Ranked document list with scores, plus a text-only `figures` list. `ranking` and `ranking_reason` name how the vectors were ranked, and `figures_ranking` and `figures_ranking_reason` say the same of the figures | Primary search: vector similarity, with a hybrid of vector and keyword term frequency by default where the database supports it (`hybrid: false` for plain). Vectors are ranked through a vector index where the database has one, and by exact scan otherwise. An index answer is approximate and can miss a row that the scan returns. `ranking: "exact"` reads every stored vector: slower, and refused above 100,000 vectors |
 | `embed.text` | `text` | Embedding vector, model name, dimension | Generate embedding for downstream use |
 
 ### 3.3 Document Retrieval
@@ -194,6 +201,12 @@ A workspace is scratch space in a database, and nothing in one is in the graph (
 - No tool brings a removed entry back.
 - A delete that passes 33554432 bytes of changes, the size of one transaction, is refused and erases nothing.
 
+### 3.9 Home Map
+
+| Command | Parameters | Returns | Purpose |
+|---------|-----------|---------|---------|
+| `home.list` | `folder?`, `path?`, `below?`, `kind?`, `name?`, `ext?`, `state?`, `date_field?`, `from?`, `to?`, `paths?`, `chosen?`, `limit?`, `cursor?` | One page of map rows with their paths, the map revision and the next cursor | Read the stored map of the home folder. Held only for a client with its own database account |
+
 ---
 
 ## 4. Admin Operations (Human-Only)
@@ -208,7 +221,7 @@ These operations are **never** available to model agents:
 | `db.delete` | Document deletion | Data loss |
 | `db.purge` | Cascading deletion across collections | Broad data loss |
 | `db.create_collection` | Schema mutation | Can create arbitrary collections |
-| `db.create_index` | Index creation | Performance impact, schema change |
+| `db.create_index` | Builds, rebuilds or drops vector indexes by the size rule | Performance impact, schema change. While a new index trains, searches of that collection use the scan |
 | `db.graph.create` | Graph lifecycle | Structural schema change |
 | `db.graph.drop` | Graph deletion | Destructive, potentially drops collections |
 
@@ -319,7 +332,7 @@ All other names use standard vocabulary that models handle well:
 - **Convenience method**: `DaemonCommand::is_agent_safe()` — returns `true` for `Agent` tier
 - **Wire protocol**: `DaemonCommand` uses `#[serde(tag = "command", content = "params")]`
 - **Param validation**: All param structs use `#[serde(deny_unknown_fields)]`
-- **Limit enforcement**: `MAX_LIMIT = 1000` enforced on the paginated operations, except the workspace reads, which have limits of their own: a `state` or `history` page holds at most 500 rows, and `list` returns at most 100
+- **Limit enforcement**: `MAX_LIMIT = 1000` enforced on the paginated operations, except the workspace reads, which have limits of their own: a `state` or `history` page holds at most 500 rows, and `list` returns at most 100. `home.list` has `home::LIST_MAX_LIMIT = 2000`
 
 ### Explicit degraded enrichment (#179, #185)
 
@@ -369,6 +382,25 @@ Every failure still emits a WARN, which a direct CLI caller can capture from
 stderr. Daemon jobs capture only a bounded stderr tail, and successful job
 records do not store that tail. The bounded-summary contract does not promise
 a complete diagnostic archive for daemon/MCP jobs.
+
+### Vector index reports of a directory ingest (s32)
+
+The result of a directory ingest holds `vector_index`: one report per vector
+collection, each with `collection`, `vectors`, `outcome`, `reason`, `index`,
+`n_lists` and `duration_ms`. `ingest_status` / `ingest.status` return it at
+`result.data.vector_index`. The outcomes are `skipped`, `none`, `built`, `rebuilt`,
+`kept`, `dropped`, `pending` and `failed`.
+
+The index is built after the files are stored, and does not change the ingest's
+`success` or `outcome`. A collection without an index is searched by exact scan.
+The build adds to the time the job runs: in the worst case about 330 seconds for
+each vector collection.
+
+A job that is stopped during this step is recorded as `failed` with no result,
+although its rows are stored. On a database that is not managed, a new ingest of the
+same directory skips the unchanged files and applies the index rule. On a managed one a
+file that is already stored fails with `source already exists` unless the call sets
+`force`, which ingests it again, and no index is built.
 
 ### Consistent Git provenance for ingestion (#186)
 

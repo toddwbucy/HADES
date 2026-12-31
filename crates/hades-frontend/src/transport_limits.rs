@@ -1,11 +1,25 @@
 //! Viewer connection admission retained through response writes.
-//! Kept local to preserve the frontend CLI-contract-only crate boundary.
+//! Kept local, because this crate depends on no other HADES crate.
 use std::sync::{Arc, LazyLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(super) const MAX_CONNECTIONS: usize = 16;
 static CONNECTIONS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONNECTIONS)));
+
+// The pool is one for the process, so a test that fills it and a test that opens
+// real connections must not overlap.
+#[cfg(test)]
+pub(super) static ADMISSION_FIXTURE: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Returns once every admitted connection has given its slot back.
+#[cfg(test)]
+pub(super) async fn all_connections_closed() {
+    while CONNECTIONS.available_permits() != MAX_CONNECTIONS {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
 
 /// Keep the permit for the connection's entire lifetime, including response I/O.
 pub(super) fn try_connection() -> Option<OwnedSemaphorePermit> {
@@ -136,6 +150,7 @@ mod tests {
 
     #[test]
     fn configured_connection_cap_refuses_then_readmits() {
+        let _admission = ADMISSION_FIXTURE.blocking_lock();
         let mut permits: Vec<_> = (0..MAX_CONNECTIONS)
             .map(|_| try_connection().expect("connection slot"))
             .collect();

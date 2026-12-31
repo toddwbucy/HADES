@@ -1,10 +1,64 @@
-# Bounded exact retrieval
+# Bounded retrieval
 
-`db.query` ranks stored vectors with a streaming exact top-K heap. It retains
-keys/scores for at most the requested K and hydrates only those results. Equal
-scores use stable chunk/parent-key ordering. Index search is measured separately
-in [the benchmark](benchmarks/retrieval.md); the handler does not silently switch
-to approximate ranking when an index appears.
+`db.query` ranks stored vectors through the collection's vector index where one
+is ready, and by an exact scan of every stored vector otherwise (s32). The index
+only picks candidates. On both paths HADES scores the rows itself with one
+streaming top-K heap, which retains keys/scores for at most the requested K and
+hydrates only those results. Equal scores use stable chunk/parent-key ordering.
+Every response names the path that ran in `ranking` (`index` or `exact`), and why
+in `ranking_reason`. The two engines are measured in
+[the benchmark](benchmarks/retrieval.md).
+
+## Which path a search takes
+
+The first row that applies decides:
+
+| What the search finds | Path | `ranking_reason` |
+|---|---|---|
+| The database has a stored embedding profile (a managed database) | scan | `managed_database` |
+| The request says `ranking: "exact"` (`hades db query --exact`) | scan | `requested` |
+| No vector index on the field `embedding` | scan | `no_index` |
+| A vector index on that field that HADES did not name, or whose metric is not cosine, whose dimension is not the query's, or whose listing has no list count. One such index is enough, also beside a good one | scan | `index_mismatch` |
+| The server lists a vector index on that field in a state other than `ready`, or refuses the index query with error 1555 (not trained) | scan | `index_not_ready` |
+| The index list cannot be read, or the server answers the index query with any other error | scan | `index_failed` |
+| The index returns fewer rows than the limit, or than the rows it was trained on when that is less | scan | `index_short` |
+| None of the above | index | `index_ready` |
+
+On an unmanaged database the index list is read on every search that did not ask for
+`exact`. A managed database is searched without a look at it. An index of another kind
+on the collection, such as an `inverted` one, does not matter. The figure vectors have their own collection and their own index, so a search ranks
+them separately and reports `figures_ranking` and `figures_ranking_reason`.
+
+A fallback scan starts afresh: nothing the index returned is carried over. A search
+that found a vector index and did not use it is logged at `warn`, unless the request
+asked for `exact`. An index list that cannot be read is logged the same way. An index
+query falls back only on an error answer from the server. A lost connection, an index
+query that times out, or a returned row that fails its check, fails the search (for the figures,
+`figures_state` is `failed` and the passages stay). When the fallback scan itself fails,
+the error text names why the index was not used, for example
+`; the vector index was not used (index_mismatch)`.
+
+**The index is approximate.** HADES asks it for `limit + 16` rows from a share of the
+index's lists: `vector_index.probe_percent` of them (40 by default), or more when
+a large limit on a small collection needs more lists to fill it. A true top row in
+a list that was not probed is missed. `ranking: "exact"` misses none, up to the
+scan's limits of 100,000 vectors and 60 seconds. No request value forces the index.
+
+**Known gap: searches scan while a new index trains.** On ArangoDB 3.12.11 a new
+vector index is in the index list from the start of its build. While an index is
+rebuilt the collection therefore shows two. Searches scan with `index_not_ready` until
+the new one is ready. Over 100,000 vectors they are refused for that time (for the
+figure vectors, `figures_state` is `failed` and the passages are still returned).
+A scan that does not end in 60 seconds fails too, so search can stop below 100,000
+vectors. The size where that starts is not measured.
+
+**Two ready indexes do not stop search.** A rebuild that ends as `pending` leaves both
+indexes until the next tree ingest or `hades db create-index` drops the old one. When
+the new one is ready, searches use the index again. ArangoDB picks which of the two
+answers. The query probes at least as many lists as the rule gives for either one.
+
+What builds an index, and when, is in
+[the deployment notes](../deploy/systemd/README.md#vector-index).
 
 ## Resource controls
 
@@ -14,6 +68,7 @@ to approximate ranking when an index appears.
 | Results requested | 1–1,000 |
 | Query vector width | 1–8,192 |
 | Exact scan work | 100,000 returned embedding rows |
+| Index candidates | `limit + 16` rows |
 | Vector/structural cursor page | 4 rows, at most 256 KiB HTTP body |
 | Detail cursor page | 1 row, at most 1 MiB + 64 KiB cursor envelope |
 | Single-query embedding response | 256 KiB HTTP body |
@@ -96,9 +151,16 @@ cannot execute after process termination. Errors return no partial result list.
 
 ## Existing corpora and rollout
 
-Search now rejects missing/mismatched stored `model` or `dimension`, malformed
-vector values, and zero vectors. Previously some malformed rows were silently
-skipped or compared without provenance checks. Do not repair metadata by guessing
+Search rejects a stored row with a missing/mismatched `model` or `dimension`,
+malformed vector values, or a zero vector. One such row among the passage vectors
+fails the whole search, on either path, with an error that says what is wrong but not
+which row. Among the figure vectors it gives `figures_state` `failed`, and the
+passages are still returned. What differs is which rows are looked at. The scan checks
+every row on every search. The index path checks the rows the index returned
+(s32), so a bad row that is never a candidate does not fail the search. A build
+reads the `model` and `dimension` of every row, and builds nothing over a
+collection that holds more than one pair (`mixed_rows`). It does not check the
+vector values. Do not repair metadata by guessing
 or relabeling a vector: rebuild the affected corpus using the intended model and
 profile, then verify representative query results in an isolated database.
 

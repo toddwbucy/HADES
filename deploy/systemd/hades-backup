@@ -1,0 +1,2586 @@
+#!/usr/bin/env python3
+"""Back up every ArangoDB database with ArangoDB's own dump tool, write a plain
+JSON Lines export from each backup, delete old backups, and tell when one is
+missing (s33).
+
+A systemd timer runs `run`, `check` and `alert`. A person runs the rest, and two
+of them, `init-account` and `restore`, with the password of ArangoDB's root user.
+All of it runs as root, so these rules hold everywhere below:
+
+- The password lives in memory and in the environment of the one tool that needs
+  it. It is never an argument, and redact() stands in front of every value that
+  is logged, printed or written as JSON. JSON keys are not masked, on purpose:
+  a masked name would point at nothing. Nor is the data in an export.
+- A folder without a .partial ending is a complete, readable backup. Everything
+  is written and synced under a .partial name first and renamed last.
+- An export is built beside its place and renamed in when it is complete.
+- The folder that was checked is the folder that is changed. open_checked()
+  looks at every folder from / down, and each create, rename and removal then
+  goes through the open descriptor, never by a path and never through a link.
+- A copy that no comparison has passed is no database to back up. restore marks
+  its target in the backup folder before it makes it, and takes the mark away
+  after a clean comparison. run backs up no name with a mark, and says so.
+- The newest good backup of every database stays, also when the database is gone.
+  Then its export stays too, until a person removes both. Only names are compared:
+  a new database under the old name counts as the old one.
+- Only init-account and restore change anything on the server. init-account sets
+  one account's password and grants. restore writes into a database that it made
+  in the same call, and into no other.
+- Nothing here drops a database, and nothing sends an HTTP DELETE (#118).
+
+stdout carries one JSON envelope, stderr the log.
+Exit codes: 0 done, 1 the work failed, 2 refused to start.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+import fcntl
+import gzip
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+import shlex
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+from typing import Callable, Iterator, Mapping
+from urllib.parse import quote, unquote
+import zlib
+
+PARTIAL = ".partial"
+TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+RUN_FORMAT = "%Y%m%dT%H%M%SZ"
+RUN_NAME = re.compile(r"[0-9]{8}T[0-9]{6}Z")
+PASSWORD_VARIABLE = "HADES_BACKUP_TOOL_PASSWORD"
+# ArangoDB's number for "document inserted or updated" where a dump line is a
+# marker that wraps the document. The documentation shows no example line, so
+# both forms are read and anything else is an error.
+INSERT_MARKER = 2300
+# What status.json says from a run's start to its end (s33). The alert reads it.
+NOT_FINISHED = "the run did not finish"
+# The files of a run folder. Everything else in it is a backup or a stranger's.
+RUN_FILES = {"run.json", ".run.json.tmp"}
+# One file for each restore whose copy has not passed its comparison, under the
+# name of the copy (s33). A run does not back such a copy up.
+MARKS = "unfinished-restores"
+# A short password could be a piece of an ordinary word, and redact() would then
+# damage a manifest and show the password by what is missing (s33).
+SHORTEST_PASSWORD = 16
+# The mark on the account that init-account makes. Only one with it is reset (s33).
+MADE_BY = "hades-backup"
+# How a refusal speaks of that file. What was typed there is never shown (s33).
+ROOT_PASSWORD_FILE = "the file named with --root-password-file"
+NOTIFY_SECONDS = 60
+# How long an alert waits for the status file, on a disk that may be what failed.
+STATUS_SECONDS = 10
+# How long a run waits for a server that does not answer, and how often it asks.
+ANSWER_SECONDS = 60
+ANSWER_EVERY_SECONDS = 3
+# The files of a plain export besides its .jsonl files. The last is what
+# private_file() leaves behind when it is killed.
+EXPORT_FILES = {"manifest.json", "graphs.json", "README.txt", ".manifest.json.tmp"}
+README_HEAD = """This folder is a plain export of one HADES database.
+It needs no database software to read.
+
+Each .jsonl file is one collection. Each line is one JSON document.
+_key is the name of a document inside its collection.
+_id is the collection name, a slash, and the _key.
+In an edge file, _from and _to hold the _id of the two documents the edge joins.
+graphs.json lists the named graphs: which edge files join which document files.
+manifest.json lists every file with its document count and its SHA-256.
+
+"""
+README_NO_VECTORS = """Vectors (embeddings) are left out. They are rebuilt by ingesting the sources again.
+manifest.json names each field that was left out, and how many times.
+"""
+README_VECTORS = "Vectors (embeddings) are included.\n"
+
+
+class Refused(Exception):
+    """The run must not start. main() turns it into exit code 2."""
+
+
+class DumpError(Exception):
+    """One database's dump failed or cannot be trusted. The others go on."""
+
+
+class ExportError(Exception):
+    """One database's plain export failed. Its backup still stands."""
+
+
+class ChangeError(Exception):
+    """A change on the server failed. The text says what is left there (s33)."""
+
+
+class FolderError(Exception):
+    """A folder is not one to work in. The text starts with its bare name."""
+
+
+# --- output -----------------------------------------------------------------
+
+# Every password this process has seen, so that no caller has to remember to
+# pass one to redact().
+_passwords: set[str] = set()
+
+
+def redact(text: str) -> str:
+    # Longest first, or a password that contains another would leave its tail.
+    for password in sorted(_passwords, key=len, reverse=True):
+        text = text.replace(password, "***")
+    return text
+
+
+def mask(value):
+    """redact() for every string value in a JSON value. Keys are left alone."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, dict):
+        return {key: mask(inner) for key, inner in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [mask(inner) for inner in value]
+    return value
+
+
+def log(text: str) -> None:
+    # A closed terminal takes no text. That must not stop the clearing up, or the
+    # envelope on stdout, which may go to a file (s33).
+    try:
+        print(redact(text), file=sys.stderr, flush=True)
+    except OSError:
+        # What is still in the buffer would fail again at the exit, and Python
+        # would then change the exit code.
+        with open(os.devnull, "wb") as nowhere:
+            os.dup2(nowhere.fileno(), sys.stderr.fileno())
+
+
+def describe(error: BaseException) -> str:
+    """An error as one safe line. Never a traceback: it could show a value."""
+    if isinstance(error, (Refused, DumpError, ExportError, ChangeError, FolderError)):
+        return redact(str(error))
+    if isinstance(error, KeyboardInterrupt):
+        return "stopped before it finished"
+    return redact(f"{type(error).__name__}: {error}")
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def stamp(moment: datetime) -> str:
+    return moment.strftime(TIME_FORMAT)
+
+
+def envelope(command: str, success: bool, data: dict) -> None:
+    print(json.dumps({"success": success, "command": command, "data": mask(data),
+                      "timestamp": stamp(now())}), flush=True)
+
+
+# --- settings ---------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Config:
+    dir: Path
+    socket: Path
+    user: str
+    password_file: Path
+    keep_daily: int
+    keep_weekly: int
+    keep_gone_days: int
+    max_age_hours: int
+    min_free_gib: int
+    require_mount: bool
+    export_vectors: bool
+    notify: str | None
+    dump_timeout_min: int
+    # Only the alert goes on after one of these two (s33): why the settings file
+    # was refused, and that `dir` is therefore, or for its own fault, a mere default.
+    refused: str | None = None
+    dir_refused: bool = False
+
+
+def read_settings_file(path: Path, wrong: Callable[[str], None]) -> dict[str, str]:
+    """KEY=value lines, as a systemd EnvironmentFile. A missing file is fine.
+
+    HADES_BACKUP_NOTIFY in it is a command that runs as root, so a file that
+    somebody else could have written is refused, whatever `wrong` does (s33).
+    """
+    try:
+        # Checked on the open file, as the password file is.
+        with open(os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise Refused(f"the settings file {path} is not a file")
+            if info.st_uid not in (0, os.geteuid()):
+                raise Refused(f"the settings file {path} is not owned by root or by the user running this script")
+            if info.st_mode & 0o022:
+                raise Refused(f"the settings file {path} can be written by others")
+            lines = handle.read().decode("utf-8").splitlines()
+    except FileNotFoundError:
+        return {}
+    except IsADirectoryError:
+        raise Refused(f"the settings file {path} is not a file") from None
+    except (OSError, UnicodeDecodeError):
+        raise Refused(f"the settings file {path} cannot be read") from None
+    settings = {}
+    for number, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        key, equals, value = line.partition("=")
+        if not equals:
+            # The line is not shown: it may be a secret pasted in the wrong file.
+            wrong(f"line {number} of {path} is not KEY=value")
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        settings[key.strip()] = value
+    return settings
+
+
+def load_config(environ: Mapping[str, str], lenient: bool = False) -> Config:
+    """The settings, checked. A wrong one is a refusal.
+
+    lenient is for the alert alone: a wrong setting is logged and its default
+    used. The run refuses that same setting, and the alert has to tell of it (s33).
+    A settings file that is refused whole is left out, and `refused` says why.
+    """
+    refused = None
+
+    def wrong(problem: str) -> None:
+        if not lenient:
+            raise Refused(problem)
+        log(f"ignored: {problem}")
+
+    path = Path(environ.get("HADES_BACKUP_CONF", "/etc/hades/backup.conf"))
+    try:
+        settings = {**read_settings_file(path, wrong), **environ}
+    except Refused as error:
+        if not lenient:
+            raise
+        settings, refused = dict(environ), str(error)
+
+    def text(name: str, default: str) -> str:
+        return settings.get("HADES_BACKUP_" + name, default)
+
+    def for_tools(name: str, default: str) -> str:
+        # The ArangoDB tools expand @NAME@ in the value of every option (s33).
+        value = text(name, default)
+        if "@" in value:
+            wrong(f"HADES_BACKUP_{name} holds an @, which the ArangoDB tools read as a placeholder")
+            return default
+        return value
+
+    def absolute(name: str, default: str, value: str) -> Path:
+        # An empty or relative path would mean "wherever root happens to stand".
+        if not value.startswith("/"):
+            wrong(f"HADES_BACKUP_{name} must be an absolute path")
+            return Path(default)
+        return Path(value)
+
+    def path_for_tools(name: str, default: str) -> Path:
+        return absolute(name, default, for_tools(name, default))
+
+    def number(name: str, default: int, least: int = 0) -> int:
+        value = text(name, str(default))
+        if not re.fullmatch(r"[0-9]{1,9}", value) or int(value) < least:
+            wrong(f"HADES_BACKUP_{name} must be a whole number of at least {least}")
+            return default
+        return int(value)
+
+    def switch(name: str, default: str) -> bool:
+        value = text(name, default)
+        if value not in ("0", "1"):
+            wrong(f"HADES_BACKUP_{name} must be 0 or 1")
+            return default == "1"
+        return value == "1"
+
+    user = for_tools("USER", "hades_backup")
+    if not user or ":" in user:
+        wrong("HADES_BACKUP_USER must be an account name")
+    password_file = "/etc/hades/backup-password"
+    folder = path_for_tools("DIR", "/var/backups/hades")
+    return Config(
+        dir=folder,
+        socket=path_for_tools("SOCKET", "/run/arangodb3/arangodb.sock"),
+        user=user,
+        password_file=absolute("PASSWORD_FILE", password_file, text("PASSWORD_FILE", password_file)),
+        keep_daily=number("KEEP_DAILY", 7),
+        keep_weekly=number("KEEP_WEEKLY", 4),
+        keep_gone_days=number("KEEP_GONE_DAYS", 30),
+        max_age_hours=number("MAX_AGE_HOURS", 36),
+        min_free_gib=number("MIN_FREE_GIB", 10),
+        require_mount=switch("REQUIRE_MOUNT", "1"),
+        export_vectors=switch("EXPORT_VECTORS", "0"),
+        notify=text("NOTIFY", "") or None,
+        dump_timeout_min=number("DUMP_TIMEOUT_MIN", 120, least=1),
+        refused=refused,
+        # A wrong value is never the path that came back for it.
+        dir_refused=refused is not None or folder != Path(text("DIR", str(folder))),
+    )
+
+
+def check_password(password: str, source: str) -> None:
+    """Refuse what the ArangoDB tools would misread, without showing any of it."""
+    if not password:
+        raise Refused(f"{source} is empty")
+    # The tools replace @NAME@ in a setting's value with the variable NAME.
+    if "@" in password:
+        raise Refused(f"the password in {source} holds an @, which the ArangoDB tools read as a placeholder")
+    if any(c.isspace() or ord(c) < 32 or 127 <= ord(c) < 160 for c in password):
+        raise Refused(f"the password in {source} holds a space or a control character")
+
+
+def read_password(path: Path, shortest: int = 0, about: str | None = None) -> str:
+    """The password in a private file. `shortest` is for the backup account's (s33).
+
+    A refusal names the path, or says `about` in its place. Of an error of the
+    system only its strerror is passed on: its text holds the path.
+    """
+    source = about or f"the password file {path}"
+    try:
+        # Owner and mode are read from the open file, so it cannot be swapped
+        # between the check and the read. O_NONBLOCK: a FIFO must not hang a run.
+        with open(os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise Refused(f"{source} is not a file")
+            if info.st_uid != os.geteuid():
+                raise Refused(f"{source} is not owned by the user running this script")
+            if info.st_mode & 0o077:
+                raise Refused(f"{source} is open to others; its mode must be 0600")
+            raw = handle.read()
+    except OSError as error:
+        raise Refused(f"{source} cannot be read: {error.strerror}") from None
+    try:
+        password = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        # The decoder's own message quotes a byte of the password.
+        raise Refused(f"{source} is not UTF-8 text") from None
+    if password.endswith("\n"):
+        password = password[:-1]
+    check_password(password, source)
+    # Before redact() knows it: masked in this text, a short one could be guessed.
+    if len(password) < shortest:
+        raise Refused(f"the password in {source} is shorter than {shortest} characters")
+    _passwords.add(password)
+    return password
+
+
+def root_password(args: argparse.Namespace, environ: Mapping[str, str]) -> str:
+    """ArangoDB's root password, from the environment or else from a private file.
+
+    There is no flag for the password itself: every user of the host can read a
+    command line (s33). It has no length rule, because it is not ours to make.
+    """
+    name = "ARANGO_ROOT_PASSWORD"
+    password = environ.get(name)
+    if not password:
+        if args.root_password_file is None:
+            raise Refused(f"no root password: set {name} or name --root-password-file")
+        # A person may type the password itself where the name belongs (s33).
+        return read_password(Path(args.root_password_file), about=ROOT_PASSWORD_FILE)
+    check_password(password, name)
+    try:
+        password.encode("utf-8")
+    except UnicodeEncodeError:
+        # As in read_password(): the error's own message quotes a part of it.
+        raise Refused(f"the password in {name} is not UTF-8 text") from None
+    _passwords.add(password)
+    return password
+
+
+# --- ArangoDB ---------------------------------------------------------------
+
+class _UnixConnection(http.client.HTTPConnection):
+    def __init__(self, path: Path):
+        super().__init__("localhost", timeout=60)
+        self._path = path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(str(self._path))
+
+
+class Arango:
+    """HTTP on ArangoDB's own socket, not the proxies: they refuse this work."""
+
+    def __init__(self, socket: Path, user: str, password: str):
+        self.socket = socket
+        self.user = user
+        token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+        self._headers = {"Authorization": "Basic " + token, "Content-Type": "application/json"}
+
+    def request(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+        """Status and JSON body. A body that is not a JSON object comes back as {}."""
+        payload = None if body is None else json.dumps(body).encode("utf-8")
+        with contextlib.closing(_UnixConnection(self.socket)) as connection:
+            connection.request(method, path, payload, self._headers)
+            response = connection.getresponse()
+            raw = response.read()
+        try:
+            answer = json.loads(raw)
+        except ValueError:
+            answer = {}
+        return response.status, answer if isinstance(answer, dict) else {}
+
+
+def ask(arango: Arango, path: str) -> dict:
+    """A GET the run cannot start without: anything but 200 is a refusal."""
+    try:
+        status, answer = arango.request("GET", path)
+    except (OSError, http.client.HTTPException):
+        raise Refused(f"ArangoDB did not answer on {arango.socket}") from None
+    if status == 401:
+        raise Refused(f"ArangoDB refused the login for {arango.user}")
+    if status != 200:
+        raise Refused(f"ArangoDB answered {status} to GET {path} for {arango.user}")
+    return answer
+
+
+def wait_for_server(arango: Arango) -> None:
+    """Give a server that is starting a minute to answer. The next ask() says how it went.
+
+    The run that makes up for a missed night starts right after a boot, and
+    systemd may call ArangoDB started before it serves (s33). While it starts it
+    may also answer 503. Any other answer, a refused login too, is not waited for.
+    """
+    deadline = time.monotonic() + ANSWER_SECONDS
+    told = False
+    while True:
+        try:
+            status, _ = arango.request("GET", "/_api/version")
+        except (OSError, http.client.HTTPException):
+            status = 503
+        if status != 503 or time.monotonic() >= deadline:
+            return
+        if not told:
+            log(f"ArangoDB does not answer yet; waiting for it, {ANSWER_SECONDS} seconds at most")
+            told = True
+        time.sleep(ANSWER_EVERY_SECONDS)
+
+
+def list_databases(arango: Arango) -> list[str]:
+    names = ask(arango, "/_api/database").get("result")
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise Refused("ArangoDB sent no list of databases")
+    # _system holds accounts and grants. Restoring it would replace them all.
+    return sorted(name for name in names if name != "_system")
+
+
+def list_accounts(root: Arango) -> list[str]:
+    """Every account on the server. Only the root user may ask."""
+    found = ask(root, "/_api/user").get("result")
+    try:
+        names = [entry["user"] for entry in found]
+    except (TypeError, KeyError):
+        names = []
+    # The one that asks is always there. A list without it is no list, and a
+    # restore would take an empty one for "closed to everybody" (s33).
+    if root.user not in names:
+        raise Refused("ArangoDB sent no list of accounts")
+    return sorted(names)
+
+
+def change(root: Arango, method: str, path: str, body: dict, expected: tuple[int, ...]) -> int:
+    """One write on the server. Any status that is not expected is a ChangeError."""
+    status, _ = root.request(method, path, body)
+    if status not in expected:
+        raise ChangeError(f"ArangoDB answered {status} to {method} {path}")
+    return status
+
+
+def path_segment(kind: str, name: str) -> str:
+    """A name as one segment of a request path, or one value in its query. Else Refused.
+
+    The one place where that is made, also for a name that was checked before:
+    a rule without exceptions leaves none to remember. It is the rule of
+    crates/hades-core/src/db/segment.rs (s37), which this script cannot call.
+    Root sends these requests, and a `..` or a `/` could make one act on another
+    account or database than the one it names (s33). quote() does not help: it
+    keeps `.` and `..`, and a server or proxy may decode %2F before it splits.
+    """
+    if not name:
+        reason = "it is empty"
+    elif name in (".", ".."):
+        reason = "it is a relative path segment"
+    elif "/" in name:
+        reason = "it holds '/'"
+    elif any(ord(c) < 32 or ord(c) == 127 for c in name):
+        reason = "it holds a control character"
+    else:
+        try:
+            return quote(name, safe="")
+        except UnicodeEncodeError:
+            reason = "it is not UTF-8 text"
+    # !r: a control character must not write into a terminal or a log.
+    raise Refused(f"the {kind} name {name!r} cannot be used in a request: {reason}")
+
+
+def account_path(account: str) -> str:
+    return f"/_api/user/{path_segment('account', account)}"
+
+
+def grant_path(account: str, database: str) -> str:
+    """`database` may be *, the wildcard. In the path it has to be %2A."""
+    return f"{account_path(account)}/database/{path_segment('database', database)}"
+
+
+def inside(database: str, rest: str) -> str:
+    """The path of a request in one database. A name in `rest` is a path_segment() already."""
+    return f"/_db/{path_segment('database', database)}/_api/{rest}"
+
+
+def set_grant(root: Arango, account: str, database: str, grant: str) -> None:
+    change(root, "PUT", grant_path(account, database), {"grant": grant}, (200,))
+
+
+# --- tools ------------------------------------------------------------------
+
+def run_child(argv: list[str], env: dict[str, str], timeout_s: int,
+              given: bytes | None = None) -> subprocess.CompletedProcess:
+    """Run a program without a shell. `given` is what it can read on its stdin."""
+    # A session of its own, so that a tool's children stop with it.
+    with subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL if given is None else subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as child:
+        try:
+            stdout, stderr = child.communicate(given, timeout=timeout_s)
+        except BaseException:
+            # Also when this script is stopped: a tool left behind would write
+            # into a folder whose lock is already free.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+            raise
+    return subprocess.CompletedProcess(argv, child.returncode,
+                                       redact(stdout.decode("utf-8", "replace")),
+                                       redact(stderr.decode("utf-8", "replace")))
+
+
+def tool_env() -> dict[str, str]:
+    # Built from nothing: the caller's environment may hold the root password.
+    return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C"}
+
+
+def run_tool(tool: str, args: list[str], cfg: Config, user: str, password: str, database: str,
+             timeout_s: int) -> subprocess.CompletedProcess:
+    """Run one ArangoDB tool on one database. Its output comes back redacted."""
+    # The tools expand @NAME@ in every option. A database named after the
+    # password's variable would send the password where its name belongs.
+    if "@" in database:
+        raise DumpError(f"{tool} was not started for the database: its name holds @, "
+                        "which the ArangoDB tools read as a placeholder")
+    _passwords.add(password)
+    # --configuration none: a config file on the host must not change a backup.
+    argv = [tool, "--configuration", "none",
+            "--server.endpoint", f"unix://{cfg.socket}",
+            "--server.username", user,
+            "--server.password", f"@{PASSWORD_VARIABLE}@",
+            "--server.database", database,
+            "--threads", "2", *args]
+    return run_child(argv, {**tool_env(), PASSWORD_VARIABLE: password}, timeout_s)
+
+
+def run_to_end(tool: str, args: list[str], cfg: Config, user: str, password: str, database: str) -> None:
+    """run_tool() for a dump or a load: a DumpError unless the tool ends well and in time."""
+    try:
+        done = run_tool(tool, args, cfg, user, password, database, timeout_s=cfg.dump_timeout_min * 60)
+    except subprocess.TimeoutExpired as error:
+        raise DumpError(f"{tool} timed out after {error.timeout:g} seconds") from None
+    if done.returncode != 0:
+        said = " ".join((done.stderr.strip() or done.stdout.strip()).split())[-500:]
+        raise DumpError(f"{tool} exited {done.returncode}: {said}")
+
+
+def find_version(text: str) -> str | None:
+    """The first version number in a text. The real tools print more than that."""
+    found = re.search(r"\d+\.\d+(?:\.\d+)*", text)
+    return found.group() if found else None
+
+
+def tool_version(tool: str) -> str:
+    try:
+        done = run_child([tool, "--version"], tool_env(), timeout_s=60)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Refused(f"{tool} cannot be started; is it installed?") from None
+    version = find_version(done.stdout)
+    if done.returncode != 0 or version is None:
+        raise Refused(f"{tool} --version gave no version")
+    return version
+
+
+def server_version(arango: Arango) -> str:
+    version = find_version(str(ask(arango, "/_api/version").get("version")))
+    if version is None:
+        raise Refused("ArangoDB gave no version")
+    return version
+
+
+def check_versions(server: str, tool: str, version: str) -> None:
+    # ArangoDB supports its tools only against a server of the same version.
+    if server.split(".")[:2] != version.split(".")[:2]:
+        raise Refused(f"{tool} is version {version} and the server is version {server}")
+
+
+# --- files ------------------------------------------------------------------
+
+def safe_name(name: str) -> str:
+    """A database or collection name as one file name; unquote() reads it back."""
+    if name in ("", ".", ".."):
+        raise Refused(f"{name!r} cannot be a file name")
+    # quote() keeps dots. Without them a database named x.partial cannot pass
+    # for the unfinished backup of x.
+    return quote(name, safe="").replace(".", "%2E")
+
+
+# Root must not check a folder by its name and then change it by its name: in
+# between, whoever can write a folder above could put a link there (s33). So a
+# folder is opened, the open folder is checked, and the work goes through it.
+OPEN_FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+# A backup folder is two levels deep, and a run folder three.
+MAX_DEPTH = 16
+
+
+def absolute(path: Path) -> Path:
+    """The path from /, by its text alone: no link is looked up (s33)."""
+    # abspath() keeps two slashes at the start, and //a is not equal to /a.
+    return Path("/" + os.path.abspath(path).lstrip("/"))
+
+
+@contextlib.contextmanager
+def open_checked(folder: Path, about: str | None = None, advice: str = "") -> Iterator[tuple[Path, int]]:
+    """Open a folder that nobody but root and this user can swap or write in.
+
+    The caller needs no check done before. Yields the absolute path that was
+    walked, which holds no link, and an open descriptor of that folder, which is
+    closed on the way out. Refused names the first step from / down that is a
+    link, belongs to somebody else, or can be written by group or others;
+    `about` and `advice` go around that text. A missing folder is an OSError.
+
+    Links are refused and not resolved (s33): one that sits in a folder others
+    can write would let them choose where root works, and change it at any time.
+    """
+    path = absolute(folder)
+    # Each step is opened inside the one before it, which has just passed. So
+    # nobody could swap a name between its check and its use.
+    here = None
+    try:
+        for place in [*reversed(path.parents), path]:
+            def refuse(problem: str, advice: str = advice) -> Refused:
+                return Refused(f"{about or folder} cannot be used: {place} {problem}{advice}")
+            try:
+                # O_PATH: a folder above may be closed to reading.
+                below = os.open(place.name or "/", OPEN_FOLDER | os.O_PATH, dir_fd=here)
+            except NotADirectoryError:
+                if stat.S_ISLNK(os.stat(place.name, dir_fd=here, follow_symlinks=False).st_mode):
+                    raise refuse("is a link", "; name the real folder") from None
+                raise refuse("is not a folder") from None
+            here, above = below, here
+            if above is not None:
+                os.close(above)
+            info = os.fstat(here)
+            if info.st_uid not in (0, os.geteuid()):
+                raise refuse("is not owned by root or by the user running this script")
+            # In a sticky folder (/tmp) only root, the folder's owner and an
+            # entry's owner can rename or remove that entry. The next step down
+            # must be ours or root's, so nobody else can put a link in its
+            # place. The last folder gets no such exception: the script makes
+            # and renames entries in it.
+            sticky = info.st_mode & stat.S_ISVTX and place != path
+            if info.st_mode & 0o022 and not sticky:
+                raise refuse("can be written by others")
+        inside = os.open(".", OPEN_FOLDER, dir_fd=here)
+    finally:
+        if here is not None:
+            os.close(here)
+    try:
+        yield path, inside
+    finally:
+        os.close(inside)
+
+
+def one_name(name: str) -> str:
+    # With dir_fd a path would still lead out of the open folder.
+    if name in ("", ".", "..") or "/" in name:
+        raise FolderError(f"{name!r} is not the name of one entry in a folder")
+    return name
+
+
+@contextlib.contextmanager
+def open_folder(parent: int, name: str, private: bool = True) -> Iterator[int]:
+    """Open one folder inside an open one, and check what was opened.
+
+    The caller holds the parent's descriptor, from open_checked() or from here.
+    Yields a descriptor of a real folder, never of a link's target, that this
+    user owns and that is closed to group and others. private=False leaves the
+    last check out. FolderError says what failed; a missing folder is a
+    FileNotFoundError.
+    """
+    try:
+        handle = os.open(one_name(name), OPEN_FOLDER, dir_fd=parent)
+    except NotADirectoryError:
+        raise FolderError(f"{name} is not a folder of its own") from None
+    try:
+        info = os.fstat(handle)
+        if info.st_uid != os.geteuid():
+            raise FolderError(f"{name} is not owned by the user running this script")
+        if private and info.st_mode & 0o077:
+            raise FolderError(f"{name} is open to others; its mode must be 0700")
+        yield handle
+    finally:
+        os.close(handle)
+
+
+def exists(folder: int, name: str) -> bool:
+    """Whether an open folder has such an entry. A link counts, whole or broken."""
+    try:
+        os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def remove_tree(parent: int, name: str, depth: int = MAX_DEPTH) -> None:
+    """Delete one folder and everything in it, following no link (s33).
+
+    For pruning: a backup folder under runs/<run id>/, or an emptied run folder.
+    The caller holds the descriptor of the folder it is in, from open_checked().
+    A link or a file in the folder's place, or a folder of another user, is a
+    FolderError and stays. A link inside is removed as a link. A tree deeper than
+    MAX_DEPTH is a FolderError too, but that shows only on the way down, so some
+    of its files may be gone by then; `depth` is what is left of the limit, and
+    only this function passes it. Any failure half way leaves the rest, and a
+    backup that lost its manifest is not a good one.
+    """
+    if depth == 0:
+        # Not a backup, and Python's own limit is no error a caller expects (s33).
+        raise FolderError(f"{name} is too deep inside the folder that is being removed")
+    with open_folder(parent, name, private=False) as folder:
+        with os.scandir(folder) as entries:
+            found = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+        # The manifest makes a backup count as good, so it goes first and is
+        # gone from the disk before anything it vouches for.
+        if ("manifest.json", False) in found:
+            found.remove(("manifest.json", False))
+            os.unlink("manifest.json", dir_fd=folder)
+            os.fsync(folder)
+        for inner, is_folder in found:
+            if is_folder:
+                remove_tree(folder, inner, depth - 1)
+            else:
+                os.unlink(inner, dir_fd=folder)
+    # Should another folder or a link stand here by now, this fails: rmdir takes
+    # only a real and empty folder.
+    os.rmdir(name, dir_fd=parent)
+
+
+def create_file(folder: int, name: str, chunks: Iterator[bytes]) -> str:
+    """A new private file, written as the chunks come. Returns its SHA-256.
+
+    The caller holds the descriptor of a folder that others cannot write. The
+    file is 0600 and on disk. FileExistsError if the name is taken, by a link
+    too. After a failure a part of the file may be left for the caller to remove.
+    """
+    digest = hashlib.sha256()
+    # O_EXCL: never into a file, or through a link, that is already there.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    with open(os.open(one_name(name), flags, 0o600, dir_fd=folder), "wb") as out:
+        for chunk in chunks:
+            out.write(chunk)
+            digest.update(chunk)
+        out.flush()
+        os.fsync(out.fileno())
+    return digest.hexdigest()
+
+
+@contextlib.contextmanager
+def private_file(folder: int, name: str, data: bytes) -> Iterator[None]:
+    """Write a private file beside its place, and move it in when the body is done.
+
+    The caller holds the descriptor of a folder that others cannot write, from
+    open_checked() or open_folder(). In the body the data is on disk as
+    .NAME.tmp, so a full disk shows before the caller does what cannot be undone
+    (setting an account's password, s33). A link at either name is replaced,
+    never followed. What a failure leaves:
+
+    - Before or in the body: NAME as it was, and no .tmp.
+    - After the body, in the move: the same, and the OSError says that NAME was
+      not changed.
+    - After the move, when the folder is synced: NAME is the new file, and the
+      OSError says so. Only a power loss could still bring the old one back.
+
+    A stop (KeyboardInterrupt) that lands in the move does not undo the body's
+    work: NAME becomes the new file, and then the stop goes on. One that lands
+    between the body and the move does: NAME is as it was, and .NAME.tmp may stay
+    until the next call clears it. A caller that must know has to look at NAME.
+    """
+    temp = f".{one_name(name)}.tmp"
+    try:
+        # A killed run may have left one, and O_EXCL would stop at it for good.
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp, dir_fd=folder)
+        create_file(folder, temp, iter([data]))
+        yield
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp, dir_fd=folder)
+        raise
+    try:
+        os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
+    except KeyboardInterrupt:
+        # Not there any more: the first one had done it.
+        with contextlib.suppress(FileNotFoundError):
+            os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
+        raise
+    except OSError as error:
+        with contextlib.suppress(OSError):
+            os.unlink(temp, dir_fd=folder)
+        raise OSError(f"{name} was not changed, the new file could not be moved in: {error}") from None
+    try:
+        os.fsync(folder)
+    except OSError as error:
+        raise OSError(f"{name} is the new file, but its folder could not be synced to disk: {error}") from None
+
+
+def masked_json(value: dict) -> bytes:
+    return (json.dumps(mask(value), indent=2) + "\n").encode("utf-8")
+
+
+def write_json(path: Path, value: dict) -> None:
+    """Replace a JSON file in one step: a reader sees the old one or the new one."""
+    try:
+        with open_checked(path.parent) as (_, folder), private_file(folder, path.name, masked_json(value)):
+            pass
+    except (Refused, FolderError) as error:
+        # A run is at work by now, so this is a failure and not a refusal.
+        raise OSError(describe(error)) from None
+
+
+def sync_folder(path: Path) -> None:
+    handle = os.open(path, OPEN_FOLDER)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+
+
+def hash_file(path: Path, sync: bool = False) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+        if sync:
+            os.fsync(handle.fileno())
+    return digest.hexdigest()
+
+
+def read_dump(dump_dir: Path) -> dict[str, dict]:
+    """Each collection in a dump: its type, its own indexes and its data files."""
+    names = sorted(path.name for path in dump_dir.iterdir())
+    data = {name for name in names if name.endswith((".data.json", ".data.json.gz"))}
+    collections: dict[str, dict] = {}
+    for name in names:
+        if not name.endswith(".structure.json"):
+            continue
+        stem = re.escape(name[:-len(".structure.json")])
+        files = sorted(n for n in data
+                       if re.fullmatch(stem + r"(\.data\.json|(\.[0-9]+)?\.data\.json\.gz)", n))
+        data.difference_update(files)
+        try:
+            structure = json.loads((dump_dir / name).read_bytes())
+            parameters = structure["parameters"]
+            collection, kind = parameters["name"], parameters["type"]
+            # Every collection gets these two by itself, so they say nothing.
+            indexes = [i for i in structure.get("indexes", []) if i["type"] not in ("primary", "edge")]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise DumpError(f"{name} does not describe a collection") from None
+        if not isinstance(collection, str) or not isinstance(kind, int) or collection in collections:
+            raise DumpError(f"{name} does not describe a collection of its own")
+        # Counted as 0 documents, a lost file would pass for an empty collection
+        # here, and again when a restore compares its counts.
+        if not files:
+            raise DumpError(f"collection {collection!r} has no data file")
+        collections[collection] = {"type": kind, "indexes": indexes,
+                                   "files": [dump_dir / n for n in files]}
+    # Data nobody counted would be a silent gap between dump and manifest.
+    if data:
+        raise DumpError(f"{min(data)} belongs to no collection in the dump")
+    # Even an empty database has system collections, so none at all is no dump.
+    if not collections:
+        raise DumpError("the dump holds no collection at all")
+    return collections
+
+
+def iter_documents(files: list[Path]) -> Iterator[dict]:
+    """Every document in a collection's data files. Raises, naming the file, on anything odd."""
+    for path in files:
+        zipped = path.name.endswith(".gz")
+        # gzip reads a file of no bytes as "no documents". A real empty one has
+        # a header, so no bytes at all means the write never happened.
+        if zipped and path.stat().st_size == 0:
+            raise DumpError(f"{path.name} is cut short: it has no bytes")
+        try:
+            with (gzip.open(path, "rb") if zipped else open(path, "rb")) as lines:
+                for number, line in enumerate(lines, 1):
+                    yield parse_line(line, path, number)
+        except (EOFError, OSError, zlib.error) as error:
+            raise DumpError(f"{path.name} cannot be read back: {error}") from None
+
+
+def parse_line(line: bytes, path: Path, number: int) -> dict:
+    try:
+        value = json.loads(line)
+    except ValueError:
+        value = None
+    if isinstance(value, dict):
+        if "_key" in value:
+            return value
+        inner = value.get("data")
+        if value.get("type") == INSERT_MARKER and isinstance(inner, dict) and "_key" in inner:
+            return inner
+    # The line itself is somebody's data, so only its place is named.
+    raise DumpError(f"line {number} of {path.name} is not a document")
+
+
+# --- backups on disk --------------------------------------------------------
+
+@dataclass(frozen=True)
+class Backup:
+    run: str
+    database: str
+    path: Path
+    ok: bool
+    # None: its manifest cannot be used, so nothing is known about this one (s33).
+    finished: datetime | None
+
+
+def real_folders(path: Path) -> list[Path]:
+    # A link could make one backup count twice, or lead a later delete outside.
+    if path.is_symlink() or not path.is_dir():
+        return []
+    return sorted(p for p in path.iterdir() if p.is_dir() and not p.is_symlink())
+
+
+def read_backup(run: str, path: Path) -> Backup:
+    """One backup folder: good, failed (`ok` false), or not known (`finished` None too).
+
+    Failed is what a dump that did not end well leaves, a .partial folder, and
+    what a removal that was cut off leaves, a folder with no manifest. A manifest
+    is moved in whole and last. So one that is there and cannot be used means a
+    damaged disk or an edit, and the dump beside it may be the last copy: that
+    backup is not known. It is never picked and never deleted (s33).
+    """
+    partial = path.name.endswith(PARTIAL)
+    name = unquote(path.name[:-len(PARTIAL)] if partial else path.name)
+    if not partial:
+        try:
+            manifest = json.loads((path / "manifest.json").read_bytes())
+            finished = datetime.strptime(manifest["finished"], TIME_FORMAT).replace(tzinfo=timezone.utc)
+            # strptime() takes more than stamp() writes. And with the name of
+            # another database it would be pruned as one of that database's.
+            if stamp(finished) != manifest["finished"] or manifest["database"] != name:
+                raise ValueError("not as this script writes it")
+            return Backup(run, name, path, True, finished)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            return Backup(run, name, path, False, None)
+    changed = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+    return Backup(run, name, path, False, changed)
+
+
+def backups(cfg: Config) -> list[Backup]:
+    """Every backup folder, good or not, oldest run first."""
+    return [read_backup(run.name, path)
+            for run in real_folders(cfg.dir / "runs") if RUN_NAME.fullmatch(run.name)
+            for path in real_folders(run)]
+
+
+def find_backup(cfg: Config, database: str, run: str | None) -> Backup:
+    """The good backup of a named run, or the newest good one. For export, verify and restore."""
+    good = [b for b in backups(cfg) if b.ok and b.database == database and run in (None, b.run)]
+    if not good:
+        where = f" in run {run}" if run else ""
+        raise Refused(f"there is no good backup of {database!r}{where}")
+    return newest_good(good)
+
+
+def newest_good(good: list[Backup]) -> Backup:
+    # One from a clock that ran ahead is not the newest, whatever its date says (s33).
+    moment = now()
+    return max(good, key=lambda b: (b.finished <= moment, b.finished, b.run))
+
+
+def check_files(folder: Path) -> dict:
+    """Compare a backup folder with the SHA-256 list in its manifest (s33).
+
+    Returns {"files": how many the manifest lists, "changed": [...],
+    "missing": [...], "extra": [...]}, names as in the manifest. The backup is
+    whole when the three lists are empty. An extra file counts, because
+    arangorestore would load it. A link counts as a changed or an extra file and
+    is not followed, and so does a file the disk cannot read. DumpError when the
+    manifest lists no files: then nothing vouches for the backup.
+    """
+    try:
+        listed = json.loads((folder / "manifest.json").read_bytes())["files"]
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        listed = None
+    if not isinstance(listed, dict) or not listed:
+        raise DumpError(f"the manifest in {folder} cannot be read or lists no files")
+    found = {p.relative_to(folder).as_posix(): p for p in folder.rglob("*") if p.is_symlink() or not p.is_dir()}
+    found.pop("manifest.json", None)
+
+    def same(name: str) -> bool:
+        path = found[name]
+        try:
+            # Only a regular file is opened: a pipe would hang here for good.
+            return stat.S_ISREG(path.lstat().st_mode) and hash_file(path) == listed[name]
+        except OSError as error:
+            log(f"{name} cannot be read: {describe(error)}")
+            return False
+
+    # Only names found in the folder are opened, never a path from the manifest.
+    return {"files": len(listed),
+            "changed": sorted(name for name in listed if name in found and not same(name)),
+            "missing": sorted(set(listed) - set(found)), "extra": sorted(set(found) - set(listed))}
+
+
+# --- plain export -----------------------------------------------------------
+
+def is_vector(value) -> bool:
+    """An embedding, known by its shape, so a new field name needs no new code."""
+    # Whole numbers alone are authored data: offsets, page numbers, counts.
+    return (isinstance(value, list) and len(value) >= 64
+            and all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in value)
+            and any(isinstance(item, float) and not item.is_integer() for item in value))
+
+
+def strip_vectors(doc: dict, keep: bool) -> tuple[dict, dict[str, int]]:
+    """The document without its vector fields, and a count per dotted path left out."""
+    # s33 keeps the brief's dotted paths, so a path is ambiguous where a key
+    # itself holds a dot: "a.b" and "a" then "b" share one count.
+    left_out: dict[str, int] = {}
+    if keep:
+        return doc, left_out
+
+    def walk(value: dict, prefix: str) -> dict:
+        kept = {}
+        for name, inner in value.items():
+            path = prefix + name
+            if is_vector(inner):
+                left_out[path] = left_out.get(path, 0) + 1
+            else:
+                # Nested objects only: a list stays as it was stored.
+                kept[name] = walk(inner, path + ".") if isinstance(inner, dict) else inner
+        return kept
+
+    return walk(doc, ""), left_out
+
+
+def json_bytes(value, indent: int | None = None) -> bytes:
+    # Stored data, so not masked. A lone half of a surrogate pair has no UTF-8
+    # form; backslashreplace writes it as the JSON escape that means the same.
+    return (json.dumps(value, ensure_ascii=False, indent=indent) + "\n").encode("utf-8", "backslashreplace")
+
+
+def export_collection(folder: int, name: str, files: list[Path], keep_vectors: bool) -> dict:
+    """One .jsonl file, a document at a time: embeddings can be gigabytes."""
+    documents = 0
+    left_out: dict[str, int] = {}
+
+    def lines() -> Iterator[bytes]:
+        nonlocal documents
+        for doc in iter_documents(files):
+            kept, dropped = strip_vectors(doc, keep_vectors)
+            for name, count in dropped.items():
+                left_out[name] = left_out.get(name, 0) + count
+            documents += 1
+            yield json_bytes(kept)
+
+    digest = create_file(folder, name, lines())
+    return {"file": name, "documents": documents, "sha256": digest, "left_out": left_out}
+
+
+def build_export(cfg: Config, database: str, db_dir: Path, folder: int) -> dict:
+    """Every file of one export, from the dump alone, into an open folder. The manifest comes last."""
+    backup = json.loads((db_dir / "manifest.json").read_bytes())
+    found = read_dump(db_dir / "dump")
+    collections, skipped = {}, []
+    for name, collection in sorted(found.items()):
+        if not name.startswith("_"):
+            kind = "edge" if collection["type"] == 3 else "document"
+            # safe_name writes "." as %2E, so no collection can take the name
+            # of another file here.
+            file = safe_name(name) + ".jsonl"
+            collections[name] = {"kind": kind,
+                                 **export_collection(folder, file, collection["files"], cfg.export_vectors)}
+        elif name != "_graphs":
+            skipped.append(name)
+    graphs = list(iter_documents(found.get("_graphs", {"files": []})["files"]))
+    graphs_digest = create_file(folder, "graphs.json", iter([json_bytes(graphs, indent=2)]))
+    readme = README_HEAD + (README_VECTORS if cfg.export_vectors else README_NO_VECTORS)
+    create_file(folder, "README.txt", iter([readme.encode("utf-8")]))
+    manifest = {"format": "hades-plain-export/1", "database": database, "source_run": backup["run"],
+                "server_version": backup["server_version"], "created": stamp(now()),
+                "with_vectors": cfg.export_vectors, "collections": collections,
+                # s33: the README says every file has a count and a SHA-256.
+                "graphs": {"file": "graphs.json", "count": len(graphs), "sha256": graphs_digest},
+                "skipped": skipped}
+    with private_file(folder, "manifest.json", masked_json(manifest)):
+        pass
+    return manifest
+
+
+# Below, `parent` is the open descriptor of the folder that holds an export, and
+# `path` names the export: its last part is used with `parent`, the whole of it
+# only in a message.
+
+def working_names(path: Path) -> tuple[Path, Path]:
+    """Where a new export is built, and where the old one waits during the swap."""
+    # safe_name() never starts a name with a dot, so these two are nobody's export.
+    return path.with_name(f".{path.name}.new"), path.with_name(f".{path.name}.old")
+
+
+@contextlib.contextmanager
+def open_export(parent: int, path: Path) -> Iterator[tuple[int, list[str]]]:
+    """An existing export, open, with its entries. ExportError if it holds anything else."""
+    try:
+        with open_folder(parent, path.name) as folder:
+            with os.scandir(folder) as entries:
+                found = list(entries)
+                # A link is nobody's data, and removing it leaves its target alone.
+                ours = all(entry.is_symlink() or (entry.is_file(follow_symlinks=False) and
+                                                  (entry.name in EXPORT_FILES or entry.name.endswith(".jsonl")))
+                           for entry in found)
+            if not ours:
+                raise ExportError(f"{path} holds something that is not part of an export, so it is left alone")
+            yield folder, [entry.name for entry in found]
+    except FolderError as error:
+        raise ExportError(f"{path.parent}/{error}, so it is left alone") from None
+
+
+def check_export(parent: int, path: Path) -> None:
+    """Refuse to move anything but a folder that holds an export. None at all is fine."""
+    if exists(parent, path.name):
+        with open_export(parent, path):
+            pass
+
+
+def is_whole_export(parent: int, path: Path) -> bool:
+    """Whether an export has its manifest, which is written last. ExportError as open_export()."""
+    with open_export(parent, path) as (folder, names):
+        return ("manifest.json" in names and
+                stat.S_ISREG(os.stat("manifest.json", dir_fd=folder, follow_symlinks=False).st_mode))
+
+
+def remove_export(parent: int, path: Path) -> None:
+    """Delete one export folder, if it is there. File by file: no link is followed."""
+    if not exists(parent, path.name):
+        return
+    with open_export(parent, path) as (folder, names):
+        for name in names:
+            os.unlink(name, dir_fd=folder)
+    os.rmdir(path.name, dir_fd=parent)
+
+
+def settle_export(parent: int, path: Path) -> None:
+    """Clear up after a write_export() that did not finish, now or in a killed run."""
+    fresh, aside = working_names(path)
+    if exists(parent, aside.name):
+        if exists(parent, path.name) and is_whole_export(parent, path):
+            # Stopped after the swap: the new one is in place. Maybe before its
+            # sync, so that comes first here too.
+            os.fsync(parent)
+            remove_export(parent, aside)
+        else:
+            # Stopped between the two renames, or something without a manifest
+            # stands there: the one aside is the last good export (s33). What is
+            # not part of an export was an ExportError just now, and both stay.
+            check_export(parent, aside)
+            remove_export(parent, path)
+            os.rename(aside.name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+    remove_export(parent, fresh)
+
+
+def settle_exports(cfg: Config) -> None:
+    """Put back what a killed run left aside, before any dump of this run can fail.
+
+    write_export() does it too, but only for a database whose dump is good (s33).
+    """
+    try:
+        with open_checked(cfg.dir / "export") as (folder, parent):
+            left = {found.group(1) for name in os.listdir(parent)
+                    if (found := re.fullmatch(r"\.([^.]+)\.(?:new|old)", name))}
+            for name in sorted(left):
+                try:
+                    settle_export(parent, folder / name)
+                except (OSError, ExportError) as error:
+                    # That database's own export will fail on it and say so.
+                    log(f"an unfinished export was left as it is: {describe(error)}")
+    except FileNotFoundError:
+        return      # no export was ever made
+
+
+def swap_export(parent: int, path: Path) -> None:
+    """Put a finished export in its place, then delete the one it replaces."""
+    fresh, aside = working_names(path)
+    check_export(parent, path)
+    if exists(parent, path.name):
+        os.rename(path.name, aside.name, src_dir_fd=parent, dst_dir_fd=parent)
+    os.rename(fresh.name, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+    # On disk before the old one goes.
+    os.fsync(parent)
+    remove_export(parent, aside)
+
+
+def write_export(cfg: Config, database: str, db_dir: Path, out_dir: Path) -> dict:
+    """Write the export of one backup to out_dir and return its manifest.
+
+    out_dir holds a whole export, old or new, never part of one. A failure
+    before the swap leaves the old one.
+    """
+    with open_checked(out_dir.parent) as (where, parent):
+        path = where / out_dir.name
+        fresh, _ = working_names(path)
+        settle_export(parent, path)
+        # Before the work: a folder that cannot be replaced is said at once.
+        check_export(parent, path)
+        try:
+            os.mkdir(fresh.name, 0o700, dir_fd=parent)
+            with open_folder(parent, fresh.name) as folder:
+                manifest = build_export(cfg, database, db_dir, folder)
+                os.fsync(folder)
+            swap_export(parent, path)
+        except BaseException:
+            # A stop too: put the old one back if nothing took its place, and
+            # give a full disk its space back. What failed is what is reported.
+            with contextlib.suppress(OSError, ExportError):
+                settle_export(parent, path)
+            raise
+    return manifest
+
+
+def close_empty_folder(parent: int, path: Path) -> None:
+    """Take a folder a person made for an export: empty, their own, then closed to others."""
+    with open_folder(parent, path.name, private=False) as folder:
+        if os.listdir(folder):
+            raise Refused(f"{path} is not empty")
+        # swap_export() renames the finished folder over this one. A mount point
+        # cannot be renamed, and a shell that stood in it would see nothing.
+        if os.path.samestat(os.fstat(folder), os.stat(".")):
+            raise Refused(f"{path} is the folder you are in; name a folder inside it")
+        if os.path.ismount(path):
+            raise Refused(f"{path} is a mount point; name a folder inside it")
+        # s33: from here nobody else can add a file. One may have come just before.
+        os.fchmod(folder, 0o700)
+        if os.listdir(folder):
+            raise Refused(f"{path} is not empty any more, and its mode is now 0700")
+
+
+def claim_out_folder(cfg: Config, out: Path) -> Path:
+    """The folder a person named for an export: new, or empty and their own.
+
+    cfg comes from check_folder(). Returns the path that was walked, which is the
+    only one to use from here on.
+    """
+    try:
+        out = absolute(out)
+        if not out.name:
+            raise Refused(f"{out} is a mount point; name a folder inside it")
+        advice = "; name a folder inside a folder that only you can write"
+        with open_checked(out.parent, str(out), advice) as (where, parent):
+            target = where / out.name
+            # s33: a folder in there could pass for a backup, and pruning deletes those.
+            if target.is_relative_to(cfg.dir):
+                raise Refused(f"{out} is inside the backup folder {cfg.dir}; name a folder outside it")
+            # s33: write_export() takes these two for its own leftovers. Beside a
+            # folder a person named they may be theirs, so nothing there is touched.
+            for neighbour in working_names(target):
+                if exists(parent, neighbour.name):
+                    raise Refused(f"{neighbour} exists and the export would replace it; "
+                                  "move it away or name another folder")
+            try:
+                os.mkdir(target.name, 0o700, dir_fd=parent)
+            except FileExistsError:
+                close_empty_folder(parent, target)
+            return target
+    except FolderError as error:
+        raise Refused(f"{out.parent}/{error}; name the real folder, "
+                      "a new one or an empty one of your own") from None
+    except OSError as error:
+        raise Refused(f"{out} cannot be used: {error.strerror}") from None
+
+
+def command_export(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
+    """Make the export of any kept backup again. No login and no server."""
+    cfg = check_folder(cfg)
+    backup = find_backup(cfg, args.database, args.run)
+    out = claim_out_folder(cfg, Path(args.out))
+    try:
+        manifest = write_export(cfg, args.database, backup.path, out)
+    except BaseException:
+        # s33: it may have been the person's own folder, with another mode.
+        with contextlib.suppress(OSError):
+            if not os.listdir(out):
+                log(f"{out} is still empty, and its mode is now 0700")
+        raise
+    return True, {"out": str(out), **manifest}
+
+
+# --- marks of unfinished restores -------------------------------------------
+
+# Without them a run would take a copy that is loaded in part for the database of
+# that name, count its dump as a good backup, and prune the real one (s33).
+
+def mark_path(cfg: Config, database: str) -> Path:
+    return cfg.dir / MARKS / safe_name(database)
+
+
+def set_mark(cfg: Config, database: str, backup: Backup) -> None:
+    """Mark a restore as begun. On disk before the copy is made, or Refused."""
+    path = mark_path(cfg, database)
+    try:
+        with open_checked(cfg.dir) as (_, folder):
+            make_folder(folder, MARKS)
+        write_json(path, {"format": "hades-backup-mark/1", "restored_as": database, "from_database": backup.database,
+                          "from_run": backup.run, "started": stamp(now())})
+    except (OSError, Refused) as error:
+        raise Refused(f"the restore cannot be marked as begun in {path}, so nothing was made: "
+                      f"{describe(error)}") from None
+
+
+def clear_mark(cfg: Config, database: str) -> None:
+    path = mark_path(cfg, database)
+    with open_checked(path.parent) as (_, folder):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path.name, dir_fd=folder)
+        os.fsync(folder)
+
+
+def marked(cfg: Config) -> set[str]:
+    """The databases that a restore made, or was about to make, and did not prove."""
+    try:
+        with open_checked(cfg.dir / MARKS) as (_, folder):
+            # A dot starts only what a killed write left, and that restore had made nothing yet.
+            return {unquote(name) for name in os.listdir(folder) if not name.startswith(".")}
+    except FileNotFoundError:
+        return set()        # no restore was ever made
+
+
+def clear_gone_marks(cfg: Config, status: dict, unproven: set[str], existing: set[str]) -> None:
+    """A copy that a person removed needs its mark no more."""
+    for database in sorted(unproven - existing):
+        with recorded(status, f"{MARKS}/{safe_name(database)}"):
+            clear_mark(cfg, database)
+            log(f"{database!r}: the unfinished restore is gone, and so is its mark")
+
+
+# --- old backups ------------------------------------------------------------
+
+def failed_backups(items: list[Backup]) -> list[Backup]:
+    """What a failed or killed dump left. Not one that is not known: it may be good."""
+    return [b for b in items if not b.ok and b.finished is not None]
+
+
+def newest_of_each(good: list[Backup], group: Callable[[datetime], object], count: int) -> list[Backup]:
+    """The newest backup of each of the `count` newest groups. `good` is newest first."""
+    newest: dict[object, Backup] = {}
+    for backup in good:
+        newest.setdefault(group(backup.finished), backup)
+    return list(newest.values())[:count]
+
+
+def plan_prune(items: list[Backup], existing: set[str], now: datetime, keep_daily: int,
+               keep_weekly: int, keep_gone_days: int) -> list[Backup]:
+    """The backups to delete, by the rules of the design's section 5. Deletes nothing.
+
+    `existing` holds the databases the server has. Whatever is not known for sure
+    is kept, because a backup that is gone cannot be brought back (s33):
+
+    - The newest good backup of every database stays, whatever the settings and
+      the clock say. When the database is gone it may be the last copy, and only
+      a person deletes that. The older ones go when it is past `keep_gone_days`.
+    - A failed backup, or one that is not known, never counts as one that is kept.
+    - A good backup dated after `now` is from a night when the clock was wrong.
+      It stays, and takes no slot, or it would push a real one out each night.
+    - One that is not known is never deleted. It may be the newest, so a database
+      that is gone and has one keeps its good backups by the slots alone.
+    """
+    newest_run = max((b.run for b in items), default="")
+    doomed = {b for b in failed_backups(items) if b.run != newest_run}
+    for database in {b.database for b in items}:
+        own = [b for b in items if b.database == database]
+        good = sorted((b for b in own if b.ok), key=lambda b: (b.finished, b.run), reverse=True)
+        if not good:
+            continue
+        unsure = any(b.finished is None for b in own)
+        if database not in existing and not unsure and now - good[0].finished > timedelta(days=keep_gone_days):
+            doomed.update(good[1:])
+            continue
+        past = [b for b in good if b.finished <= now]
+        keep = {*past[:1],
+                *newest_of_each(past, lambda moment: moment.date(), keep_daily),
+                # Year and week together: a week can span two years.
+                *newest_of_each(past, lambda moment: tuple(moment.isocalendar())[:2], keep_weekly)}
+        doomed.update(b for b in past if b not in keep)
+    return [b for b in items if b in doomed]
+
+
+@contextlib.contextmanager
+def recorded(status: dict, what: str) -> Iterator[None]:
+    """A deletion that fails is written down and passed over. The run then ends as failed.
+
+    Not raised: the dumps are done by then, and their status must be written (s33).
+    """
+    try:
+        yield
+    except (OSError, FolderError, DumpError, Refused) as error:
+        problem = f"{what}: {describe(error)}"
+        # The start and the end of a run can fail on the same folder.
+        if problem not in status["prune_errors"]:
+            log(f"old backups: {problem}")
+            status["prune_errors"].append(problem)
+
+
+def delete_backups(cfg: Config, status: dict, doomed: list[Backup]) -> None:
+    for backup in doomed:
+        what = f"runs/{backup.run}/{backup.path.name}"
+        with recorded(status, what):
+            with open_checked(cfg.dir / "runs" / backup.run) as (_, folder):
+                remove_tree(folder, backup.path.name)
+            status["pruned"] += 1
+            log(f"old backups: {what} was deleted")
+
+
+def delete_empty_runs(cfg: Config, status: dict, run: str) -> None:
+    """Delete each run folder that holds no backup any more, but never this run's.
+
+    What backups() passes over in silence is said here: a link, or a file nobody
+    of ours wrote. It stays, and so does the folder it is in (s33).
+    """
+    with open_checked(cfg.dir / "runs") as (_, runs):
+        for name in sorted(os.listdir(runs)):
+            if name == run or not RUN_NAME.fullmatch(name):
+                continue
+            with recorded(status, f"runs/{name}"):
+                with open_folder(runs, name, private=False) as folder, os.scandir(folder) as entries:
+                    found = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+                strange = sorted(inner for inner, is_folder in found if not is_folder and inner not in RUN_FILES)
+                if strange:
+                    raise FolderError(f"{strange[0]!r} is not a backup, so it is left alone")
+                if not any(is_folder for _, is_folder in found):
+                    remove_tree(runs, name)
+
+
+# What a run and the check say when all_gone() is true.
+ALL_GONE = ("none of the databases that have a backup is on this server. "
+            "It may be a new or an empty one, so no backup and no export of them is deleted")
+
+
+def all_gone(items: list[Backup], existing: set[str], run: str | None) -> bool:
+    """Whether the server has none of the databases with a good backup from before `run`.
+
+    One database that is gone was dropped. All of them at once is a new host
+    before its restores, or an empty data folder, and their backups are then the
+    last copies (s33). Not "most of them": on a small host that is a normal day.
+    The backups of `run` itself do not count: it only saw what is there now.
+    """
+    known = {b.database for b in items if b.ok and b.run != run}
+    return bool(known) and not known & existing
+
+
+def last_copies(items: list[Backup], existing: set[str]) -> dict[str, str]:
+    """Each database with a good backup that is not on the server, and that backup's date.
+
+    Not a failure. But nothing deletes that backup or the export, so a person is
+    told of them by every run and every check (s33).
+    """
+    copies = {}
+    for database in sorted({b.database for b in items if b.ok} - existing):
+        copies[database] = stamp(newest_good([b for b in items if b.ok and b.database == database]).finished)
+        log(f"{database!r} is not on this server; its backup of {copies[database]} and its export stay "
+            "until a person removes them")
+    return copies
+
+
+def keep_beside_damaged(status: dict, items: list[Backup], doomed: list[Backup], existing: set[str]) -> list[Backup]:
+    """The plan without the good backups of a gone database whose newest one is damaged.
+
+    A manifest that can be read says nothing of the dump beside it. Nothing will
+    make another backup of this database, so the newest one is read in full
+    before any older one goes (s33). If it is damaged all of them stay, also when
+    another one that is kept is whole: a person has to look first.
+    """
+    for database in sorted({b.database for b in doomed if b.ok} - existing):
+        good = [b for b in items if b.ok and b.database == database]
+        newest, whole = newest_good(good), False
+        with recorded(status, f"runs/{newest.run}/{newest.path.name}"):
+            found = check_files(newest.path)
+            if found["changed"] or found["missing"] or found["extra"]:
+                raise DumpError("it does not match its manifest")
+            whole = True
+        if not whole:
+            log(f"{database!r}: all its older backups stay, because the newest one is damaged")
+            doomed = [b for b in doomed if b not in good]
+    return doomed
+
+
+def prune_failed(cfg: Config, status: dict, unproven: set[str]) -> None:
+    """Before a run: delete what failed runs left, the last one's too (s33).
+
+    One dump that filled the disk would otherwise make every later run refuse for
+    want of space. Nothing is deleted under a name with an unfinished restore.
+    The run folders stay until this run has one of its own.
+    """
+    with recorded(status, "runs"):
+        delete_backups(cfg, status, [b for b in failed_backups(backups(cfg)) if b.database not in unproven])
+
+
+def prune_old(cfg: Config, status: dict, run: str, existing: set[str], unproven: set[str]) -> None:
+    """After the dumps: delete what the plan names, and what is empty then.
+
+    `unproven` holds the names with an unfinished restore. Their backups may be
+    all that is left of the real database, so every one of them stays. An export
+    of a database that is gone is never deleted here (s33).
+    """
+    with recorded(status, "runs"):
+        found = backups(cfg)
+        # A failed backup of this run stays for a look, also when a clock that ran
+        # ahead gave an older run the later id.
+        this_run_failed = [b for b in failed_backups(found) if b.run == run]
+        items = [b for b in found if b not in this_run_failed]
+        for backup in items:
+            if backup.finished is None:
+                with recorded(status, f"runs/{backup.run}/{backup.path.name}"):
+                    raise FolderError("its manifest cannot be used, so it is left alone")
+        doomed = plan_prune(items, existing, now(), cfg.keep_daily, cfg.keep_weekly, cfg.keep_gone_days)
+        doomed = [b for b in doomed if b.database not in unproven]
+        status["gone"] = last_copies(found, existing)
+        status["all_gone"] = all_gone(found, existing, run)
+        if status["all_gone"]:
+            with recorded(status, "runs"):
+                raise FolderError(ALL_GONE)
+            doomed = [b for b in doomed if b.database in existing]
+        doomed = keep_beside_damaged(status, items, doomed, existing)
+        delete_backups(cfg, status, doomed)
+        delete_empty_runs(cfg, status, run)
+
+
+# --- run --------------------------------------------------------------------
+
+def check_folder(cfg: Config) -> Config:
+    """Refuse a backup folder that is not there, or that somebody else can reach.
+
+    Every subcommand that touches the folder calls this first, and works with
+    the settings it returns: their `dir` is the path that was walked. A link on
+    the way is refused.
+    """
+    about = f"the backup folder {cfg.dir}"
+    try:
+        with open_checked(cfg.dir, about) as (path, folder):
+            if cfg.require_mount and not os.path.ismount(path):
+                raise Refused(f"{about} is not a mount point")
+            info = os.fstat(folder)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise Refused(f"{about} must be owned by the user running this script, with mode 0700")
+            for name in ("runs", "export", MARKS):
+                try:
+                    # Files would land, and old ones be deleted, wherever a link points.
+                    with open_folder(folder, name):
+                        pass
+                except FileNotFoundError:
+                    pass        # the first run makes it
+                except FolderError as error:
+                    raise Refused(f"{path}/{error}") from None
+    except FileNotFoundError:
+        # Never created here: a missing folder means the disk is not there.
+        raise Refused(f"{about} does not exist") from None
+    except OSError as error:
+        raise Refused(f"{about} cannot be used: {error.strerror}") from None
+    return replace(cfg, dir=path)
+
+
+def check_space(cfg: Config) -> None:
+    if shutil.disk_usage(cfg.dir).free < cfg.min_free_gib * 1024 ** 3:
+        raise Refused(f"the backup folder {cfg.dir} has less than {cfg.min_free_gib} GiB free")
+
+
+def make_folder(parent: int, name: str) -> None:
+    """A private folder inside an open one, unless it is there. open_folder() checks it.
+
+    Its name is on disk after this, or a power loss could take the folder with
+    all that was synced in it (s33). Also when it was there: whoever made it may
+    have been killed before the sync.
+    """
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(name, 0o700, dir_fd=parent)
+    os.fsync(parent)
+
+
+@contextlib.contextmanager
+def hold_lock(cfg: Config, holder: str = "run") -> Iterator[None]:
+    """One run or restore at a time. The kernel frees the lock however the holder ends.
+
+    A run beside a restore could prune the backup that is being loaded (s33).
+    """
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    with open_checked(cfg.dir) as (_, folder):
+        handle = os.open(".lock", flags, 0o600, dir_fd=folder)
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if os.pread(handle, 16, 0) == b"restore":
+                raise Refused(f"a restore is going on and holds the lock in {cfg.dir}") from None
+            raise Refused(f"another run holds the lock in {cfg.dir}") from None
+        # Only for the text above, so a full disk must not stop anybody here.
+        with contextlib.suppress(OSError):
+            os.ftruncate(handle, 0)
+            os.pwrite(handle, holder.encode("ascii"), 0)
+        yield
+    finally:
+        os.close(handle)
+
+
+def make_run_folder(cfg: Config) -> tuple[Path, datetime]:
+    with open_checked(cfg.dir) as (path, folder):
+        make_folder(folder, "runs")
+        with open_folder(folder, "runs") as runs:
+            while True:
+                started = now()
+                name = started.strftime(RUN_FORMAT)
+                try:
+                    os.mkdir(name, 0o700, dir_fd=runs)
+                except FileExistsError:
+                    time.sleep(1)
+                    continue
+                # The run deletes old backups at its end. By then its own must not
+                # hang on a name that only the memory holds (s33).
+                os.fsync(runs)
+                return path / "runs" / name, started
+
+
+def dump_database(cfg: Config, password: str, database: str, folder: Path) -> None:
+    args = ["--include-system-collections", "true", "--compress-output", "true",
+            "--output-directory", str(folder / "dump")]
+    run_to_end("arangodump", args, cfg, cfg.user, password, database)
+
+
+def describe_dump(folder: Path) -> dict:
+    """Read a dump back in full and return the manifest's facts about it."""
+    found = read_dump(folder / "dump")
+    collections = {
+        name: {"type": c["type"], "documents": sum(1 for _ in iter_documents(c["files"])),
+               "indexes": c["indexes"]}
+        for name, c in sorted(found.items())
+    }
+    graphs = sorted(d["_key"] for d in iter_documents(found.get("_graphs", {"files": []})["files"]))
+    paths = sorted(p for p in folder.rglob("*") if p.is_file())
+    return {
+        "bytes": sum(p.stat().st_size for p in paths),
+        "collections": collections,
+        "graphs": graphs,
+        # The tool does not promise its files are on disk, and the rename that
+        # follows says they are.
+        "files": {p.relative_to(folder).as_posix(): hash_file(p, sync=True) for p in paths},
+    }
+
+
+def back_up_database(cfg: Config, password: str, database: str, run: Path, versions: dict) -> dict:
+    """Dump, read back, describe, and only then give the folder its final name."""
+    started = now()
+    final = run / safe_name(database)
+    partial = final.with_name(final.name + PARTIAL)
+    with open_checked(run) as (_, folder):
+        os.mkdir(partial.name, 0o700, dir_fd=folder)
+        # The tool takes a path and writes by it. Only this user can reach any
+        # folder on that path: check_folder() saw them all (s33).
+        dump_database(cfg, password, database, partial)
+        facts = describe_dump(partial)
+        sync_folder(partial / "dump")
+        write_json(partial / "manifest.json", {
+            "format": "hades-backup/1", "database": database, "run": run.name,
+            "started": stamp(started), "finished": stamp(now()), **versions, **facts,
+        })
+        os.rename(partial.name, final.name, src_dir_fd=folder, dst_dir_fd=folder)
+        os.fsync(folder)
+    return {"bytes": facts["bytes"],
+            "documents": sum(c["documents"] for c in facts["collections"].values())}
+
+
+def try_database(cfg: Config, password: str, database: str, run: Path, versions: dict) -> dict:
+    """One database's line in the status. A failure is recorded, not raised."""
+    begun = time.monotonic()
+    try:
+        result = {"ok": True, **back_up_database(cfg, password, database, run, versions)}
+        log(f"{database!r}: backed up")
+    except Exception as error:
+        result = {"ok": False, "error": describe(error), "bytes": 0, "documents": 0}
+        log(f"{database!r}: failed: {result['error']}")
+    result["seconds"] = round(time.monotonic() - begun, 1)
+    return result
+
+
+def try_export(cfg: Config, database: str, run: Path) -> dict:
+    """The export's part of a database's line. Its failure leaves the backup good."""
+    try:
+        with open_checked(cfg.dir) as (_, folder):
+            make_folder(folder, "export")
+        name = safe_name(database)
+        write_export(cfg, database, run / name, cfg.dir / "export" / name)
+    except Exception as error:
+        log(f"{database!r}: the export failed: {describe(error)}")
+        return {"export_ok": False, "export_error": describe(error)}
+    return {"export_ok": True}
+
+
+def skip_unproven(cfg: Config, database: str) -> dict:
+    """The line in the status of a database with the mark of an unfinished restore."""
+    error = (f"a restore into {database!r} did not finish or did not match its backup, so it is not backed up, "
+             "and its older backups stay. A person removes that database, or looks at it, keeps it "
+             f"and removes the file {mark_path(cfg, database)}")
+    log(f"{database!r}: failed: {error}")
+    return {"ok": False, "error": error, "bytes": 0, "documents": 0, "seconds": 0.0}
+
+
+def back_up_all(cfg: Config, status: dict) -> None:
+    """Fill in the status as the work goes on, so a stop leaves what is known."""
+    unproven = marked(cfg)
+    # What a failed night left goes first, or a disk it filled would refuse
+    # every later run (s33).
+    prune_failed(cfg, status, unproven)
+    settle_exports(cfg)
+    check_space(cfg)
+    password = read_password(cfg.password_file, SHORTEST_PASSWORD)
+    arango = Arango(cfg.socket, cfg.user, password)
+    wait_for_server(arango)
+    status["server_version"] = server_version(arango)
+    status["tool_version"] = tool_version("arangodump")
+    check_versions(status["server_version"], "arangodump", status["tool_version"])
+    databases = list_databases(arango)
+    versions = {key: status[key] for key in ("server_version", "tool_version")}
+
+    run, started = make_run_folder(cfg)
+    status.update(run=run.name, started=stamp(started))
+    # Written while there is room. A full disk, a kill or a power loss later on
+    # then leaves this, not the last good night's status.
+    write_json(cfg.dir / "status.json", {**status, "error": NOT_FINISHED})
+    if not databases:
+        log("no user database was found, so nothing was backed up")
+    clear_gone_marks(cfg, status, unproven, set(databases))
+    for database in databases:
+        if database in unproven:
+            status["databases"][database] = skip_unproven(cfg, database)
+            continue
+        result = try_database(cfg, password, database, run, versions)
+        # Recorded first: a stop during the export must not lose the backup's line.
+        status["databases"][database] = result
+        if result["ok"]:
+            result.update(try_export(cfg, database, run))
+    prune_old(cfg, status, run.name, set(databases), unproven)
+    status["ok"] = (not status["prune_errors"] and
+                    all(result["ok"] and result["export_ok"] for result in status["databases"].values()))
+
+
+def write_status(cfg: Config, status: dict) -> None:
+    status["finished"] = stamp(now())
+    failure = None
+    if status["run"]:
+        try:
+            write_json(cfg.dir / "runs" / status["run"] / "run.json", status)
+        except OSError as error:
+            # Still try status.json, and let it agree with the exit code to come.
+            failure = error
+            status["ok"] = False
+            status.setdefault("error", f"run.json could not be written: {describe(error)}")
+    write_json(cfg.dir / "status.json", status)
+    if failure:
+        raise failure
+
+
+def command_run(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
+    cfg = check_folder(cfg)
+    with hold_lock(cfg):
+        status = {"format": "hades-backup-status/1", "run": None, "started": stamp(now()),
+                  "finished": None, "ok": False, "server_version": None, "tool_version": None,
+                  "databases": {}, "gone": {}, "all_gone": None, "pruned": 0, "prune_errors": []}
+        try:
+            back_up_all(cfg, status)
+        except BaseException as error:
+            # Refused, broken or stopped: the last run's "ok" must not stand.
+            status.update(ok=False, error=describe(error))
+            try:
+                write_status(cfg, status)
+            except OSError as second:
+                log(f"the status could not be written: {describe(second)}")
+            raise
+        write_status(cfg, status)
+    return status["ok"], status
+
+
+# --- list, verify, check ----------------------------------------------------
+
+def backup_row(backup: Backup) -> dict:
+    """One backup for `list`. A backup whose manifest lacks its facts is not shown as good."""
+    row = {"run": backup.run, "database": backup.database, "ok": False,
+           "finished": backup.finished and stamp(backup.finished),
+           "bytes": None, "documents": None, "collections": None, "graphs": None}
+    if not backup.ok:
+        return row
+    try:
+        manifest = json.loads((backup.path / "manifest.json").read_bytes())
+        counts = {name: c["documents"] for name, c in manifest["collections"].items()}
+        return {**row, "ok": True, "bytes": manifest["bytes"], "documents": sum(counts.values()),
+                "collections": counts, "graphs": manifest["graphs"]}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return row
+
+
+def command_list(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
+    """Every backup folder, good or not, oldest run first. No login and no server."""
+    cfg = check_folder(cfg)
+    return True, {"backups": [backup_row(b) for b in backups(cfg) if args.database in (None, b.database)]}
+
+
+def command_verify(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
+    """Read one backup in full and compare it with its manifest. No login and no server."""
+    cfg = check_folder(cfg)
+    backup = find_backup(cfg, args.database, args.run)
+    result = check_files(backup.path)
+    whole = not (result["changed"] or result["missing"] or result["extra"])
+    return whole, {"database": backup.database, "run": backup.run, **result}
+
+
+def run_records(cfg: Config) -> list[tuple[datetime, str, dict | None]]:
+    """The start, id and run.json of each run, oldest first.
+
+    None in place of the record: the run was killed, is still going, or its
+    record cannot be used.
+    """
+    runs = []
+    for folder in real_folders(cfg.dir / "runs"):
+        try:
+            started = datetime.strptime(folder.name, RUN_FORMAT).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue        # not a run folder
+        try:
+            record = json.loads((folder / "run.json").read_bytes())
+            if not isinstance(record["databases"], dict):
+                raise ValueError("no databases")
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            record = None
+        runs.append((started, folder.name, record))
+    return runs
+
+
+def command_check(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
+    """Say which databases have no fresh good backup, and whether all that had one are gone.
+
+    Reads the run folders and not status.json: this has to notice a job that
+    never started, and such a job writes nothing (s33). A failed last run is told
+    but fails nothing here, because it was the backup unit's own failure.
+    """
+    cfg = check_folder(cfg)
+    hours = cfg.max_age_hours if args.max_age_hours is None else args.max_age_hours
+    arango = Arango(cfg.socket, cfg.user, read_password(cfg.password_file, SHORTEST_PASSWORD))
+    databases = list_databases(arango)
+    moment = now()
+
+    def young(when: datetime) -> bool:
+        # A date ahead of the clock is a wrong date. Taken as young it would
+        # silence this check until that day comes.
+        return timedelta(0) <= moment - when < timedelta(hours=hours)
+
+    items = backups(cfg)
+    fresh = {b.database for b in items if b.ok and young(b.finished)}
+    runs = [run for run in run_records(cfg) if run[0] <= moment]
+    records = [run for run in runs if run[2] is not None]
+    # A database that a fresh run does not list was made after it. A run with an
+    # error may have stopped before it came to a database, so it excuses none:
+    # a job that is cut off every night would otherwise never show (s33).
+    complete = [record for record in records if "error" not in record[2]]
+    listed = complete[-1][2]["databases"] if complete and young(complete[-1][0]) else databases
+    stale = [name for name in databases if name not in fresh and name in listed]
+    # A killed run or a power loss leaves a run folder without a record. Told of
+    # the run before it, a person would read that all is well (s33). It may also
+    # be a run that is still going. The lock would tell, but taking it here could
+    # make a run that starts right now refuse.
+    newest, last = runs[-1][1:] if runs else (None, None)
+    # Seen before any run has met it, and as the last run saw it. Not when that run
+    # says it saw an earlier backup of a database that is there: it may have
+    # replaced that one, and this check would then fail night after night.
+    lost = all_gone(items, set(databases), None)
+    if last is None or last.get("all_gone") is not False:
+        lost = lost or all_gone(items, set(databases), newest)
+    if lost:
+        log(f"failed: {ALL_GONE}")
+    ok = bool(records) and not stale and not lost
+    return ok, {"ok": ok, "checked": len(databases), "stale": stale, "all_gone": lost,
+                "gone": last_copies(items, set(databases)), "newest_run": newest,
+                "last_run_ok": (last is not None and last.get("ok") is True) if runs else None, "max_age_hours": hours}
+
+
+# --- init-account -----------------------------------------------------------
+
+def check_password_place(cfg: Config, args: argparse.Namespace) -> None:
+    """Refuse what would stop the new password file, before the account is touched."""
+    path = cfg.password_file
+    try:
+        if args.root_password_file is not None:
+            with contextlib.suppress(FileNotFoundError):
+                # It would be replaced, and may be the only copy (s33).
+                if os.path.samefile(args.root_password_file, path):
+                    raise Refused(f"HADES_BACKUP_PASSWORD_FILE leads to {ROOT_PASSWORD_FILE}, "
+                                  "which holds the root password")
+        with open_checked(path.parent, f"the password file {path}") as (_, folder):
+            if exists(folder, path.name) and stat.S_ISDIR(
+                    os.stat(path.name, dir_fd=folder, follow_symlinks=False).st_mode):
+                raise Refused(f"the password file {path} is not a file")
+    except OSError as error:
+        raise Refused(f"the password file {path} cannot be written: {error.strerror}") from None
+
+
+def made_here(root: Arango, account: str) -> bool:
+    """Whether init-account made this account. It leaves its mark on each one."""
+    extra = ask(root, account_path(account)).get("extra")
+    return isinstance(extra, dict) and extra.get("made_by") == MADE_BY
+
+
+def set_password(root: Arango, account: str, password: str) -> bool:
+    """Make the account, or give the one made here before this password. True if it was made.
+
+    Refused, with nothing changed, when somebody else made the account. A wrong
+    HADES_BACKUP_USER would otherwise reset a person's password, and let that
+    account read every database (s33).
+    """
+    if change(root, "POST", "/_api/user",
+              {"user": account, "passwd": password, "active": True, "extra": {"made_by": MADE_BY}},
+              (201, 409)) == 201:
+        return True
+    if not made_here(root, account):
+        raise Refused(f"the account {account} exists and was not made by init-account, so it was not changed; "
+                      "name another account with HADES_BACKUP_USER, or remove that one by hand")
+    change(root, "PATCH", account_path(account), {"passwd": password, "active": True}, (200,))
+    return False
+
+
+def file_holds(path: Path, password: str) -> bool:
+    try:
+        return read_password(path) == password
+    except Refused:
+        return False
+
+
+def command_init_account(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
+    """Make the read-only backup account, or give it a new password, and write its file."""
+    if cfg.user in ("root", "hades"):
+        # Theirs are the passwords that the server and the daemon are used with (s33).
+        raise Refused(f"HADES_BACKUP_USER is {cfg.user}; the backup account must be one of its own")
+    # The POST has the name in its body, so it would make an account that no
+    # later request can address (s33).
+    path_segment("account", cfg.user)
+    root = Arango(cfg.socket, "root", root_password(args, os.environ))
+    check_password_place(cfg, args)
+    # A server that is not there, or a wrong login, shows here and changes nothing.
+    list_accounts(root)
+    password = secrets.token_urlsafe(32)
+    _passwords.add(password)
+    grants = {"_system": "ro", "*": "ro"}
+    state = None
+    try:
+        # The file first: a full disk must show before the account's password changes.
+        with open_checked(cfg.password_file.parent) as (_, folder), \
+                private_file(folder, cfg.password_file.name, (password + "\n").encode()):
+            state = "may have"
+            created = set_password(root, cfg.user, password)
+            state = "has"
+            for database, grant in grants.items():
+                set_grant(root, cfg.user, database, grant)
+    except BaseException as error:
+        # A stop too. A refusal in here comes before any change. The file itself
+        # is asked, because a failure can also come after the move, and then
+        # nothing is lost.
+        if state is None or isinstance(error, Refused) or file_holds(cfg.password_file, password):
+            raise
+        raise ChangeError(f"{describe(error)}. On the server the account {cfg.user} {state} a new password, "
+                          f"and it is not in the password file {cfg.password_file}. "
+                          "Run init-account again, or backups cannot log in.") from None
+    return True, {"user": cfg.user, "created": created, "grants": grants,
+                  "password_file": str(cfg.password_file)}
+
+
+# --- restore ----------------------------------------------------------------
+
+def check_names(cfg: Config, database: str, new: str) -> None:
+    if database == "_system":
+        # Its accounts and grants would take the place of the server's own.
+        raise Refused("_system is never backed up, so it cannot be restored")
+    # The rule of is_valid_db_name() in the MCP server, so that a copy can be
+    # served later. _system passes that rule and is refused by name.
+    if new == "_system" or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", new):
+        raise Refused(f"--as {new!r} is not a name for a copy: it takes 1 to 64 letters, digits, _ and -, "
+                      "and never _system")
+    if cfg.user == "hades":
+        # The backup account keeps its access to a copy. The daemon's must not:
+        # a copy may be a user's private database (s33).
+        raise Refused("HADES_BACKUP_USER is hades, and a restore would leave the copy open to it")
+
+
+def has_facts(manifest) -> bool:
+    """Whether a manifest says all that compare_copy() compares with."""
+    try:
+        collections, graphs = manifest["collections"], manifest["graphs"]
+        return (len(collections) > 0 and isinstance(graphs, list) and all(isinstance(g, str) for g in graphs)
+                and all(type(c["type"]) is int and type(c["documents"]) is int and isinstance(c["indexes"], list)
+                        and all(isinstance(i["type"], str) and isinstance(i["fields"], list) for i in c["indexes"])
+                        for c in collections.values()))
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
+def check_backup(backup: Backup) -> dict:
+    """The manifest of a backup that can be restored and compared. Else Refused (s33)."""
+    try:
+        manifest = json.loads((backup.path / "manifest.json").read_bytes())
+    except (OSError, ValueError, RecursionError):
+        manifest = None
+    if not has_facts(manifest):
+        raise Refused(f"the manifest in {backup.path} does not say what a restore must bring back")
+    try:
+        # compare_copy() asks for each by name. Found out there, it would cost
+        # the person a copy to remove (s33).
+        for name in manifest["collections"]:
+            path_segment("collection", name)
+    except Refused as error:
+        raise Refused(f"the backup in {backup.path} cannot be restored: {error}") from None
+    try:
+        found = check_files(backup.path)
+    except DumpError as error:
+        raise Refused(describe(error)) from None
+    wrong = [f"{name} is {kind}" for kind in ("changed", "missing", "extra") for name in found[kind]]
+    if wrong:
+        more = f", and {len(wrong) - 1} more" if len(wrong) > 1 else ""
+        raise Refused(f"the backup in {backup.path} is not as its manifest says: {wrong[0]}{more}; "
+                      "see hades-backup verify")
+    return manifest
+
+
+def name_taken(new: str) -> Refused:
+    return Refused(f"the database {new!r} exists, and a restore goes only into a new one")
+
+
+def create_copy(root: Arango, new: str) -> None:
+    """Make the empty target. Returns only when the server says that this call made it.
+
+    Refused: nothing was made. After any other error it may be there.
+    """
+    status, _ = root.request("POST", "/_api/database", {"name": new})
+    if status == 409:
+        # Somebody made it after the list was read.
+        raise name_taken(new)
+    if 400 <= status < 500:
+        raise Refused(f"ArangoDB answered {status} to the creation of {new!r}, so nothing was made")
+    if status != 201:
+        raise ChangeError(f"ArangoDB answered {status} to POST /_api/database")
+
+
+def close_copy(root: Arango, new: str, accounts: list[str]) -> None:
+    """Shut the accounts out of the copy. ChangeError unless the server took every grant.
+
+    An explicit `none`, because the shared account has rw on _system, and that
+    opens every database without a grant of its own (s33).
+    """
+    failed, last = [], ""
+    for account in accounts:
+        try:
+            set_grant(root, account, new, "none")
+        except (OSError, http.client.HTTPException, ChangeError, Refused) as error:
+            # Refused: no request can name this account, so none was sent for it.
+            # The others are still tried: a copy open to one is better than to all.
+            failed.append(account)
+            last = describe(error)
+    if failed:
+        raise ChangeError(f"{new!r} could not be closed to {', '.join(map(repr, failed))}: {last}")
+
+
+def confirm_closed(root: Arango, new: str, accounts: list[str], closed_to: list[str]) -> None:
+    """Read each grant back, and add the accounts the server holds at `none` to closed_to.
+
+    The report must say what the server holds, not what was asked of it (s33).
+    A ChangeError names the accounts that were not confirmed, and shows nothing
+    of the answers. closed_to is filled as the answers come, so that a stop half
+    way still finds what is known.
+
+    The limit (s33): for an account that had access to the new database before,
+    by a wildcard grant or one of its own, `none` shows that the grant took. For
+    an account that had no access of its own, the server may answer `none`
+    whether or not the grant took, so the answer shows nothing. That an explicit
+    `none` shuts out an account with rw on _system is proven by check 10 of the
+    contract, on a real server, and not by this read-back.
+    """
+    for account in accounts:
+        with contextlib.suppress(OSError, http.client.HTTPException):
+            status, answer = root.request("GET", grant_path(account, new))
+            if status == 200 and answer.get("result") == "none":
+                closed_to.append(account)
+    unsure = [account for account in accounts if account not in closed_to]
+    if unsure:
+        raise ChangeError(f"ArangoDB did not confirm that {new!r} is closed to {', '.join(map(repr, unsure))}")
+
+
+def load_dump(cfg: Config, password: str, backup: Backup, new: str) -> None:
+    # --create-database false: the target is the one create_copy() made, or none.
+    run_to_end("arangorestore", ["--create-database", "false", "--include-system-collections", "true",
+                                 "--input-directory", str(backup.path / "dump")],
+               cfg, "root", password, new)
+
+
+def look(root: Arango, path: str) -> dict:
+    """A GET in the copy. Anything but 200 is a comparison that could not be made."""
+    status, answer = root.request("GET", path)
+    if status != 200:
+        raise DumpError(f"ArangoDB answered {status} to GET {path}")
+    return answer
+
+
+def user_collections(root: Arango, new: str) -> dict[str, int]:
+    """The type of each collection in the copy that is not a system collection."""
+    try:
+        return {entry["name"]: entry["type"] for entry in look(root, inside(new, "collection"))["result"]
+                if not entry["name"].startswith("_")}
+    except (KeyError, TypeError, AttributeError):
+        # Taken as an empty list, it would hide what does not belong there.
+        raise DumpError(f"ArangoDB sent no list of the collections in {new!r}") from None
+
+
+def named_graphs(root: Arango, new: str) -> set[str]:
+    try:
+        return {graph["name"] for graph in look(root, inside(new, "gharial"))["graphs"]}
+    except (KeyError, TypeError):
+        raise DumpError(f"ArangoDB sent no list of the graphs in {new!r}") from None
+
+
+def compare_copy(root: Arango, new: str, manifest: dict) -> dict:
+    """Where the copy and the manifest differ, as the data of the result.
+
+    Collections and named graphs are compared both ways. The manifest has no
+    hash of its own, and until the grants were set the copy was open to the
+    shared account, so what is there and not listed counts too (s33).
+    Indexes only one way: the server makes some by itself.
+
+    System collections are left out: a new database fills some by itself, so
+    their counts prove nothing. The named graphs are in one of them, and are
+    compared by name.
+    """
+    collections, differences, warnings = {}, [], []
+    expected = {name: facts for name, facts in manifest["collections"].items() if not name.startswith("_")}
+    there = user_collections(root, new)
+    for name, facts in sorted(expected.items()):
+        segment = path_segment("collection", name)
+        found = look(root, inside(new, f"collection/{segment}/count")).get("count") if name in there else None
+        counts = {"expected": facts["documents"], "found": found}
+        collections[name] = counts
+        if counts["found"] != counts["expected"]:
+            differences.append({"collection": name, **counts})
+        if name not in there:
+            continue        # its type and its indexes are gone with it
+        if there[name] != facts["type"]:
+            differences.append({"collection": name, "expected_type": facts["type"], "found_type": there[name]})
+        indexes = look(root, inside(new, f"index?collection={segment}"))
+        have = [(index["type"], index["fields"]) for index in indexes.get("indexes", [])]
+        for index in facts["indexes"]:
+            same = (index["type"], index["fields"])
+            if same in have:
+                # Used up: two on the same fields (one unique, one not) need two.
+                have.remove(same)
+                continue
+            missing = {"name": index.get("name"), "type": index["type"], "fields": index["fields"]}
+            # A vector index can be built again from the vectors, so it is no lost data.
+            (warnings if index["type"] == "vector" else differences).append(
+                {"collection": name, "missing_index": missing})
+    differences += [{"extra_collection": name} for name in sorted(set(there) - set(expected))]
+    graphs = named_graphs(root, new)
+    differences += [{"missing_graph": name} for name in manifest["graphs"] if name not in graphs]
+    differences += [{"extra_graph": name} for name in sorted(graphs - set(manifest["graphs"]))]
+    return {"collections": collections, "differences": differences, "warnings": warnings}
+
+
+def open_accounts(cfg: Config, root: Arango) -> list[str]:
+    """The accounts that keep their access to a copy: root, and the backup account if it is there.
+
+    Refused, before the copy is made, for what would only show after it (s33):
+    an account of the server that no request can name, and so none can close out,
+    and a HADES_BACKUP_USER that names an account of somebody else.
+    """
+    accounts = list_accounts(root)
+    problems = []
+    for account in accounts:
+        try:
+            path_segment("account", account)
+        except Refused as error:
+            problems.append(str(error))
+    if problems:
+        raise Refused("the copy could not be closed to every account, so nothing was made: " + "; ".join(problems))
+    if cfg.user == "root" or cfg.user not in accounts:
+        return ["root"]
+    if not made_here(root, cfg.user):
+        raise Refused(f"HADES_BACKUP_USER names the account {cfg.user}, which was not made by init-account, "
+                      "and a restore would leave the copy open to it")
+    return ["root", cfg.user]
+
+
+@dataclass
+class Copy:
+    """What is known of the copy while a restore goes on, for the text of a failure."""
+    name: str
+    allowed: list[str]
+    made: bool = False
+    # The accounts whose `none` the server took, or None before it took them all.
+    granted: list[str] | None = None
+    loaded: bool = False
+    # Whether the accounts were listed again after the load.
+    looked_again: bool = False
+    # Those of `granted` that the server then confirmed. Nothing is loaded before
+    # the two are the same.
+    closed_to: list[str] = field(default_factory=list)
+
+    def what_is_left(self) -> str:
+        """For a restore that failed after it asked for the copy. It stays: nothing here drops (#118)."""
+        later = "As long as it is there, each run counts it as failed."
+        if not self.made:
+            return (f"The copy {self.name!r} may be there, empty and closed to nobody. "
+                    f"If it is there, a person removes it by hand. {later}")
+        unsure = [account for account in self.granted or [] if account not in self.closed_to]
+        if self.granted is None:
+            state = "is empty and was not closed to every account"
+        elif unsure and self.loaded:
+            state = f"is loaded and is not confirmed as closed to {', '.join(map(repr, unsure))}"
+        elif unsure:
+            state = "is empty and is not confirmed as closed to every account"
+            if self.closed_to:
+                state += f"; the server confirms only {', '.join(map(repr, self.closed_to))}"
+        else:
+            state = f"is closed to every account but {' and '.join(self.allowed)}"
+            if not self.looked_again:
+                state += "; an account made after the load began was not looked for"
+        return f"The copy {self.name!r} is left as it is. It {state}; a person removes it by hand. {later}"
+
+
+def close_to_late_accounts(root: Arango, copy: Copy) -> None:
+    """After the load: shut out the accounts that were made since the first list (s33).
+
+    One with a wildcard grant or rw on _system could otherwise open the copy.
+    """
+    late = [name for name in list_accounts(root) if name not in copy.allowed and name not in copy.granted]
+    copy.looked_again = True
+    copy.granted = [*copy.granted, *late]
+    close_copy(root, copy.name, late)
+    confirm_closed(root, copy.name, late, copy.closed_to)
+
+
+def command_restore(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
+    """Load a backup into a new database, closed to everyone, and compare it.
+
+    Every refusal comes before the first write on the server. From create_copy()
+    on, whatever fails leaves the copy and its mark, and the text names the copy.
+    """
+    check_names(cfg, args.database, args.as_name)
+    password = root_password(args, os.environ)
+    cfg = check_folder(cfg)
+    with hold_lock(cfg, "restore"):
+        return restore(cfg, args, password)
+
+
+def restore(cfg: Config, args: argparse.Namespace, password: str) -> tuple[bool, dict]:
+    new = args.as_name
+    backup = find_backup(cfg, args.database, args.run)
+    manifest = check_backup(backup)
+    root = Arango(cfg.socket, "root", password)
+    if new in list_databases(root):
+        raise name_taken(new)
+    # A tool that is missing or of another version, found out later, would cost
+    # the person a copy to remove (s33).
+    check_versions(server_version(root), "arangorestore", tool_version("arangorestore"))
+    copy = Copy(new, open_accounts(cfg, root))
+    set_mark(cfg, new, backup)
+    stuck = None
+    try:
+        create_copy(root, new)
+        # A stop that lands right here finds "may be there", which is true (s33).
+        copy.made = True
+        # Asked again: an account may have been made since the look before the create.
+        others = [name for name in list_accounts(root) if name not in copy.allowed]
+        close_copy(root, new, others)
+        copy.granted = others
+        confirm_closed(root, new, others, copy.closed_to)
+        copy.loaded = True      # in part, as soon as the tool starts
+        load_dump(cfg, password, backup, new)
+        close_to_late_accounts(root, copy)
+        found = compare_copy(root, new, manifest)
+        if not found["differences"]:
+            try:
+                clear_mark(cfg, new)
+            except (OSError, Refused) as error:
+                stuck = describe(error)
+    except BaseException as error:
+        if isinstance(error, Refused) and not copy.made:
+            # Nothing was made here, so a database of that name is somebody's own.
+            try:
+                clear_mark(cfg, new)
+            except (OSError, Refused) as second:
+                log(f"remove the file {mark_path(cfg, new)} by hand: {describe(second)}")
+            raise
+        # A stop too, and a refused question: by now this is a failure.
+        raise ChangeError(f"{describe(error)}. {copy.what_is_left()}") from None
+    if stuck:
+        raise ChangeError(f"{new!r} is restored and matches the backup, but its mark could not be removed: {stuck}. "
+                          f"Remove the file {mark_path(cfg, new)}, or no run backs {new!r} up")
+    data = {"database": args.database, "restored_as": new, "run": backup.run, **found,
+            "closed_to": sorted(copy.closed_to)}
+    if found["differences"]:
+        # The tool ended well and the copy is still not the backup (s33).
+        log(f"failed: {new!r} differs from the backup in {len(found['differences'])} places. {copy.what_is_left()}")
+        return False, data
+    log(f"{args.database!r} from run {backup.run} is restored as {new!r}.")
+    log("Only root can open it" + (f", and {cfg.user} can read it." if len(copy.allowed) > 1 else "."))
+    log("No grant comes out of a backup, so give its owner access by hand. The backup runbook says how, "
+        'also for a database that "hades user" made.')
+    return True, data
+
+
+# --- alert ------------------------------------------------------------------
+
+def last_run_sentence(cfg: Config) -> str:
+    """What status.json says of the last run, in counts alone (s33).
+
+    The line may go to an outside service, so no name and no text of the file
+    gets into it, only a run id that looks like one. Nothing about the file, or
+    its absence, may stop the alert.
+    """
+    if cfg.dir_refused:
+        # The status in some other folder is not the failed run's (s33).
+        return "The status file cannot be read."
+    try:
+        # O_NONBLOCK: a pipe in its place must not hang the alert.
+        flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW
+        with open(os.open(cfg.dir / "status.json", flags), "rb") as handle:
+            status = json.loads(handle.read())
+        run = status["run"]
+        if run is None:
+            return "The last run was refused before it started."
+        if not RUN_NAME.fullmatch(run):
+            raise ValueError("not a run id")
+        # A run writes this only when it was cut off or lost its own record. Its
+        # counts would then say less than what went wrong.
+        if "error" in status:
+            return f"Last run {run} did not finish cleanly."
+        results = list(status["databases"].values())
+        failed = sum(1 for result in results
+                     if not (result.get("ok") is True and result.get("export_ok") is True))
+        counts = f"Last run {run}: {failed} of {len(results)} databases failed"
+        # Its texts hold names and paths, so only that there are some is told.
+        unpruned = status.get("prune_errors")
+        if isinstance(unpruned, list) and unpruned:
+            return f"{counts}, and old backups could not be removed."
+        # "0 failed" must not stand for a run that says it is not ok (s33).
+        if status.get("ok") is not True and not failed:
+            return f"Last run {run} did not finish cleanly."
+        return f"{counts}."
+    except FileNotFoundError:
+        return "No run is recorded."
+    except Exception:
+        return "The status file cannot be read."
+
+
+def last_run_in_time(cfg: Config) -> str:
+    """last_run_sentence(), but a disk that hangs cannot hold up the alert (s33).
+
+    A read there may never return, and no signal ends a process in a disk wait.
+    So a child does the read, and this process waits STATUS_SECONDS for its
+    answer and never for its end. A thread would not do: Python waits for it, and
+    a process with a thread in a disk wait does not go away.
+    """
+    unread = "The status file cannot be read."
+    try:
+        answer, given = os.pipe()
+    except OSError:
+        return unread
+    try:
+        child = os.fork()
+    except OSError:
+        os.close(answer)
+        os.close(given)
+        return unread
+    if child == 0:
+        # Always out through _exit(): nothing of the parent's may run twice.
+        try:
+            # A child that stays must not keep the pipes of whoever reads our output.
+            null = os.open(os.devnull, os.O_RDWR)
+            for number in (0, 1, 2):
+                os.dup2(null, number)
+            os.write(given, last_run_sentence(cfg).encode("ascii"))
+        finally:
+            os._exit(0)
+    os.close(given)
+    try:
+        if not select.select([answer], [], [], STATUS_SECONDS)[0]:
+            return "The status file could not be read in time."
+        # One short write, so it comes whole. Nothing at all: the child died.
+        return os.read(answer, 1024).decode("ascii") or unread
+    finally:
+        os.close(answer)
+        with contextlib.suppress(OSError):
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, os.WNOHANG)
+
+
+def send_line(command: str, line: str) -> str | None:
+    """Give the line to the notify command, on its stdin. Returns what went wrong.
+
+    No text here shows the command: its arguments may hold a token.
+    """
+    try:
+        done = run_child(shlex.split(command), tool_env(), NOTIFY_SECONDS, (line + "\n").encode("ascii"))
+    except subprocess.TimeoutExpired:
+        return f"the notify command did not end within {NOTIFY_SECONDS} seconds"
+    except (OSError, ValueError, IndexError):
+        # ValueError: a quote without its pair. IndexError: no command at all.
+        return "the notify command cannot be started; see HADES_BACKUP_NOTIFY"
+    return None if done.returncode == 0 else f"the notify command exited {done.returncode}"
+
+
+def command_alert(cfg: Config, args: argparse.Namespace) -> tuple[bool, dict]:
+    """Send one line about a failed unit. For systemd's OnFailure=.
+
+    It calls neither check_folder() nor ArangoDB: it has to speak when the disk
+    or the server is what is gone (s33).
+    """
+    if not re.fullmatch(r"[A-Za-z0-9@._:\\-]{1,256}", args.unit):
+        raise Refused("the unit name must be 1 to 256 letters, digits and @ . _ : - \\")
+    line = (f"HADES backup: {args.unit} failed. {last_run_in_time(cfg)} "
+            'Run "hades-backup check" on the backend host.')
+    # Always, so the journal has it when nothing is set or the command fails.
+    log(line)
+    if cfg.refused:
+        # After the line, so the journal has it, and before any command: also one
+        # from the environment. No unit loads the settings file, but a person who
+        # runs this by hand can name another file or carry a setting there.
+        raise Refused(cfg.refused)
+    if cfg.notify is None:
+        return True, {"line": line, "sent": False}
+    problem = send_line(cfg.notify, line)
+    if problem:
+        log(f"failed: {problem}")
+        return False, {"line": line, "sent": False, "error": problem}
+    return True, {"line": line, "sent": True}
+
+
+COMMANDS = {"run": command_run, "export": command_export, "list": command_list,
+            "verify": command_verify, "check": command_check, "alert": command_alert,
+            "init-account": command_init_account, "restore": command_restore}
+
+
+def whole_number(text: str) -> int:
+    if not re.fullmatch(r"[0-9]{1,9}", text):
+        raise ValueError("not a whole number")      # Parser.error() shows neither text
+    return int(text)
+
+
+class Parser(argparse.ArgumentParser):
+    """A parser whose errors show nothing that was typed (s33).
+
+    A person may type a password after a flag that does not exist, or in the
+    place of another argument, and argparse would print it back. The subcommands
+    get this class too: add_subparsers() takes it from their parent.
+    """
+
+    def error(self, message: str):
+        # `message` is dropped whole: most of argparse's texts quote an argument.
+        self.exit(2, f"{self.format_usage()}{self.prog}: error: the arguments could not be read; they are not "
+                     "shown here, because one of them may be a password\n")
+
+
+def main(argv: list[str]) -> int:
+    os.umask(0o077)
+    parser = Parser(prog="hades-backup", description="Back up every ArangoDB database.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("run", help="back up every database now")
+    export = commands.add_parser("export", help="write the plain export of a kept backup")
+    export.add_argument("--database", required=True, help="the database to export")
+    export.add_argument("--run", help="the run to export from; the newest good backup by default")
+    export.add_argument("--out", required=True, help="a new or empty folder")
+    listing = commands.add_parser("list", help="show every backup")
+    listing.add_argument("--database", help="only this database")
+    verify = commands.add_parser("verify", help="compare a backup's files with its manifest")
+    verify.add_argument("--database", required=True, help="the database whose backup to read")
+    verify.add_argument("--run", help="the run to read; the newest good backup by default")
+    check = commands.add_parser("check", help="fail when a database has no fresh good backup")
+    check.add_argument("--max-age-hours", type=whole_number, metavar="N",
+                       help="when a backup is stale, a whole number; HADES_BACKUP_MAX_AGE_HOURS by default")
+    alert = commands.add_parser("alert", help="send one line about a failed unit")
+    alert.add_argument("unit", help="the systemd unit that failed")
+    # allow_abbrev=False: --root-password would pass for --root-password-file, and
+    # the refusal of a file that cannot be read would name the password after it.
+    # Now it is an unknown argument, and Parser.error() does not show it (s33).
+    init = commands.add_parser("init-account", allow_abbrev=False,
+                               help="make the read-only backup account and its password file")
+    restore = commands.add_parser("restore", allow_abbrev=False,
+                                  help="load a backup into a new database, closed to everyone, and check it")
+    restore.add_argument("--database", required=True, help="the database whose backup to load")
+    restore.add_argument("--as", dest="as_name", required=True, metavar="NEW", help="the name of the copy")
+    restore.add_argument("--run", help="the run to load; the newest good backup by default")
+    for command in (init, restore):
+        command.add_argument("--root-password-file", metavar="FILE",
+                             help="a private file with ArangoDB's root password; ARANGO_ROOT_PASSWORD by default")
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        # parse_args() would name the whole script here and not the subcommand.
+        commands.choices[args.command].error("unknown arguments")
+    try:
+        cfg = load_config(os.environ, lenient=args.command == "alert")
+        success, data = COMMANDS[args.command](cfg, args)
+    except Refused as error:
+        text = describe(error)
+        log(f"refused: {text}")
+        envelope(args.command, False, {"refused": text})
+        return 2
+    except (Exception, KeyboardInterrupt) as error:
+        text = describe(error)
+        log(f"failed: {text}")
+        envelope(args.command, False, {"error": text})
+        return 1
+    envelope(args.command, success, data)
+    return 0 if success else 1
+
+
+def hung_up(number, frame):
+    # A closed terminal can send two, one from the shell and one from the kernel.
+    # The second must not cut the clearing up short (s33).
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    # `systemctl stop` sends SIGTERM. As an interrupt it stops the tool and
+    # records the run as failed; by default Python would just vanish.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    # A dropped connection sends SIGHUP, and the tool, in a session of its own,
+    # would go on with nobody watching (s33). Under nohup it is ignored already.
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, hung_up)
+    sys.exit(main(sys.argv[1:]))

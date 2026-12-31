@@ -23,18 +23,6 @@ type Row = (&'static str, &'static str, AccessTier, WriteScope);
 /// its tier and where it writes.
 const TABLE: &[Row] = &[
     // Reading desk
-    (
-        "reading.chat",
-        r#"{"action":"config"}"#,
-        AccessTier::Admin,
-        WriteScope::Other,
-    ),
-    (
-        "reading.exchange_context",
-        r#"{"exchange_id":"e"}"#,
-        AccessTier::Agent,
-        WriteScope::None,
-    ),
     ("reading.read", "{}", AccessTier::Agent, WriteScope::None),
     (
         "reading.capabilities",
@@ -164,7 +152,7 @@ const TABLE: &[Row] = &[
     ),
     (
         "db.create_index",
-        r#"{"collection":"c","dimension":1}"#,
+        r#"{"collection":"c","force":true}"#,
         AccessTier::Admin,
         WriteScope::Other,
     ),
@@ -433,6 +421,39 @@ const TABLE: &[Row] = &[
         AccessTier::Agent,
         WriteScope::None,
     ),
+    // Home map
+    ("home.list", "{}", AccessTier::Agent, WriteScope::None),
+    (
+        "home.apply",
+        r#"{"revision":0,"ops":[]}"#,
+        AccessTier::Provisioning,
+        WriteScope::Other,
+    ),
+    (
+        "home.choose",
+        "{}",
+        AccessTier::Provisioning,
+        WriteScope::Other,
+    ),
+    (
+        "home.put",
+        r#"{"key":"00000000000000aa","sha256":"0","size":0,"mtime":"m"}"#,
+        AccessTier::Provisioning,
+        WriteScope::Other,
+    ),
+    // A dry run changes nothing, and needs the same tier and scope.
+    (
+        "home.ingest",
+        r#"{"dry_run":true}"#,
+        AccessTier::Provisioning,
+        WriteScope::Other,
+    ),
+    (
+        "home.forget",
+        r#"{"dry_run":true}"#,
+        AccessTier::Provisioning,
+        WriteScope::Other,
+    ),
     // Codebase
     ("codebase.stats", "{}", AccessTier::Agent, WriteScope::None),
 ];
@@ -457,12 +478,21 @@ const AGENT_TIER_WRITES: &[&str] = &[
 /// nothing: it only reads, or the handler refuses it. A scope belongs to the
 /// command and not to its params, so these are refused as the row is.
 const WRITING_FORMS: &[(&str, &str)] = &[
-    ("reading.chat", r#"{"action":"open","id":"b"}"#),
     (
         "reading.propose",
         r#"{"session":"s","request_id":"r","expected_revision":0,"actor":"a","action":{"action":"propose","id":"p","draft":{"title":"t","note":"n","standing":"s","highlight":"h","basis":"b","inferred":false}}}"#,
     ),
     ("db.graph.drop", r#"{"name":"g","force":true}"#),
+    (
+        "home.choose",
+        r#"{"set":[{"node":"root","rule":"include"}]}"#,
+    ),
+    ("home.ingest", "{}"),
+    (
+        "home.ingest",
+        r#"{"files":["00000000000000000000000000000001"]}"#,
+    ),
+    ("home.forget", "{}"),
     ("task.update", r#"{"key":"k","status":"closed"}"#),
     ("task.dep", r#"{"key":"k","add":"d"}"#),
     ("task.dep", r#"{"key":"k","remove":"d"}"#),
@@ -521,7 +551,7 @@ fn every_command_has_a_row() {
     // Review Focus 1.
     let names = every_wire_name();
     assert!(
-        names.len() >= 77,
+        names.len() >= 79,
         "serde listed only {} commands",
         names.len()
     );
@@ -636,6 +666,8 @@ async fn an_agent_reads_and_writes_its_workspace() {
             "GET collection/c/count",
         ),
         (request("task.list", "{}"), "POST cursor"),
+        (request("home.list", "{}"), "POST cursor"),
+        (request("home.list", r#"{"chosen":true}"#), "POST cursor"),
         (
             request("workspace.read", r#"{"operation":{"op":"list"}}"#),
             "POST cursor",

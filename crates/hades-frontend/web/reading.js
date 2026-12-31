@@ -1,34 +1,13 @@
-import { ReadingChat } from '/reading-chat.js';
 import * as pdfjs from '/vendor/pdf.mjs';
 pdfjs.GlobalWorkerOptions.workerSrc='/vendor/pdf.worker.mjs';
 const $=id=>document.getElementById(id);
 let state=null,source=null,pdf=null,page=1,structured=true,busy=false,selectedAnchor=null,reviewing=null,database='',generation=0,figureMode=false,returnBlock=null,sideBySide=false,viewScroll={},splitScroll={},editingPassage=null,passageViews={};
 const boundaryDrafts=new Map();
-// Loading can temporarily clear the binding without deselecting its URL target.
-function syncReadingConversation(binding, {restoring=false}={}) {
- const link=$('chat-workspace-link');link.hidden=!binding;
- const previous=new URLSearchParams(location.search);
- const conversation=binding?._key||(restoring&&previous.get('session')===state?.id?previous.get('conversation'):null);
- const params=new URLSearchParams();
- if(conversation)params.set('conversation',conversation);
- if(state)params.set('session',state.id);
- if(binding){
-  link.href='/?'+new URLSearchParams({db:database,graph:state.graph,conversation:binding._key});
- }
- history.replaceState(null,'', '/reading'+(params.size?'?'+params:''));
+// The URL names the open reading, so a reload returns to it. Any other parameter,
+// such as the conversation an old link carries, is dropped (g9 step 2).
+function syncReadingUrl(){
+ history.replaceState(null,'','/reading'+(state?'?'+new URLSearchParams({session:state.id}):''));
 }
-const readingChat = new ReadingChat({onBinding: syncReadingConversation, api: body => api('chat', body), getState: () => state, getDatabase: () => database,
- getPosition: () => {
-  const pane=sideBySide?$('converted-pane'):document.querySelector('.document');
-  const top=Math.max(0,pane.getBoundingClientRect().top);
-  const block=[...$('reader').querySelectorAll('[data-block]')].find(el=>el.getBoundingClientRect().bottom>top)?.dataset.block;
-  return {page,block:block||returnBlock};
- }, restorePosition: async position => {
-  if (!position || !source) return; page=position.page||1;returnBlock=position.block||null;await renderSource();
-  if(returnBlock)[...$('reader').querySelectorAll('[data-block]')].find(el=>el.dataset.block===returnBlock)?.scrollIntoView({block:'center'});
- }});
-
-readingChat.preferredBinding=new URLSearchParams(location.search).get('conversation');
 
 const pendingKey=db=>'hades.reading.pending.'+encodeURIComponent(db);
 const requestKey=(db,p)=>pendingKey(db)+':'+encodeURIComponent(p.session)+':'+encodeURIComponent(p.request_id);
@@ -69,10 +48,10 @@ function clearReading(){
  for(const id of ['save-bound','advance','prev','next','figure','copy-context','export','outline'])$(id).disabled=true;
  for(const b of document.querySelectorAll('[data-label]'))b.disabled=true;
  $('selection-help').textContent='Choose a document to begin.';$('page-label').textContent='';
- history.replaceState(null,'','/reading');void readingChat.selectReading();
+ syncReadingUrl();
 }
 function checkRemovalDrafts(id){
- if(boundaryDrafts.has(id)||(state?.id===id&&(editingPassage||$('chat-message').value.trim())))throw Error('Save or clear your unfinished edits and chat message before removing this reading.');
+ if(boundaryDrafts.has(id)||(state?.id===id&&editingPassage))throw Error('Save or clear your unfinished edits before removing this reading.');
 }
 async function setArchived(id,archived){
  if(archived)checkRemovalDrafts(id);else checkReadingSwitch();
@@ -96,7 +75,7 @@ async function openSource(sourceHash,title,separate=false){
  await sessions();await load(saved.id);
  status(separate?'Started a separate reading.':'Opened the saved reading. Adding the same document resumes this reading.');
 }
-async function load(id){checkReadingSwitch();generation++;for(const key of ['save-bound','advance','prev','next','figure','copy-context','export','outline'])$(key).disabled=false;$('bound-panel').hidden=false;const loaded=await api(`state?session=${encodeURIComponent(id)}`);state=loaded.state;state.connectivity=loaded.connectivity;source=await api(`state?source_hash=${state.source_hash}`);pdf=null;page=1;selectedAnchor=null;structured=true;sideBySide=false;returnBlock=null;viewScroll={};splitScroll={};editingPassage=null;passageViews={};$('reader').replaceChildren();$('title').textContent=state.title;$('original').hidden=false;$('original').href=`/api/reading/original?source_hash=${state.source_hash}`;syncReadingConversation(readingChat.session===id?readingChat.binding:null,{restoring:true});renderState();await renderSource();void readingChat.selectReading();status(state.archived?'This reading was removed from the desk. Restore it from Removed from desk.':state.stage==='bound'?'Enter IS and IS NOT, then choose Save boundaries and start reading to enable highlighting.':'Drag over source text, then choose a highlight meaning.');}
+async function load(id){checkReadingSwitch();generation++;for(const key of ['save-bound','advance','prev','next','figure','copy-context','export','outline'])$(key).disabled=false;$('bound-panel').hidden=false;const loaded=await api(`state?session=${encodeURIComponent(id)}`);state=loaded.state;state.connectivity=loaded.connectivity;source=await api(`state?source_hash=${state.source_hash}`);pdf=null;page=1;selectedAnchor=null;structured=true;sideBySide=false;returnBlock=null;viewScroll={};splitScroll={};editingPassage=null;passageViews={};$('reader').replaceChildren();$('title').textContent=state.title;$('original').hidden=false;$('original').href=`/api/reading/original?source_hash=${state.source_hash}`;syncReadingUrl();renderState();await renderSource();status(state.archived?'This reading was removed from the desk. Restore it from Removed from desk.':state.stage==='bound'?'Enter IS and IS NOT, then choose Save boundaries and start reading to enable highlighting.':'Drag over source text, then choose a highlight meaning.');}
 async function refresh(){if(!state)return;const id=state.id;const next=await api(`state?session=${encodeURIComponent(id)}`);if(state?.id!==id)return;state=next.state;state.connectivity=next.connectivity;renderState()}
 function acceptedLink(proposal,id){
  const edge=id.startsWith(state.graph+'_edges/');
@@ -118,7 +97,7 @@ $('warnings').replaceChildren(...(source.structured?.warnings||['No structured c
 $('highlights').replaceChildren();for(const h of Object.values(state.highlights)){if(h.removed)continue;const c=element('section',undefined,'card');c.append(element('span',h.label.replaceAll('_',' ').toUpperCase(),'badge'),element('p',h.anchor.exact||(h.anchor.figure_box?'Figure selection (no caption supplied)':'')));if(changedReference(h))c.append(element('p',`Passage corrected: this reference uses revision ${h.anchor.passage_revision||0}. Reveal to review its original text.`,'passage-warning'));const controls=element('div',undefined,'controls');controls.append(button('Reveal',()=>reveal(h.id)),button('Share focus',()=>mutate({action:'focus',references:[h.id]})),button('Write a note',()=>newNote(h)),button('Remove',()=>mutate({action:'remove_highlight',id:h.id})));const select=element('select');select.setAttribute('aria-label','Highlight meaning');for(const l of ['node','is','is_not','question']){const o=element('option',l);o.value=l;o.selected=l===h.label;select.append(o)}select.onchange=()=>run(()=>mutate({action:'recolor',id:h.id,label:select.value}));controls.append(select);c.append(controls);$('highlights').append(c)}
 $('proposals').replaceChildren();$('knowledge').replaceChildren();for(const p of Object.values(state.proposals).sort((a,b)=>state.outline_order.indexOf(a.id)-state.outline_order.indexOf(b.id))){const c=element('section',undefined,'card');c.append(element('strong',p.draft.title),element('p',`${p.status} · revision ${p.revision} · origin: ${p.origin}`,'muted'));if(changedReference(state.highlights[p.draft.highlight]))c.append(element('p','Evidence passage corrected. Review the referenced revision; this note has not been moved.','passage-warning'));if(p.status==='pending'){c.append(element('p',p.draft.note),button('Review exact revision',()=>review(p.id)));$('proposals').append(c)}else if(p.status==='accepted'){c.append(element('p',p.draft.note));if(state.connectivity?.some(v=>v.proposal===p.id&&!v.connected))c.append(element('p','Suspect: the note or its basis path is missing from the graph.','error'));if(state.stage==='outline'&&!p.draft.from){for(const [name,direction]of [['Move up',-1],['Move down',1]])c.append(button(name,async()=>{const proposals=[...state.outline_order],i=proposals.indexOf(p.id),j=i+direction;if(j<0||j>=proposals.length)return;[proposals[i],proposals[j]]=[proposals[j],proposals[i]];await mutate({action:'order_outline',proposals})}))}if(!p.draft.is||!p.draft.is_not)c.append(element('p','One or more node boundaries remain unresolved.','muted'));for(const id of p.created_ids){const a=element('a',id);a.href=acceptedLink(p,id);a.target='_blank';c.append(a,element('br'))}c.append(button('Reveal evidence',()=>reveal(p.draft.highlight)));$('knowledge').append(c)}else{$('proposals').append(c)}}
 $('pins').replaceChildren();for(const [name,pins]of Object.entries(state.pins)){const section=element('section');section.append(element('h3',name));section.append(button('Next unread pin',async()=>{const i=pins.findIndex(p=>!p.seen);if(i<0)throw Error('Every pin in this set has been seen');await reveal(pins[i].reference);await mutate({action:'seen',name,index:i})}));pins.forEach((p,i)=>section.append(button(`${p.seen?'✓':'○'} ${i+1}. ${p.note}`,async()=>{await reveal(p.reference);await mutate({action:'seen',name,index:i})})));$('pins').append(section)}
-syncConverted();paintHighlights();readingChat.updateContext();
+syncConverted();paintHighlights();
 }
 const editableKinds=new Set(['text','title','section_header','caption','list_item','footnote','page_header','page_footer','reference']);
 function passageRevision(id){return state?.corrections?.[id]?.at(-1)?.revision||0;}
@@ -297,7 +276,7 @@ function edited(){return {...reviewing.draft,title:$('draft-title').value,note:$
 $('save-draft').onclick=()=>run(async()=>{await mutate({action:'edit',id:reviewing.id,proposal_revision:reviewing.revision,draft:edited()});$('editor').close();review(reviewing.id)});
 $('accept').onclick=()=>run(async()=>{if(JSON.stringify(edited())!==JSON.stringify(reviewing.draft))throw Error('Save your edits, then review the new revision before accepting.');await mutate({action:'accept',id:reviewing.id,proposal_revision:reviewing.revision});$('editor').close();tab('knowledge')});
 $('reject').onclick=()=>run(async()=>{await mutate({action:'reject',id:reviewing.id,proposal_revision:reviewing.revision});$('editor').close()});
-function tab(name){for(const b of document.querySelectorAll('[data-tab]'))b.classList.toggle('active',b.dataset.tab===name);for(const n of ['highlights','proposals','knowledge','chat'])$(n).hidden=n!==name}
+function tab(name){for(const b of document.querySelectorAll('[data-tab]'))b.classList.toggle('active',b.dataset.tab===name);for(const n of ['highlights','proposals','knowledge'])$(n).hidden=n!==name}
 for(const b of document.querySelectorAll('[data-tab]'))b.onclick=()=>tab(b.dataset.tab);
 for(const field of ['bound-is','bound-not'])$(field).oninput=()=>{if(state)boundaryDrafts.set(state.id,{is:$('bound-is').value,is_not:$('bound-not').value});};
 async function saveBoundaries(){

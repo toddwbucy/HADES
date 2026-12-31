@@ -13,6 +13,7 @@ pub mod embedding_profile;
 pub mod figures;
 pub mod graph;
 pub mod graphable;
+pub mod home;
 pub mod ingest_jobs;
 pub mod ingest_routing;
 pub mod persephone;

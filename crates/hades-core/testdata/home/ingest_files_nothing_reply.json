@@ -1,0 +1,9 @@
+{
+  "job_id": null,
+  "status": "nothing_to_read",
+  "database": "alpha_kb",
+  "not_read": [
+    { "key": "3f8a1c5e9b2d4760a1c3e5f7092b4d68", "reason": "needs_bytes" },
+    { "key": "5c0e7a21d9f64b8a93c1e4d6a8b02f75", "reason": "current" }
+  ]
+}

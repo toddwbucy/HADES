@@ -25,9 +25,11 @@ use tokio::time::timeout;
 use hades_core::config::HadesConfig;
 use hades_core::db::ArangoPool;
 use hades_core::dispatch::DaemonResponse;
+use hades_core::home::files::UserFiles;
 use hades_core::service::{self, ConnectionPolicy};
 
 use super::mcp_server;
+use super::mcp_user_files::{UserFilesOptions, UserFilesRoot};
 
 /// Options for the optional LAN MCP endpoint (#155).
 #[derive(Debug, Clone)]
@@ -67,8 +69,12 @@ pub struct McpOptions {
     pub provision_ingest_roots: Vec<std::path::PathBuf>,
     /// Directories `db_figure` may read a picture's source file from
     /// (`--mcp-attach-root`). Empty means the ingest roots; with those empty
-    /// too, the endpoint serves no picture.
+    /// too, a client sees only the pictures in its own part of `user_files`,
+    /// and one without a part sees none.
     pub attach_roots: Vec<std::path::PathBuf>,
+    /// Where the files that users upload are kept (g13 step 2). `None` keeps
+    /// none.
+    pub user_files: Option<UserFilesOptions>,
     /// Origin allowlist from `--mcp-allowed-origin`; empty defers to the
     /// environment, then the config file.
     pub allowed_origins: Vec<String>,
@@ -160,7 +166,8 @@ fn mcp_policy(opts: &McpOptions) -> Result<ConnectionPolicy> {
     // (design section 8): a picture an agent could have ingested is one it may
     // see. This holds for every policy above, the agent-only one included.
     // With neither flag the list is empty, which on this transport permits no
-    // picture at all.
+    // picture. `policy_for` then adds a client's own folder of uploaded files to
+    // that client's list (g13 step 2).
     //
     // Blank entries are dropped first: a bare `--mcp-attach-root=` or an empty
     // `HADES_MCP_ATTACH_ROOTS=` is one empty value after clap's delimiter, and
@@ -293,13 +300,38 @@ struct PreparedMcp {
     app: axum::Router,
     tls: Arc<rustls::ServerConfig>,
     shutdown: mcp_server::EndpointShutdown,
+    /// Each client's folder for uploaded files, to be cleared of unfinished ones
+    /// when the address is bound (g13 step 2).
+    user_files: Vec<(String, UserFiles)>,
+    /// The same folders, each with a pool on its user's database.
+    user_pools: Vec<(ArangoPool, UserFiles)>,
+}
+
+/// The folder for the files that users upload, checked against every shared
+/// folder of the endpoint, or `None` when none is set (g13 step 2).
+///
+/// Both lists are compared whole, also a root that the other settings leave
+/// unused: the next change of a flag could put it to use.
+fn user_files_root(opts: &McpOptions) -> Result<Option<UserFilesRoot>> {
+    let Some(files) = &opts.user_files else {
+        return Ok(None);
+    };
+    let shared: Vec<_> = opts
+        .provision_ingest_roots
+        .iter()
+        .chain(&opts.attach_roots)
+        // An empty setting gives one blank entry, as in `mcp_policy`.
+        .filter(|root| !root.as_os_str().is_empty())
+        .cloned()
+        .collect();
+    UserFilesRoot::load(&files.dir, files.limits, &shared).map(Some)
 }
 
 /// Check and build the MCP endpoint without opening a socket: the bind
 /// policy, clients file, client accounts and their password files, Origin
-/// allowlist, endpoint policy, each client's tier and login, and the TLS pair,
-/// then the app. Any failure stops daemon startup here, so a
-/// misconfigured endpoint never listens.
+/// allowlist, endpoint policy, the folder for uploaded files, each client's
+/// tier and login, and the TLS pair, then the app. Any failure stops daemon
+/// startup here, so a misconfigured endpoint never listens. It writes nothing.
 fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
     let addr: std::net::SocketAddr = opts
         .bind
@@ -350,7 +382,16 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
         &clients,
         opts.require_client_certs,
     )?;
-    let clients = mcp_server::ClientPolicies::new(clients, &accounts, &policy)?;
+    let files = user_files_root(&opts)?;
+    let clients = mcp_server::ClientPolicies::new(clients, &accounts, &policy, files.as_ref())?;
+    let user_files = clients.user_files();
+    let user_pools = clients.user_pools(config);
+    if files.is_some() {
+        tracing::info!(
+            users = user_files.len(),
+            "MCP endpoint keeps the files that users upload"
+        );
+    }
     tracing::info!(
         clients = ?clients.names(),
         accounts = accounts.len(),
@@ -376,7 +417,34 @@ fn prepare_mcp(config: &HadesConfig, opts: McpOptions) -> Result<PreparedMcp> {
         app,
         tls,
         shutdown,
+        user_files,
+        user_pools,
     })
+}
+
+/// Remove what uploads left unfinished when the daemon last stopped (g13 step
+/// 2). One user's unusable folder is that user's trouble and stops neither the
+/// others nor the daemon.
+///
+/// It blocks, for up to 10 seconds at each folder that another process has
+/// locked.
+fn clear_unfinished_uploads(user_files: Vec<(String, UserFiles)>) {
+    for (client, files) in user_files {
+        match files.clear_unfinished() {
+            Ok(0) => {}
+            Ok(removed) => {
+                tracing::info!(%client, removed, "unfinished uploads removed");
+            }
+            Err(error) => {
+                tracing::warn!(%client, %error, "unfinished uploads could not be removed");
+            }
+        }
+        // The named copies of reads that ended with the last daemon (g13 step 3). A
+        // read that outlived it holds its lock, and keeps them.
+        if let Err(error) = files.clear_views(None) {
+            tracing::warn!(%client, %error, "the names of an ended read could not be removed");
+        }
+    }
 }
 
 async fn run_inner(
@@ -400,19 +468,36 @@ async fn run_inner(
                 app,
                 tls,
                 shutdown,
+                user_files,
+                user_pools,
             } = prepare_mcp(&config, opts)?;
             let listener = tokio::net::TcpListener::bind(addr)
                 .await
                 .with_context(|| format!("failed to bind MCP endpoint {addr}"))?;
+            // g13 step 2: only now. A second daemon that is started by mistake
+            // fails at the bind or, with another address, at the socket. Before
+            // these the uploads of the running one would be taken for left over.
+            // Nothing is served until this is done,
+            // so no upload of this daemon can be under way.
+            refuse_a_running_daemon(socket)?;
+            tokio::task::spawn_blocking(move || clear_unfinished_uploads(user_files))
+                .await
+                .context("removing unfinished uploads failed")?;
             let task = tokio::spawn(mcp_server::serve_app(
                 listener,
                 tls,
                 app,
                 shutdown.listener_token(),
             ));
+            // g13 step 2: what a stop, a changed folder or a restored database
+            // left apart. In the background, so an unreachable database holds up
+            // neither the start nor a call.
+            for (pool, files) in user_pools {
+                hades_core::home::reconcile_in_background(pool, files);
+            }
             // Refuse new calls from the moment shutdown is requested, not from
-            // when `serve_unix` returns: that waits on reading chats without a
-            // bound, and a call admitted meanwhile would lengthen the drain.
+            // when `serve_unix` returns: a call admitted between the two would
+            // lengthen the drain.
             let admission = mcp_server::stop_admitting_when(
                 shutdown.gate().clone(),
                 hades_core::ingest_jobs::shutdown_requested(),
@@ -447,6 +532,14 @@ async fn run_inner(
     unix_result.and(serve_result)
 }
 
+/// Fail when another daemon answers on the socket.
+fn refuse_a_running_daemon(socket: &str) -> Result<()> {
+    if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+        anyhow::bail!("{socket} is in use — another daemon is already running");
+    }
+    Ok(())
+}
+
 /// The Unix-socket half of the daemon: stale-socket checks, bind, and the
 /// accept loop until shutdown is requested. Split out of [`run_inner`] so any
 /// error here returns to the caller, which still stops and drains the MCP
@@ -459,10 +552,7 @@ async fn serve_unix(socket: &str, pool: &Arc<ArangoPool>, config: &Arc<HadesConf
         if !meta.file_type().is_socket() {
             anyhow::bail!("{socket} exists but is not a Unix socket — refusing to overwrite");
         }
-        // Probe for a live daemon.
-        if std::os::unix::net::UnixStream::connect(socket).is_ok() {
-            anyhow::bail!("{socket} is in use — another daemon is already running");
-        }
+        refuse_a_running_daemon(socket)?;
         // Stale socket from a previous unclean shutdown.
         std::fs::remove_file(socket).context("failed to remove stale socket")?;
     }
@@ -504,8 +594,6 @@ async fn serve_unix(socket: &str, pool: &Arc<ArangoPool>, config: &Arc<HadesConf
             }
         }
     }
-
-    hades_core::reading::chat::shutdown().await;
 
     // Cleanup socket file.
     let _ = std::fs::remove_file(socket);
@@ -689,6 +777,7 @@ mod tests {
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
             attach_roots: vec![],
+            user_files: None,
             allowed_origins: vec![],
         };
         let err = run_inner(&config, Some(not_a_socket.to_str().unwrap()), Some(opts))
@@ -797,6 +886,7 @@ mod tests {
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
             attach_roots: vec![],
+            user_files: None,
             allowed_origins: vec![],
         };
 
@@ -849,6 +939,7 @@ mod tests {
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
             attach_roots: vec![],
+            user_files: None,
             allowed_origins: vec![],
         };
 
@@ -862,6 +953,131 @@ mod tests {
         std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o640)).unwrap();
         let prepared = prepare_mcp(&config, with(free_port()));
         assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
+    }
+
+    /// g13 step 2: a daemon that stopped during an upload leaves an unfinished
+    /// file, which nobody would go on with. A finished copy stays, no folder is
+    /// made, and one unusable folder does not stop the others or the start.
+    #[tokio::test]
+    async fn unfinished_uploads_are_removed_once_the_address_is_bound() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (clients, cert, key) = endpoint_files(dir.path());
+        let users = dir.path().join("users");
+        std::fs::create_dir(&users).unwrap();
+        let mut entries = String::from("clients:\n");
+        for (user, digit) in [("alpha", "a"), ("beta", "b"), ("gamma", "c")] {
+            entries.push_str(&format!(
+                "  - name: {user}\n    tier: read\n    arango_user: {user}\n    \
+                 default_db: {user}_kb\n    token_sha256: {}\n",
+                digit.repeat(64)
+            ));
+            let password = users.join(format!("{user}.password"));
+            std::fs::write(&password, "fake-password\n").unwrap();
+            mode(&password, 0o640);
+        }
+        std::fs::write(&clients, entries).unwrap();
+
+        let files = dir.path().join("files");
+        let (copy, part) = ("a".repeat(32), format!("{}.part", "b".repeat(32)));
+        std::fs::create_dir(&files).unwrap();
+        mode(&files, 0o700);
+        // `alpha` comes first and its folder is open to others, so it is not
+        // used. `gamma` has none.
+        for user in ["alpha", "beta"] {
+            let home = files.join(format!("{user}_kb/home"));
+            std::fs::create_dir_all(&home).unwrap();
+            mode(home.parent().unwrap(), 0o700);
+            mode(&home, if user == "alpha" { 0o755 } else { 0o700 });
+            std::fs::write(home.join(&copy), "kept").unwrap();
+            std::fs::write(home.join(&part), "unfinished").unwrap();
+        }
+
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+        // A database server that answers nothing and keeps the first line of each
+        // request. No other route is tried.
+        let (heard, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        config.database.sockets.fallback = false;
+        let sockets = &mut config.database.sockets;
+        for (name, socket) in [
+            ("ro", &mut sockets.readonly),
+            ("rw", &mut sockets.readwrite),
+        ] {
+            let path = dir.path().join(name);
+            *socket = Some(path.to_str().unwrap().to_owned());
+            let listener = UnixListener::bind(&path).unwrap();
+            let heard = heard.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let mut line = String::new();
+                    let mut reader = tokio::io::BufReader::new(stream);
+                    let _ = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await;
+                    let _ = heard.send(line);
+                }
+            });
+        }
+        let mut opts = cert_opts(free_port(), &clients, &cert, &key, false);
+        opts.users_dir = Some(users);
+        opts.user_files = Some(UserFilesOptions {
+            dir: files.clone(),
+            limits: crate::commands::mcp_user_files::limits(1, 1, 0).unwrap(),
+        });
+        let prepared = prepare_mcp(&config, opts.clone());
+        assert!(prepared.is_ok(), "{:#}", prepared.err().unwrap());
+        let beta = files.join("beta_kb/home");
+        assert!(beta.join(&part).exists(), "removed before the bind");
+        clear_unfinished_uploads(prepared.unwrap().user_files);
+        assert!(beta.join(&copy).exists());
+        assert!(!beta.join(&part).exists());
+        assert!(files.join("alpha_kb/home").join(&part).exists());
+        assert!(!files.join("gamma_kb").exists());
+
+        // Another daemon holds the address, and the upload may be its own.
+        std::fs::write(beta.join(&part), "unfinished").unwrap();
+        // Both starts end at this socket path at the latest.
+        let not_a_socket = dir.path().join("hades.sock");
+        std::fs::write(&not_a_socket, "x").unwrap();
+        let start = |opts| run_inner(&config, not_a_socket.to_str(), Some(opts));
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut taken = opts.clone();
+        taken.bind = other.local_addr().unwrap().to_string();
+        let error = format!("{:#}", start(taken).await.unwrap_err());
+        assert!(error.contains("failed to bind MCP endpoint"), "{error}");
+        assert!(beta.join(&part).exists());
+        // So does one that has another address and finds the socket in use.
+        let live = dir.path().join("live.sock");
+        let _running = UnixListener::bind(&live).unwrap();
+        let second = run_inner(&config, live.to_str(), Some(opts.clone())).await;
+        let error = format!("{:#}", second.unwrap_err());
+        assert!(error.contains("already running"), "{error}");
+        assert!(beta.join(&part).exists());
+        // With an address of its own it clears them.
+        let error = format!("{:#}", start(opts.clone()).await.unwrap_err());
+        assert!(error.contains("not a Unix socket"), "{error}");
+        assert!(!beta.join(&part).exists());
+        assert!(beta.join(&copy).exists());
+        // It also began to compare each user's copies with that user's rows, and
+        // the database that does not answer held up nothing. The copy stays.
+        let compares = async {
+            loop {
+                let line = asked.recv().await.unwrap();
+                if line.starts_with("POST /_db/alpha_kb/") {
+                    break;
+                }
+            }
+        };
+        let compares = tokio::time::timeout(std::time::Duration::from_secs(5), compares);
+        assert!(compares.await.is_ok(), "nothing was compared");
+        assert!(beta.join(&copy).exists());
+
+        // A folder that breaks a rule stops the start.
+        mode(&files, 0o755);
+        let error = prepare_mcp(&config, opts).err().expect("mode 0755");
+        assert!(format!("{error:#}").contains("the mode it needs is 0700"));
     }
 
     /// s34: `--mcp-require-accounts` reaches the check it turns on.
@@ -885,6 +1101,7 @@ mod tests {
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
             attach_roots: vec![],
+            user_files: None,
             allowed_origins: vec![],
         };
 
@@ -925,6 +1142,7 @@ mod tests {
             provision_db_prefixes: vec![],
             provision_ingest_roots: vec![],
             attach_roots: vec![],
+            user_files: None,
             allowed_origins: vec![],
         }
     }
@@ -1188,6 +1406,74 @@ mod tests {
         );
     }
 
+    /// g13 step 2: a part of a file is in the request, and no line of the log at
+    /// `info` or above holds it, for an upload that the map refuses and for three
+    /// that are malformed. It stands here
+    /// because `hades-core` has no subscriber to read the log with.
+    #[tokio::test]
+    async fn no_log_line_holds_what_an_upload_sent() {
+        use hades_core::home::files::FileLimits;
+        use mcp_server::protocol_tests::LogLines;
+        use std::os::unix::fs::PermissionsExt;
+
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || LogLines(sink.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // As in `mcp_protocol_tests`: with one subscriber alone, another test's
+        // thread could decide that a line is off.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::info!("the log is read");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
+        let limits = FileLimits {
+            max_file: 1_000,
+            max_user: 1_000,
+            reserve: 0,
+        };
+        let mut policy = ConnectionPolicy::agent_with_provisioning(Default::default());
+        policy.caller = Some("laptop".into());
+        policy.database_scope = service::DatabaseScope::Own(Some("fixture".into()));
+        policy.user_files = UserFiles::for_database(dir.path(), "fixture", limits);
+
+        let good: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../hades-core/testdata/home/put_call.json"
+        ))
+        .unwrap();
+        let with = |field: &str, value: &str| {
+            let mut params = good.clone();
+            params[field] = value.into();
+            params
+        };
+        for (params, code) in [
+            // The database holds no such row.
+            (good.clone(), "UPLOAD_REFUSED"),
+            (with("offset", "aGVsbG8="), "UNKNOWN_COMMAND"),
+            (with("aGVsbG8=", "x"), "UNKNOWN_COMMAND"),
+            (with("data", "aGVsbG8"), "INVALID_PARAMS"),
+        ] {
+            let nothing = serde_json::json!({"result":[null],"hasMore":false});
+            let mock = cursor_mock::Mock::new(vec![cursor_mock::Reply::page(nothing)]).await;
+            let request = serde_json::json!({"command": "home.put", "params": params});
+            let resp = service::handle_request(
+                &mock.pool,
+                &HadesConfig::with_database("fixture"),
+                policy.clone(),
+                &serde_json::to_vec(&request).unwrap(),
+                Duration::from_secs(5),
+            )
+            .await;
+            assert_eq!(resp.error_code.as_deref(), Some(code), "{resp:?}");
+        }
+        let logged = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("the log is read"));
+        assert!(!logged.contains("aGVsbG8"), "{logged}");
+    }
+
     #[tokio::test]
     async fn test_frame_roundtrip() {
         let (mut client, mut server) = UnixStream::pair().unwrap();
@@ -1273,12 +1559,54 @@ mod mcp_policy_tests {
             provision_db_prefixes: prefixes.iter().map(|p| p.to_string()).collect(),
             provision_ingest_roots: ingest.iter().map(PathBuf::from).collect(),
             attach_roots: attach.iter().map(PathBuf::from).collect(),
+            user_files: None,
             allowed_origins: vec![],
         }
     }
 
     fn paths(list: &[&str]) -> Vec<PathBuf> {
         list.iter().map(PathBuf::from).collect()
+    }
+
+    /// g13 step 2: both kinds of shared folder are compared with the user files,
+    /// also one that the other settings leave unused.
+    #[test]
+    fn every_shared_folder_is_compared_with_the_user_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let around = tmp.path().join("a");
+        let files = around.join("files");
+        std::fs::create_dir_all(files.join("inside")).unwrap();
+        std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut folders = vec![around.clone(), files.clone(), files.join("inside")];
+        for (n, target) in folders.clone().iter().enumerate() {
+            let link = tmp.path().join(format!("link{n}"));
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            folders.push(link);
+        }
+        let load = |ingest: &[&str], attach: &[&str]| {
+            let mut opts = opts(&[], ingest, attach);
+            opts.user_files = Some(UserFilesOptions {
+                dir: files.clone(),
+                limits: crate::commands::mcp_user_files::limits(1, 1, 0).unwrap(),
+            });
+            user_files_root(&opts)
+        };
+        for folder in &folders {
+            let folder = folder.to_str().unwrap();
+            // No prefix is given, so the ingest root permits no ingest, and the
+            // attach root takes its place for the pictures.
+            for (ingest, attach) in [(folder, "/srv/photos"), ("/srv/hades-ingest", folder)] {
+                let error = load(&[ingest], &[attach]).unwrap_err();
+                let said = format!("{error:#}");
+                assert!(said.contains(&format!("overlaps {folder},")), "{said}");
+            }
+        }
+        let beside = around.join("files2");
+        let beside = beside.to_str().unwrap();
+        // A blank entry is an empty setting, and names no folder.
+        assert!(load(&[beside, ""], &[beside, ""]).unwrap().is_some());
+        assert_eq!(user_files_root(&opts(&[], &[], &[])).unwrap(), None);
     }
 
     #[test]

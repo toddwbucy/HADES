@@ -318,14 +318,14 @@ pub(super) fn missing(collection: &str, key: &str) -> HandlerError {
 // ---------------------------------------------------------------------------
 
 /// Make the four collections and their indexes if they are missing. It asks
-/// for each collection first and creates only a missing one, so a login that
-/// may not create a collection can still call it once they exist (build step 3).
+/// for each of them first and creates only a missing one, so a login that may
+/// not create a collection can still call it once they exist (build step 3).
 pub async fn ensure_collections(pool: &ArangoPool) -> Result<(), HandlerError> {
     for name in COLLECTIONS {
         let segment = collection_segment(name).map_err(db_error)?;
         let path = format!("collection/{segment}/properties");
-        let (properties, made) = match pool.writer().get(&path).await {
-            Ok(properties) => (properties, false),
+        let properties = match pool.writer().get(&path).await {
+            Ok(properties) => properties,
             Err(error) if no_collection(&error) => {
                 match crud::create_collection(pool, name, Some(2)).await {
                     // 1207: another call made it since the question above.
@@ -335,8 +335,7 @@ pub async fn ensure_collections(pool: &ArangoPool) -> Result<(), HandlerError> {
                     }) => {}
                     Err(error) => return Err(db_error(error)),
                 }
-                let properties = pool.writer().get(&path).await.map_err(db_error)?;
-                (properties, true)
+                pool.writer().get(&path).await.map_err(db_error)?
             }
             Err(error) => return Err(db_error(error)),
         };
@@ -345,16 +344,25 @@ pub async fn ensure_collections(pool: &ArangoPool) -> Result<(), HandlerError> {
                 "collection '{name}' is not a document collection, and the workspace store writes only document collections"
             )));
         }
+        // Asked for on each call: an earlier one can have made the collection
+        // and stopped before its indexes.
         let lookups: &[&str] = match name {
             ENTRIES | EVENTS => &["workspace"],
             PROPOSALS => &["workspace", "status"],
             _ => &[],
         };
-        if made {
+        if !lookups.is_empty() {
+            let path = format!("index?collection={segment}");
+            let held = pool.writer().get(&path).await.map_err(db_error)?;
             for field in lookups {
-                index::ensure_lookup_index(pool, name, field)
-                    .await
-                    .map_err(db_error)?;
+                let indexed = held["indexes"]
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|i| index::is_owner_index(i, field)));
+                if !indexed {
+                    index::ensure_lookup_index(pool, name, field)
+                        .await
+                        .map_err(db_error)?;
+                }
             }
         }
     }
@@ -2266,12 +2274,14 @@ mod tests {
 
     #[tokio::test]
     async fn existing_collections_are_asked_for_and_not_made() {
-        let there = || Reply::page(json!({"type": 2}));
-        let mut mock = Mock::new(vec![there(), there(), there(), there()]).await;
+        let mut mock = Mock::new(existing_collections(true)).await;
         ensure_collections(&mock.pool).await.unwrap();
         for name in COLLECTIONS {
             mock.event(&format!("GET collection/{name}/properties"))
                 .await;
+            if lookup_fields(name).is_some() {
+                mock.event(&format!("GET index?collection={name}")).await;
+            }
         }
         assert!(mock.events.try_recv().is_err());
     }
@@ -2290,6 +2300,9 @@ mod tests {
                 Reply::page(json!({})),
                 Reply::page(json!({"type": 2})),
             ]);
+            if !lookups(name).is_empty() {
+                replies.push(Reply::page(json!({"indexes": []})));
+            }
             replies.extend(lookups(name).iter().map(|_| Reply::page(json!({}))));
         }
         replies.push(not_found(1228));
@@ -2301,6 +2314,9 @@ mod tests {
             mock.event(&properties).await;
             assert_eq!(mock.event("POST collection").await["name"], name);
             mock.event(&properties).await;
+            if !lookups(name).is_empty() {
+                mock.event(&format!("GET index?collection={name}")).await;
+            }
             for field in lookups(name) {
                 let index = mock.event(&format!("POST index?collection={name}")).await;
                 assert_eq!(index["fields"], json!([field]));
@@ -2419,5 +2435,54 @@ mod tests {
                 other => panic!("expected the database's error, got {other:?}"),
             }
         }
+    }
+
+    /// A first `create` can make a collection and stop before its index.
+    #[tokio::test]
+    async fn an_index_that_an_earlier_call_did_not_make_is_made() {
+        let mut mock = Mock::new(existing_collections(false)).await;
+        ensure_collections(&mock.pool).await.unwrap();
+        for name in COLLECTIONS {
+            mock.event(&format!("GET collection/{name}/properties"))
+                .await;
+            if let Some(fields) = lookup_fields(name) {
+                mock.event(&format!("GET index?collection={name}")).await;
+                for field in fields {
+                    let body = mock.event(&format!("POST index?collection={name}")).await;
+                    assert_eq!(body["fields"], json!([field]));
+                }
+            }
+        }
+        assert!(mock.events.try_recv().is_err());
+    }
+
+    fn lookup_fields(name: &str) -> Option<&'static [&'static str]> {
+        match name {
+            ENTRIES | EVENTS => Some(&["workspace"]),
+            PROPOSALS => Some(&["workspace", "status"]),
+            _ => None,
+        }
+    }
+
+    /// The replies for the collections that exist, with or without the index.
+    fn existing_collections(indexed: bool) -> Vec<Reply> {
+        let mut replies = Vec::new();
+        for name in COLLECTIONS {
+            replies.push(Reply::page(json!({"type": 2})));
+            if let Some(fields) = lookup_fields(name) {
+                let mut indexes = vec![json!({"type": "primary", "fields": ["_key"]})];
+                if indexed {
+                    indexes.extend(fields.iter().map(|field| {
+                        json!({"type": "persistent", "fields": [field],
+                            "unique": false, "sparse": false, "name": "idx_1"})
+                    }));
+                }
+                replies.push(Reply::page(json!({"indexes": indexes})));
+                if !indexed {
+                    replies.extend(fields.iter().map(|_| Reply::page(json!({"id": "x/1"}))));
+                }
+            }
+        }
+        replies
     }
 }

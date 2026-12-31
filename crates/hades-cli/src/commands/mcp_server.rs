@@ -50,6 +50,7 @@ use tokio_util::task::TaskTracker;
 
 use hades_core::config::HadesConfig;
 use hades_core::db::ArangoPool;
+use hades_core::db::vector_rank::Ranking;
 use hades_core::dispatch::{
     DaemonCommand, DaemonResponse, DbCountParams, DbCreateDatabaseParams, DbFigureParams,
     DbGetParams, DbGraphNeighborsParams, DbGraphTraverseParams, DbListParams, DbSchemaInitParams,
@@ -57,13 +58,13 @@ use hades_core::dispatch::{
     OrientParams, SmellReportParams, TaskCreateParams, TaskListParams, TaskShowParams,
     TaskUpdateParams,
 };
+use hades_core::home::files::UserFiles;
 use hades_core::service::{self, ConnectionPolicy};
 #[cfg(test)]
 use hades_core::service::{DatabaseScope, WorkspaceGrant};
-#[cfg(test)]
-use hades_core::workspace::CallerRole;
 use hades_core::workspace::{
-    DecideOp, DecideRequest, EntryKind, NewEntry, ReadOp, ReadRequest, WriteOp, WriteRequest,
+    CallerRole, DecideOp, DecideRequest, EntryKind, NewEntry, ReadOp, ReadRequest, WriteOp,
+    WriteRequest,
 };
 
 use super::mcp_accounts::{Account, AccountSet};
@@ -71,9 +72,10 @@ use super::mcp_client_certs::{CertFingerprint, PeerCertificate};
 #[cfg(test)]
 use super::mcp_clients::ClientTier;
 use super::mcp_clients::{ClientSet, policy_for};
+use super::mcp_user_files::UserFilesRoot;
 
 /// Per-request execution timeout — matches the Unix daemon transport.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum request body size (16 MiB, matching the daemon protocol limit).
 const MAX_BODY: usize = 16 * 1024 * 1024;
 /// Largest serialized tool result the endpoint will send (2 MiB). It covers
@@ -133,11 +135,13 @@ pub struct ClientPolicies {
 
 impl ClientPolicies {
     /// Resolve every client in `clients` against the endpoint's policy and its
-    /// login in `accounts`.
+    /// login in `accounts`. `files` holds the users' kept copies, when the
+    /// endpoint keeps any (g13 step 2).
     pub fn new(
         clients: ClientSet,
         accounts: &AccountSet,
         endpoint: &ConnectionPolicy,
+        files: Option<&UserFilesRoot>,
     ) -> Result<Self> {
         let owned = account_databases(&clients);
         let authorities = clients
@@ -182,7 +186,7 @@ impl ClientPolicies {
                     }
                     (None, None) => None,
                 };
-                let mut policy = policy_for(endpoint, client)?;
+                let mut policy = policy_for(endpoint, client, files)?;
                 // An account client and its agents are held to its own name by
                 // their scope. Every other client is told which names are
                 // taken, so it cannot create a user's database on the shared
@@ -198,10 +202,14 @@ impl ClientPolicies {
                 Ok((client.name.clone(), authority))
             })
             .collect::<Result<_>>()?;
+        let mut endpoint = endpoint.clone();
+        if let Some(files) = files {
+            endpoint.closed_dir = Some(files.dir().to_owned());
+        }
         Ok(Self {
             clients,
             authorities,
-            endpoint: endpoint.clone(),
+            endpoint,
         })
     }
 
@@ -283,11 +291,62 @@ impl ClientPolicies {
         account_databases(&self.clients)
     }
 
+    /// Each client that has a folder for uploaded files, with that folder, in
+    /// file order (g13 step 2). An agent sees its user's folder, which is named
+    /// once, with the user.
+    pub fn user_files(&self) -> Vec<(String, UserFiles)> {
+        self.names()
+            .into_iter()
+            .filter_map(|name| {
+                let policy = &self.authorities.get(name)?.policy;
+                if policy.role == CallerRole::Agent {
+                    return None;
+                }
+                Some((name.to_owned(), policy.user_files.clone()?))
+            })
+            .collect()
+    }
+
+    /// Each folder of [`user_files`](Self::user_files) with a pool on its user's
+    /// database, under that user's own login (g13 step 2). Which rows belong to
+    /// which folder comes from one entry, as it does for a call.
+    ///
+    /// An entry whose pool cannot be built is left out, and the log names it.
+    pub fn user_pools(&self, config: &HadesConfig) -> Vec<(ArangoPool, UserFiles)> {
+        let pool = |(client, files): (String, UserFiles)| {
+            let authority = self.authorities.get(&client)?;
+            let account = authority.account.as_deref()?;
+            let config = config_for(config, authority.default_db.as_deref()?, Some(account));
+            match ArangoPool::from_config(&config) {
+                Ok(pool) => Some((pool, files)),
+                Err(error) => {
+                    tracing::warn!(
+                        %client, %error,
+                        "the client's kept copies are not compared with its home map"
+                    );
+                    None
+                }
+            }
+        };
+        self.user_files().into_iter().filter_map(pool).collect()
+    }
+
     /// The endpoint policy the clients were resolved against, which also
     /// scopes the databases the endpoint serves.
     pub fn endpoint(&self) -> &ConnectionPolicy {
         &self.endpoint
     }
+}
+
+/// `base` for the database `name`, under the login of `account` when there is one.
+fn config_for(base: &HadesConfig, name: &str, account: Option<&Account>) -> HadesConfig {
+    let mut config = base.clone();
+    config.apply_cli_overrides(Some(name), None);
+    if let Some(account) = account {
+        config.database.username = account.user.clone();
+        config.database.password = Some(account.password.clone());
+    }
+    config
 }
 
 /// The `default_db` of every client that has an account: the databases that are
@@ -547,12 +606,7 @@ impl PoolCache {
         if let Some(entry) = pools.get(&key) {
             return Ok(entry.clone());
         }
-        let mut config = self.base_config.clone();
-        config.apply_cli_overrides(Some(name), None);
-        if let Some(account) = account {
-            config.database.username = account.user.clone();
-            config.database.password = Some(account.password.clone());
-        }
+        let config = config_for(&self.base_config, name, account);
         let pool = ArangoPool::from_config(&config)
             .map_err(|e| format!("failed to open database '{name}': {e}"))?;
         let entry = (Arc::new(config), Arc::new(pool));
@@ -589,12 +643,24 @@ impl PoolCache {
     }
 
     /// The database of a client on the shared login: the one the call named,
-    /// else the client's default, else the endpoint's own (s30). A client's
-    /// default is served to that client only, and an owned database to none of
-    /// these clients (s34).
+    /// else the client's default, else the endpoint's own (s30), except for a
+    /// call that takes no endpoint default (g9 step 2). A client's default is
+    /// served to that client only, and an owned database to none of these
+    /// clients (s34).
     fn served_name<'a>(&'a self, target: &'a DbTarget) -> Result<&'a str, String> {
         let own = target.client_default.as_deref();
-        let name = target.named.as_deref().or(own).unwrap_or(&self.default_db);
+        let name = match target.named.as_deref().or(own) {
+            Some(name) => name,
+            None if target.no_endpoint_default => {
+                return Err(format!(
+                    "this credential has no database of its own, and a reading call runs \
+                     only against a named one: `db` was empty (served: {}){}",
+                    self.served_list(None),
+                    self.prefix_hint()
+                ));
+            }
+            None => &self.default_db,
+        };
         if !is_valid_db_name(name) {
             return Err(format!(
                 "invalid database name '{name}': expected [A-Za-z0-9_-], max 64 chars"
@@ -608,27 +674,38 @@ impl PoolCache {
         if served && !self.owned.contains(name) {
             return Ok(name);
         }
-        // What this client can read: the endpoint's set plus its own default,
-        // less every owned database. Another client's default is listed only
-        // when it is one of those, so a refusal never reveals one this client
-        // cannot read (s30).
+        Err(format!(
+            "database '{name}' is not served by this endpoint (served: {}); \
+             add it to --mcp-dbs on the daemon to expose it{}",
+            self.served_list(own),
+            self.prefix_hint()
+        ))
+    }
+
+    /// What a client with the default `own` can read by name: the endpoint's
+    /// set plus that default, less every owned database. Another client's
+    /// default is listed only when it is one of those, so a refusal never
+    /// reveals one this client cannot read (s30). Both refusals of
+    /// [`Self::served_name`] list from here.
+    fn served_list(&self, own: Option<&str>) -> String {
         let mut served: Vec<&str> = self.allowed.iter().map(String::as_str).collect();
         served.extend(own);
         served.retain(|name| !self.owned.contains(*name));
         served.sort_unstable();
         served.dedup();
-        let mut message = format!(
-            "database '{name}' is not served by this endpoint (served: {}); \
-             add it to --mcp-dbs on the daemon to expose it",
-            served.join(", ")
-        );
-        if !self.provision_prefixes.is_empty() {
-            message.push_str(&format!(
-                ", or name it with one of the provisionable prefixes: {}",
-                self.provision_prefixes.join(", ")
-            ));
+        served.join(", ")
+    }
+
+    /// The end of a refusal on an endpoint with provisionable prefixes, which
+    /// also serves names that are in no list.
+    fn prefix_hint(&self) -> String {
+        if self.provision_prefixes.is_empty() {
+            return String::new();
         }
-        Err(message)
+        format!(
+            ", or name it with one of the provisionable prefixes: {}",
+            self.provision_prefixes.join(", ")
+        )
     }
 }
 
@@ -662,6 +739,8 @@ pub(crate) struct DbTarget {
     pub named: Option<String>,
     pub client_default: Option<String>,
     pub account: Option<Arc<Account>>,
+    /// The endpoint's own database is not a fallback for this call (g9 step 2).
+    pub no_endpoint_default: bool,
 }
 
 /// Why a dispatch produced no daemon response.
@@ -874,10 +953,13 @@ impl DispatchGate {
 /// Stop `gate` admitting as soon as `requested` resolves.
 ///
 /// The daemon stops the MCP endpoint only after its Unix listener has shut
-/// down, which includes an unbounded wait for reading chats. A call admitted
-/// in that window would start a dispatch the drain then has to wait for, so
-/// admission stops when shutdown is first requested; [`EndpointShutdown::stop`]
-/// flips it again later, which is harmless.
+/// down. Since g9 step 2 the listener waits for nothing there: it leaves its
+/// accept loop and removes its socket file, and connections still open run
+/// detached. The window is short but not empty, and a call admitted in it
+/// would start a dispatch the drain then has to wait for. So admission follows
+/// the request itself, and stays right if the listener ever has something to
+/// wait for again. [`EndpointShutdown::stop`] flips it again later, which is
+/// harmless.
 pub fn stop_admitting_when(
     gate: DispatchGate,
     requested: impl std::future::Future<Output = ()> + Send + 'static,
@@ -1030,14 +1112,19 @@ macro_rules! db_field_doc {
     };
 }
 
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-struct ReadingExchangeArgs {
-    db: Option<String>,
-    exchange_id: String,
+/// Doc text for `db` on the two reading tools, whose default stops short of the
+/// endpoint's own database (g9 step 2).
+macro_rules! reading_db_field_doc {
+    () => {
+        "Database holding the readings (default: the database the operator set for this \
+         credential). A credential with none names one here: a reading call never falls back \
+         to the endpoint's own database."
+    };
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ReadingReadArgs {
+    #[schemars(description = reading_db_field_doc!())]
     db: Option<String>,
     session: Option<String>,
     /// context gives bounded focus and decisions; state gives proposal details; export gives history.
@@ -1045,6 +1132,7 @@ struct ReadingReadArgs {
 }
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct ReadingProposeArgs {
+    #[schemars(description = reading_db_field_doc!())]
     db: Option<String>,
     session: String,
     request_id: String,
@@ -1219,6 +1307,30 @@ struct DbQueryArgs {
                        the list carries no image."
     )]
     figure_limit: Option<u32>,
+    #[schemars(
+        description = "How the stored vectors are ranked. `auto` (the default) goes through \
+                       the collection's vector index where one is ready, and reads every \
+                       stored vector where none is. `exact` reads every stored vector: \
+                       slower, and refused above 100,000 vectors. An index answer can miss \
+                       a row that `exact` returns. `ranking` in the response names which ran \
+                       (`index` or `exact`) and `ranking_reason` says why."
+    )]
+    ranking: Option<String>,
+}
+
+/// `db_query`'s `ranking` argument.
+///
+/// Read here and not by serde, so that a refused value is answered with the
+/// two that are held (s32).
+fn parse_ranking(value: Option<&str>) -> Result<Ranking, McpError> {
+    match value {
+        None | Some("auto") => Ok(Ranking::Auto),
+        Some("exact") => Ok(Ranking::Exact),
+        Some(other) => Err(McpError::invalid_params(
+            format!("ranking '{other}' is not held; the values are `auto` and `exact`"),
+            None,
+        )),
+    }
 }
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -1598,6 +1710,217 @@ fn workspace_write(request_id: String, label: Option<String>, operation: WriteOp
     })
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct HomeListArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(
+        description = "Key of the folder whose rows are listed, `root` for the home folder. Refused together with `path`."
+    )]
+    folder: Option<String>,
+    #[schemars(
+        description = "Path of a folder or file below the home folder, an empty text for the home folder itself. Refused together with `folder`."
+    )]
+    path: Option<String>,
+    #[schemars(
+        description = "With a folder: everything below it, not only the rows directly in it. Default false."
+    )]
+    below: Option<bool>,
+    #[schemars(description = "Kind of row: `folder` or `file`")]
+    kind: Option<String>,
+    #[schemars(description = "Part of a name, letter case ignored; not a pattern")]
+    name: Option<String>,
+    #[schemars(
+        description = "Extension of a file, held in lower case without its dot: `md` finds `Notes.MD`, and `.md` finds nothing"
+    )]
+    ext: Option<String>,
+    #[schemars(description = "State of a file: `mapped`, `current`, `drifted` or `gone`")]
+    state: Option<String>,
+    #[schemars(
+        description = "The date that `from` and `to` bound: `first_seen`, `mtime` or `gone_at`. A row without that date is left out."
+    )]
+    date_field: Option<String>,
+    #[schemars(
+        description = "Lower bound of `date_field`, itself included: a UTC time or the start of one, e.g. `2026-12`"
+    )]
+    from: Option<String>,
+    #[schemars(
+        description = "Upper bound of `date_field`, itself not included: a UTC time or the start of one, e.g. `2026-12-24`"
+    )]
+    to: Option<String>,
+    #[schemars(description = "Whether each row carries its `path`. Default true.")]
+    paths: Option<bool>,
+    #[schemars(
+        description = "True gives only the present files that a choice covers, each with `upload`. Default false."
+    )]
+    chosen: Option<bool>,
+    #[schemars(description = "Maximum rows in the page, 1 to 2000 (default 1000)")]
+    limit: Option<u32>,
+    #[schemars(description = "The `next` value of the page before")]
+    cursor: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct HomeApplyArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(
+        description = "The map revision the batch was made against, as `home_list` reports it; 0 before the first batch"
+    )]
+    revision: u64,
+    // Plain objects and not `Op`: the handler reads each one on its own, so a
+    // malformed op is refused by its number (g13 step 1).
+    #[schemars(
+        description = "The changes, in order. Each is an object with `op`, a `key`, and for add, change and back a `node` that holds the row's kind and metadata."
+    )]
+    ops: Vec<serde_json::Value>,
+}
+
+// No type of the choices drops a field that it does not know (g13 step 2). A
+// `pattern` for `patterns`, dropped without a word, would choose a whole folder.
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HomeChooseArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(
+        description = "Choices to set. One replaces the choice that its node holds with the same rule. At most 100 in `set` and `remove` together."
+    )]
+    set: Option<Vec<HomeChoiceArg>>,
+    #[schemars(description = "Choices to remove. One that is not held changes nothing.")]
+    remove: Option<Vec<HomeUnchooseArg>>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+struct HomeChoiceArg {
+    #[schemars(
+        description = "Row key of a folder or a file in the home map, `root` for the home folder"
+    )]
+    node: String,
+    #[schemars(description = "What the choice says about what it covers: `include` or `exclude`")]
+    rule: HomeRuleArg,
+    #[schemars(
+        description = "File name patterns with `*` and `?`, letter case ignored: at most 16, each of at most 64 bytes. Omitted: every name."
+    )]
+    patterns: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+struct HomeUnchooseArg {
+    #[schemars(description = "Row key of the folder or file, `root` for the home folder")]
+    node: String,
+    #[schemars(description = "Rule of the choice to remove. Omitted: both.")]
+    rule: Option<HomeRuleArg>,
+}
+
+#[derive(Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+enum HomeRuleArg {
+    Include,
+    Exclude,
+}
+
+impl From<HomeRuleArg> for hades_core::home::choice::Rule {
+    fn from(rule: HomeRuleArg) -> Self {
+        match rule {
+            HomeRuleArg::Include => Self::Include,
+            HomeRuleArg::Exclude => Self::Exclude,
+        }
+    }
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HomePutFields {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = "Row key of the file in the home map")]
+    key: String,
+    #[schemars(description = "SHA-256 of the whole file, 64 lowercase hex characters")]
+    sha256: String,
+    #[schemars(description = "Size of the whole file in bytes, as the map holds it")]
+    size: u64,
+    #[schemars(description = "Modification time of the file, as the map holds it")]
+    mtime: String,
+    #[schemars(description = "Byte of the file at which `data` starts (default 0)")]
+    offset: Option<u64>,
+    #[schemars(
+        description = "One part of the file in base64 with padding. Omitted: the call asks whether the copy is held."
+    )]
+    data: Option<String>,
+}
+
+/// The arguments of `home_put`, with a parse of their own (g13 step 2).
+///
+/// rmcp parses the arguments before any code of this endpoint runs and answers
+/// with the error of that parse, and serde's errors repeat what was sent. Here that can be the content of a file, so every error is
+/// [`PUT_SHAPE`](hades_core::home::model::PUT_SHAPE).
+struct HomePutArgs(HomePutFields);
+
+impl<'de> serde::Deserialize<'de> for HomePutArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        HomePutFields::deserialize(from)
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom(hades_core::home::model::PUT_SHAPE))
+    }
+}
+
+impl schemars::JsonSchema for HomePutArgs {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        HomePutFields::schema_name()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        HomePutFields::json_schema(generator)
+    }
+}
+
+// A field that is dropped without a word would start a read, or a removal, that was
+// only to be counted: `dryrun` for `dry_run` (g13 step 3).
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HomeIngestArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(
+        description = "True counts what a read would do and starts nothing. Default false."
+    )]
+    dry_run: Option<bool>,
+    #[schemars(
+        description = "UTC time in the shape `2026-12-24T10:11:12.123456789Z`. A reading made before it is made again."
+    )]
+    older_than: Option<String>,
+    #[schemars(
+        description = "1 to 20 row keys of files in the home map. The job then reads these and no other file."
+    )]
+    files: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HomeForgetArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = "True lists the readings and removes nothing. Default false.")]
+    dry_run: Option<bool>,
+    #[schemars(
+        description = "True also removes a reading that authored links end at. The links stay. Default false."
+    )]
+    with_links: Option<bool>,
+    #[schemars(
+        description = "True leaves out the files that are present and only not chosen. Default false."
+    )]
+    gone_only: Option<bool>,
+    #[schemars(description = "The `next` value of the call before")]
+    cursor: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // The MCP server
 // ---------------------------------------------------------------------------
@@ -1698,10 +2021,20 @@ impl HadesMcpServer {
             named: db,
             client_default: default_db,
             account,
+            // Set from the parsed command, so no request byte can clear it:
+            // a reading call names its database, or has a default (g9 step 2).
+            no_endpoint_default: matches!(
+                cmd,
+                DaemonCommand::ReadingRead(_) | DaemonCommand::ReadingPropose(_)
+            ),
         };
         // Chosen by the command itself, so no other tool can end up in the
         // context that skips the served-database check (s34).
-        let dispatch = if matches!(cmd, DaemonCommand::DbCreateDatabase(_)) {
+        let creates = matches!(cmd, DaemonCommand::DbCreateDatabase(_));
+        // The payload holds it all. A part of an upload is 10.7 MiB, and this
+        // would keep a second one until the dispatch ends (g13 step 2).
+        drop(cmd);
+        let dispatch = if creates {
             self.dispatcher.dispatch_creation(target, policy, payload)
         } else {
             self.dispatcher.dispatch(target, policy, payload)
@@ -1797,24 +2130,6 @@ const _: () = assert!(
 
 #[tool_router]
 impl HadesMcpServer {
-    #[tool(
-        description = "Read the immutable reading or knowledge-workspace context sent for one HADES chat exchange, including explicitly selected conversation references. Unlike live reading_context or graph lookups, this snapshot does not change when a passage or graph object changes. Keyed by the exchange_id supplied with the user message."
-    )]
-    async fn reading_exchange_context(
-        &self,
-        Extension(parts): Extension<Parts>,
-        Parameters(a): Parameters<ReadingExchangeArgs>,
-    ) -> Result<CallToolResult, McpError> {
-        self.run(
-            "reading_exchange_context",
-            &parts,
-            a.db,
-            DaemonCommand::ReadingExchangeContext {
-                exchange_id: a.exchange_id,
-            },
-        )
-        .await
-    }
     #[tool(
         description = "Read guided-reading sessions, current human focus, pins, and proposal decisions. Source references are text: no view of the browser is included. Each call returns the state at that moment, and reading starts nothing."
     )]
@@ -1992,7 +2307,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. The call returns once the job starts. The ingest itself runs for minutes, and ingest_status reports its progress by job_id. Requires provisioning. A client with its own database account writes only into its own database, and any other client only into one whose name matches a provisioning prefix."
+        description = "Start ingesting a tree into a database and return a job id after recording child startup. One command handles both halves: file extension decides whether each file goes to the code analyzers (symbols, edges, AST chunks) or to document extraction, and both land in the same graph. The call returns once the job starts. The ingest itself runs for minutes, and ingest_status reports its progress by job_id. Requires provisioning, and writes only into a database whose name matches a provisioning prefix. A client with its own database account is refused: its files are read through home_ingest."
     )]
     async fn ingest_start(
         &self,
@@ -2013,7 +2328,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Progress and outcome of an ingest job started by ingest_start. Status is starting, running, completed, partial (some files stored, others failed; the result names them), failed, or recovery_required when this service cannot verify ownership of an unfinished record. Recovery requires administrator review before retrying. Terminal result contains the captured JSON envelope when available; failed startup or invalid output can leave result null."
+        description = "Progress and outcome of an ingest job started by ingest_start or home_ingest. Status is starting, running, completed, partial (some files stored, others failed; the result names them), failed, or recovery_required when this service cannot verify ownership of an unfinished record. Recovery requires administrator review before retrying. Terminal result contains the captured JSON envelope when available; failed startup or invalid output can leave result null."
     )]
     async fn ingest_status(
         &self,
@@ -2049,13 +2364,14 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection."
+        description = "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection. Vectors are ranked through a vector index where the database has one, and by exact scan otherwise. A hit read from a file of the home map carries `home_file`, the row key of that file, and `source_rel`, its place in the home folder now."
     )]
     async fn db_query(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(a): Parameters<DbQueryArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let ranking = parse_ranking(a.ranking.as_deref())?;
         self.run(
             "db_query",
             &parts,
@@ -2072,6 +2388,7 @@ impl HadesMcpServer {
                 rerank: a.rerank.unwrap_or(false),
                 structural: a.structural.unwrap_or(false),
                 figure_limit: a.figure_limit,
+                ranking,
             },
         )
         .await
@@ -2120,7 +2437,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Fetch one figure's picture by the `figure_key` db_query lists in `figures`. Returns a short text block naming the figure (figure_key, parent_key, kind, source_rel, width, height), then the picture as a JPEG at most 1024 px on its long side, read fresh from the source file. Each call returns one image. db_query's figures list is text and carries no image. A refusal comes back as FIGURE_REFUSED with a reason first: outside_attach_root, changed, unavailable, missing or too_large."
+        description = "Fetch one figure's picture by the `figure_key` db_query lists in `figures`. Returns a short text block naming the figure (figure_key, parent_key, kind, source_rel, width, height), then the picture as a JPEG at most 1024 px on its long side, read fresh from the source file. Each call returns one image. db_query's figures list is text and carries no image. A refusal comes back as FIGURE_REFUSED with a reason first: outside_attach_root, changed, unavailable, missing or too_large. For a file of the home map, `source_rel` is its place in the home folder now."
     )]
     async fn db_figure(
         &self,
@@ -2132,6 +2449,7 @@ impl HadesMcpServer {
             // Not sent: the field is skipped on the wire, and the service sets
             // it from this request's transport authority.
             scope: Default::default(),
+            files: None,
         });
         match self.call("db_figure", &parts, a.db, cmd).await? {
             Ok(resp) => figure_result(resp),
@@ -2320,6 +2638,169 @@ impl HadesMcpServer {
                 status: a.status,
                 add_tags: a.add_tags.unwrap_or_default(),
                 remove_tags: a.remove_tags.unwrap_or_default(),
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "The stored map of the home folder of the client that owns this database: one row for each mapped folder and file, with its name, the key of its folder, its path below the home folder, size, times, route (code, document or unrouted) and state (mapped, current, drifted, gone). The map holds no file content. A path is made when a page is read and is not a stored field, so `db_get`, `db_lookup` and the graph tools return rows without one. Without a folder the whole map is paged. With `folder` (a row key) or `path`, the rows directly inside that folder, or everything below it with `below`. A `path` that names a file gives that file's one row. A page below a folder walks every row below it, so its cost follows the size of that folder. At most two such walks run at once, for all clients together, and one more is refused with CONFLICT. `paths: false` leaves the path out of the rows. `chosen: true` gives only the present files that a choice covers, each with `upload`: kept, wanted, or not_taken with the reason in `why`. Such a page can be empty while `next` is set. Filters: part of a name, extension, state, kind, and a date range on first_seen, mtime or gone_at. A closed folder is one row with the reason. No present row is below it, but a gone row from an earlier run can still be listed there. Limit defaults to 1000, capped at 2000, and a page also ends at 1 MiB. `next` holds the cursor of the following page. `revision` changes whenever the map changes. Held only for a client with its own database account, and for an agent of one."
+    )]
+    async fn home_list(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<HomeListArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "home_list",
+            &parts,
+            a.db,
+            DaemonCommand::HomeList(hades_core::home::model::ListParams {
+                folder: a.folder,
+                path: a.path,
+                below: a.below,
+                kind: a.kind,
+                name: a.name,
+                ext: a.ext,
+                state: a.state,
+                date_field: a.date_field,
+                from: a.from,
+                to: a.to,
+                paths: a.paths,
+                chosen: a.chosen,
+                limit: a.limit,
+                cursor: a.cursor,
+                // The service sets it.
+                max_file: None,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Apply one batch of changes to the stored map of the home folder: add, move, change, gone and back, each naming a row by its key. The front end's mapper sends it after comparing the home folder with the stored map. A batch names the map revision it was made against, and is refused whole with CONFLICT when the map has changed since. A batch is applied whole or not at all, and a refusal names the first op that failed. At most 2000 ops in a batch. At most two batches are applied at once, for all clients together. A third, for another database, waits up to 5 seconds for a turn and is refused with CONFLICT when none comes free. A second batch for one database waits up to 5 seconds for the first, and fails with QUERY_FAILED when that has not ended. A move writes one row, whatever the folder holds, and every row below keeps its key. An op holds names, sizes, times, device and inode numbers, and no file content is accepted. Requires provisioning, and writes only into the client's own database."
+    )]
+    async fn home_apply(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<HomeApplyArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "home_apply",
+            &parts,
+            a.db,
+            DaemonCommand::HomeApply(hades_core::home::model::ApplyParams {
+                revision: a.revision,
+                ops: a.ops,
+                // The service sets both from the credential (g13).
+                caller: None,
+                files: None,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set and remove the choices of the home map, and list the choices held. A choice names a folder or a file by its row key, with the rule `include` or `exclude`. A file follows the nearest choice at or above it, and a file with none is not chosen. A choice on a folder may hold patterns such as `*.pdf`, matched against file names. With patterns, `include` covers only the names that match, and `exclude` takes out only the names that match. A choice follows its folder when the folder is renamed. The reply lists every choice with its path, at most 500 in one map. A call with neither `set` nor `remove` changes no choice. The backend's copy of a file that is no longer chosen is removed later, and what was read from it stays. Requires provisioning, and writes only into the client's own database."
+    )]
+    async fn home_choose(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<HomeChooseArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        use hades_core::home::{choice::Choice, model};
+        let set = a.set.unwrap_or_default().into_iter().map(|choice| Choice {
+            node: choice.node,
+            rule: choice.rule.into(),
+            patterns: choice.patterns.unwrap_or_default(),
+        });
+        let remove = a.remove.unwrap_or_default().into_iter();
+        let remove = remove.map(|choice| model::Unchoose {
+            node: choice.node,
+            rule: choice.rule.map(Into::into),
+        });
+        self.run(
+            "home_choose",
+            &parts,
+            a.db,
+            DaemonCommand::HomeChoose(model::ChooseParams {
+                set: set.collect(),
+                remove: remove.collect(),
+                // The service sets it from the credential (g13).
+                caller: None,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Store the backend's copy of one chosen file of the home folder. The front end sends it. A call names the file by its row key, with its SHA-256, size and modification time, and never by a path. Without `data`, the reply says whether the copy is held, and bytes this user already holds under that hash are taken with nothing sent. `data` is one part of the file in base64, at most 8 MiB before encoding, and `offset` is where the part starts. The copy is in place only when the whole file has arrived and its hash is the one named. One copy is held for each file, and a later upload replaces it. A refusal comes back as UPLOAD_REFUSED with a reason first: off, not_mapped, gone, not_chosen, not_taken, too_large, changed, out_of_order, hash_mismatch, quota, no_space, busy or unavailable. Requires provisioning, and writes only into the client's own folder."
+    )]
+    async fn home_put(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(HomePutArgs(a)): Parameters<HomePutArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "home_put",
+            &parts,
+            a.db,
+            DaemonCommand::HomePut(hades_core::home::model::PutParams {
+                key: a.key,
+                sha256: a.sha256,
+                size: a.size,
+                mtime: a.mtime,
+                offset: a.offset,
+                data: a.data,
+                // The service sets it from the credential (g13).
+                files: None,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Start a read of the chosen files of the home folder, and return a job id. The job reads each chosen file whose copy the backend holds and that has no reading yet, or that changed since it was read. A document is stored under its file's row key, and a code file under a key made from its project folder, so a renamed folder leaves both in place. An edge in `home_reading_edges` runs from each file to what was read from it. Code is analyzed by parsers alone: no build tool or language server runs. `dry_run: true` starts nothing and changes nothing. Its reply counts the chosen files, those that are current, those to read, those whose copy has not arrived, and by extension those that nothing here can read. `older_than` is a time, and a reading made before it is made again. The backend's copies of files that are no longer chosen are deleted first, and what was read from them stays. One job reads at most 20000 files, and `left` counts the rest. `files` names 1 to 20 files by row key and limits the job to them: no other file is read, no copy is deleted, and `left` counts named files alone. A named file that is not read comes back in `not_read` with a reason: not_mapped, gone, not_chosen, not_taken, unrouted, needs_bytes or current. When none is left to read, no job starts and `job_id` is null. ingest_status reports the job, and names each failed file by its row key. A refusal comes back as READ_REFUSED with a reason first: off, busy, model_bound or unavailable. Requires provisioning, and writes only into the client's own database."
+    )]
+    async fn home_ingest(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<HomeIngestArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "home_ingest",
+            &parts,
+            a.db,
+            DaemonCommand::HomeIngest(hades_core::home::model::IngestParams {
+                dry_run: a.dry_run.unwrap_or(false),
+                older_than: a.older_than,
+                files: a.files,
+                // The service sets it from the credential (g13).
+                user_files: None,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Remove what was read from files that are no longer chosen or are gone from the home folder. A chosen file is never touched. `dry_run: true` changes nothing and lists each reading with the authored links that end at it, counted by collection. A reading with such links is kept and named, unless `with_links` is true. The links themselves are never removed, and point at nothing once their reading is gone. `gone_only: true` limits the call to files that are gone. One call handles at most 50 readings, and `next` is the cursor for the rest. The removal is final: the text and vectors come back only when the file is chosen and read again. READ_REFUSED with the reason busy means that a read is running. Requires provisioning, and writes only into the client's own database."
+    )]
+    async fn home_forget(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<HomeForgetArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "home_forget",
+            &parts,
+            a.db,
+            DaemonCommand::HomeForget(hades_core::home::model::ForgetParams {
+                dry_run: a.dry_run.unwrap_or(false),
+                with_links: a.with_links.unwrap_or(false),
+                gone_only: a.gone_only.unwrap_or(false),
+                cursor: a.cursor,
+                // The service sets it from the credential (g13).
+                files: None,
             }),
         )
         .await
@@ -2644,6 +3125,17 @@ impl ServerHandler for HadesMcpServer {
              use), `MCP_SHUTTING_DOWN` and `DATABASE_UNAVAILABLE` report the \
              endpoint's state at that moment, and the same request can succeed \
              once it changes.\n\n\
+             Home map: a client with its own database account may hold a map of its home \
+             folder, one row for each folder and file. `home_list` pages it, takes a folder \
+             or a file by path, and gives each row's path. `db_get`, `db_lookup`, \
+             `graph_neighbors` and `graph_traverse` on the graph `home_map` read the stored \
+             rows, which hold a folder key and a name and no path. A traversal with no graph \
+             named is refused while the database holds two graphs. The map holds names, sizes \
+             and times, never file content. An agent of that client reads the same map. \
+             `home_apply` writes it. `home_choose` holds which folders and files are chosen \
+             for reading, and `home_put` takes the front end's copy of a chosen file. \
+             `home_ingest` reads the chosen files, and `home_forget` removes readings on \
+             request. All five need provisioning.\n\n\
              Ownership: `ingest_start` rewrites rows and edges its files own. \
              `kg_add_node` and `kg_add_edge` write into separate authored \
              collections, so re-ingest does not replace those rows. An authored \
@@ -2693,8 +3185,46 @@ async fn enforce_body_limit_with_timeout(
             return (StatusCode::REQUEST_TIMEOUT, "MCP request body timed out").into_response();
         }
     };
+    if let Some(answer) = answered_before_rmcp(&bytes) {
+        return answer;
+    }
     next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
         .await
+}
+
+/// Answer the calls that rmcp must not see, because it could repeat or log what
+/// they carry, and in a `home_put` that can be a part of a file (g13 step 2).
+///
+/// - Arguments that are not an object: rmcp answers with the value itself.
+/// - A `tools/call` without an `id`, which is a notification: JSON-RPC gives it no
+///   reply, and nothing is run for it. rmcp drops one too, but how it logs what it
+///   drops is its own matter. This is the transport's answer to any notification.
+///
+/// Every other call goes on as it is, one that cannot be read here too.
+fn answered_before_rmcp(body: &[u8]) -> Option<Response> {
+    use serde_json::value::RawValue;
+    // Of a field that is given twice the last one counts, as for rmcp.
+    type Fields<'a> = std::collections::HashMap<String, &'a RawValue>;
+
+    let message: Fields = serde_json::from_slice(body).ok()?;
+    let is_call = message
+        .get("method")
+        .and_then(|method| serde_json::from_str::<String>(method.get()).ok())
+        .is_some_and(|method| method == "tools/call");
+    let Some(id) = message.get("id") else {
+        return is_call.then(|| StatusCode::ACCEPTED.into_response());
+    };
+    let params: Fields = serde_json::from_str(message.get("params")?.get()).ok()?;
+    let arguments = params.get("arguments")?.get();
+    if arguments.starts_with('{') || arguments == "null" {
+        return None;
+    }
+    let refusal = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": -32602, "message": "the arguments of a call are a JSON object"},
+    });
+    Some(axum::Json(refusal).into_response())
 }
 
 /// Refuse any `/mcp` request that is not HTTP/1.0 or HTTP/1.1 with 505.
@@ -3335,6 +3865,15 @@ mod tests {
             named: named.map(str::to_string),
             client_default: own.map(str::to_string),
             account: None,
+            no_endpoint_default: false,
+        }
+    }
+
+    /// The target of a reading call on the shared login (g9 step 2).
+    fn reading(named: Option<&str>, own: Option<&str>) -> DbTarget {
+        DbTarget {
+            no_endpoint_default: true,
+            ..t(named, own)
         }
     }
 
@@ -3351,6 +3890,7 @@ mod tests {
             named: named.map(str::to_string),
             client_default: own.map(str::to_string),
             account: account(user),
+            no_endpoint_default: false,
         }
     }
 
@@ -3463,6 +4003,72 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(served(&err), "bident_burn", "{err}");
+    }
+
+    // --- a reading call names its database (g9 step 2) ----------------------
+
+    #[tokio::test]
+    async fn a_reading_call_with_no_database_is_refused_and_lists_the_served_names() {
+        let cache = wide_cache();
+        let err = cache.entry_for(&reading(None, None)).await.unwrap_err();
+        assert_eq!(
+            err,
+            "this credential has no database of its own, and a reading call runs only \
+             against a named one: `db` was empty (served: bident_burn, weavertools_v2), \
+             or name it with one of the provisionable prefixes: mcp_"
+        );
+        assert!(cache.pools.read().await.is_empty());
+
+        // With no prefix there is nothing to add after the list.
+        let narrow = PoolCache::new(test_config(), &[], Vec::new()).unwrap();
+        let err = narrow.entry_for(&reading(None, None)).await.unwrap_err();
+        assert!(
+            err.ends_with("`db` was empty (served: bident_burn)"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_reading_call_database_name_is_refused_as_a_name() {
+        // `""` and blank text are names to this lookup, invalid ones, so
+        // neither can end up at the endpoint's own database.
+        let cache = wide_cache();
+        for named in ["", "  "] {
+            let err = cache
+                .entry_for(&reading(Some(named), None))
+                .await
+                .unwrap_err();
+            assert!(err.starts_with("invalid database name"), "{err}");
+        }
+        assert!(cache.pools.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reading_call_uses_the_clients_own_default() {
+        let cache = wide_cache();
+        let (config, _) = cache
+            .entry_for(&reading(None, Some("alpha_kg")))
+            .await
+            .unwrap();
+        assert_eq!(config.database.name.as_deref(), Some("alpha_kg"));
+    }
+
+    #[tokio::test]
+    async fn a_reading_call_may_name_the_endpoint_database() {
+        let cache = wide_cache();
+        let (config, _) = cache
+            .entry_for(&reading(Some("bident_burn"), None))
+            .await
+            .unwrap();
+        assert_eq!(config.database.name.as_deref(), Some("bident_burn"));
+    }
+
+    #[tokio::test]
+    async fn the_refusal_lists_no_owned_database() {
+        let cache = wide_cache().with_owned(["weavertools_v2".to_string()]);
+        let err = cache.entry_for(&reading(None, None)).await.unwrap_err();
+        assert!(err.contains("a reading call runs only"), "{err}");
+        assert!(!err.contains("weavertools_v2"), "{err}");
     }
 
     // --- a client's own account (s34) --------------------------------------
@@ -3617,7 +4223,7 @@ mod tests {
             database_prefixes: vec!["mcp_".into()],
             ingest_roots: vec![],
         });
-        let policies = ClientPolicies::new(clients, &accounts, &endpoint).unwrap();
+        let policies = ClientPolicies::new(clients, &accounts, &endpoint, None).unwrap();
 
         // Pinned to two sockets of this test, so nothing here can reach a real
         // ArangoDB. Nothing listens on the read one.
@@ -3705,7 +4311,7 @@ mod tests {
         .with_default_db("alpha", "alpha_kb");
         let accounts = AccountSet::from_entries(&[("alpha", "alpha-login", "pw-alpha")]);
         let policies =
-            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None).unwrap();
 
         let alpha = policies.authorize("tok-a", None).unwrap();
         assert_eq!(
@@ -3735,7 +4341,8 @@ mod tests {
             .with_cert("alpha", a)
             .with_cert("beta", b);
         let endpoint = ConnectionPolicy::agent_only();
-        let policies = ClientPolicies::new(clients, &AccountSet::default(), &endpoint).unwrap();
+        let policies =
+            ClientPolicies::new(clients, &AccountSet::default(), &endpoint, None).unwrap();
         (policies, a, b)
     }
 
@@ -3843,7 +4450,7 @@ mod tests {
         let accounts =
             AccountSet::from_entries(&[("alpha", "alpha", "pw-a"), ("gamma", "gamma", "pw-g")]);
         let policies =
-            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None).unwrap();
         let mut reserved = policies
             .authorize("tok-b", None)
             .unwrap()
@@ -3881,7 +4488,7 @@ mod tests {
             database_prefixes: vec!["alpha_".into()],
             ingest_roots: vec![],
         });
-        let policies = ClientPolicies::new(clients, &accounts, &endpoint).unwrap();
+        let policies = ClientPolicies::new(clients, &accounts, &endpoint, None).unwrap();
         let beta = policies.authorize("tok-b", None).unwrap().policy;
         assert!(!beta.permits_database("alpha_kb"));
         // The prefix is in effect, so only the reserved name was refused.
@@ -3895,13 +4502,52 @@ mod tests {
                 .with_account("alpha", "alpha")
                 .with_default_db("alpha", "alpha_kb");
         let endpoint = ConnectionPolicy::agent_only();
-        let error = ClientPolicies::new(clients.clone(), &AccountSet::default(), &endpoint)
+        let error = ClientPolicies::new(clients.clone(), &AccountSet::default(), &endpoint, None)
             .err()
             .expect("a missing login must stop startup");
         assert!(format!("{error:#}").contains("'alpha'"), "{error:#}");
         // A login for a different account is no better than none.
         let wrong = AccountSet::from_entries(&[("alpha", "someone-else", "pw")]);
-        assert!(ClientPolicies::new(clients, &wrong, &endpoint).is_err());
+        assert!(ClientPolicies::new(clients, &wrong, &endpoint, None).is_err());
+    }
+
+    /// g13 step 2: no policy of the endpoint, its own included, leaves the user
+    /// files open, and only an account client that holds a database has a folder.
+    #[test]
+    fn the_user_files_are_closed_on_every_policy_of_the_endpoint() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let limits = super::super::mcp_user_files::limits(1, 1, 0).unwrap();
+        let files = UserFilesRoot::load(tmp.path(), limits, &[]).unwrap();
+        let clients = ClientSet::from_entries(vec![
+            ("plain".into(), ClientTier::Read, "tok-p".into()),
+            // Before its user, whose folder it sees (g8).
+            ("reader".into(), ClientTier::Read, "tok-r".into()),
+            ("alpha".into(), ClientTier::Read, "tok-a".into()),
+        ])
+        .with_account("alpha", "alpha")
+        .with_default_db("alpha", "alpha_kb")
+        .with_agent("reader", "alpha");
+        let accounts =
+            AccountSet::from_entries(&[("alpha", "alpha", "pw"), ("reader", "alpha", "pw")]);
+        let endpoint = ConnectionPolicy::agent_only();
+        let policies = ClientPolicies::new(clients, &accounts, &endpoint, Some(&files)).unwrap();
+
+        let closed = Some(files.dir());
+        assert_eq!(policies.endpoint().closed_dir.as_deref(), closed);
+        for token in ["tok-p", "tok-r", "tok-a"] {
+            let policy = policies.authorize(token, None).unwrap().policy;
+            assert_eq!(policy.closed_dir.as_deref(), closed, "{token}");
+        }
+        assert_eq!(
+            policies.user_files(),
+            [("alpha".to_string(), files.for_database("alpha_kb").unwrap())]
+        );
+        let pools = policies.user_pools(&test_config());
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].0.database(), "alpha_kb");
+        assert_eq!(pools[0].1, files.for_database("alpha_kb").unwrap());
     }
 
     #[test]
@@ -3918,7 +4564,7 @@ mod tests {
         let accounts =
             AccountSet::from_entries(&[("alpha", "alpha", "pw-a"), ("gamma", "gamma", "pw-g")]);
         let policies =
-            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None).unwrap();
         assert_eq!(policies.owned_databases(), vec!["alpha_kb".to_string()]);
     }
 
@@ -3947,7 +4593,8 @@ mod tests {
             database_prefixes: vec!["mcp_".into()],
             ingest_roots: vec!["/srv/hades-ingest".into()],
         });
-        let policies = ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint).unwrap();
+        let policies =
+            ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint, None).unwrap();
         let reader = policies.authorize("tok-r", None).unwrap();
         assert_eq!(reader.default_db.as_deref(), Some("alpha_kb"));
         assert_eq!(
@@ -4021,7 +4668,8 @@ mod tests {
             // Two accounts, whatever number of clients logs in to them.
             assert_eq!(accounts.len(), 2);
             let policies =
-                ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+                ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None)
+                    .unwrap();
 
             use CallerRole::{Agent, Person};
             use WorkspaceGrant::{Decide, Write};
@@ -4075,6 +4723,7 @@ mod tests {
                 a_user_and_its_agent(),
                 &AccountSet::from_entries(&entries),
                 &ConnectionPolicy::agent_only(),
+                None,
             )
             .err()
             .expect("a missing login must stop startup");
@@ -4097,7 +4746,7 @@ mod tests {
             ("reader", "alpha-login", "pw-alpha"),
         ]);
         let resolve = |clients: ClientSet| {
-            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap()
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None).unwrap()
         };
         let policies = resolve(
             a_user_and_its_agent()
@@ -4176,7 +4825,8 @@ mod tests {
             database_prefixes: vec!["mcp_".into()],
             ingest_roots: vec![],
         });
-        let policies = ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint).unwrap();
+        let policies =
+            ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint, None).unwrap();
         // Pinned to sockets nothing listens on, so no call can connect.
         let dir = tempfile::tempdir().unwrap();
         let socket = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
@@ -4224,6 +4874,7 @@ mod tests {
                 named: None,
                 client_default: authority.default_db,
                 account: authority.account,
+                no_endpoint_default: false,
             };
             entries.push(pools.entry_for(&target).await.unwrap());
         }
@@ -4419,7 +5070,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 37);
+        assert_eq!(listed.len(), 42);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -4458,6 +5109,12 @@ mod tests {
                 "graph_list",
                 "graph_neighbors",
                 "graph_traverse",
+                "home_apply",
+                "home_choose",
+                "home_forget",
+                "home_ingest",
+                "home_list",
+                "home_put",
                 "ingest_start",
                 "ingest_status",
                 "kg_add_edge",
@@ -4465,7 +5122,6 @@ mod tests {
                 "kg_create",
                 "orient",
                 "reading_context",
-                "reading_exchange_context",
                 "reading_propose",
                 "smell_report",
                 "task_create",
@@ -4812,7 +5468,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 37);
+        assert_eq!(tools.len(), 42);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);
@@ -4848,4 +5504,4 @@ mod memory_benchmark;
 
 #[cfg(test)]
 #[path = "mcp_protocol_tests.rs"]
-mod protocol_tests;
+pub(super) mod protocol_tests;
