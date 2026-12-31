@@ -19,6 +19,13 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Six MCP tools for workspace proposals (g8): `workspace_propose`,
+  `workspace_revise` and `workspace_proposals`, which an agent of the user holds
+  too, and `workspace_commit`, `workspace_decline` and `workspace_retract`, which
+  are held for the credential that owns the database. An agent's commit is
+  refused and writes nothing. The texts of `workspace_delete`, `workspace_discard`,
+  `workspace_restore`, `workspace_list` and `workspace_state` say what they do
+  now.
 - `delete` of a discarded workspace runs in stages (g8), so no size of workspace
   stops it. Each stage is one bounded transaction, and a delete that broke off or
   ran for 30 seconds goes on with the next `delete` of that workspace, under any
@@ -33,8 +40,7 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   the rows a commit wrote and no other. It is refused, and nothing is removed,
   when a row no longer carries the proposal's stamp or when another edge of any
   edge collection ends at one. A row that is gone already is passed over and
-  named, and a dropped graph does not hold a retract back. No MCP tool serves
-  these yet.
+  named, and a dropped graph does not hold a retract back.
 - `commit` of a workspace proposal (g8), held for the credential that owns the
   database: it writes the note and its links, or the one link, to the authored
   graph the draft names, everything or nothing in one transaction. Each row holds
@@ -42,14 +48,14 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   call names the revision that was read. It is refused, and nothing is written,
   when the proposal has moved on, when a cited entry has changed or was removed,
   when a row that a link ends at is gone, or when a key is taken. A second commit
-  of the same proposal returns the first one's ids. No MCP tool serves it yet.
+  of the same proposal returns the first one's ids.
 - Proposals in a workspace (g8): `propose` stages a draft of a note or a link,
   `revise` replaces the draft of a pending one, and the read `proposals` pages
   them by status, oldest first. A proposal keeps a copy of the evidence it cites
   and names who proposed and who last revised it. A proposal alone reaches no
   graph. The first page of `state` lists up to 100 pending proposals without
   their drafts, and a workspace shows its counts of pending and committed ones.
-  A workspace holds at most 500 pending proposals. No MCP tool serves these yet.
+  A workspace holds at most 500 pending proposals.
 - The first workspace of a database also makes an authored graph named `notes`
   (g8), with the collections it links: `notes_nodes`, `notes_edges`, and
   `documents` and `codebase_files` where they are missing. A database where that

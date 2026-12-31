@@ -1675,6 +1675,49 @@
     "name": "workspace_change"
   },
   {
+    "description": "Writes a pending proposal to the graph, all of it or none. revision is the one that was reviewed, and any other is refused with CONFLICT. Each row records who proposed, revised and committed it. Returns the ids created, and a repeat returns the same ids. The rows are found by graph_neighbors, graph_traverse and db_get. They are not embedded, so db_query does not find them. Held for the credential that owns the database: an agent's credential is refused. Refused: an edge end that no longer exists, and an evidence entry that changed or was removed after the revision was recorded.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "Free text such as a model name, at most 200 bytes. Stored as a label on the event of the call and on each entry it adds, never as identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proposal": {
+          "description": "A proposal id, as workspace_proposals and workspace_propose return it.",
+          "type": "string"
+        },
+        "request_id": {
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "type": "string"
+        },
+        "revision": {
+          "description": "The proposal's revision, as workspace_proposals reports it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "request_id",
+        "proposal",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_commit"
+  },
+  {
     "description": "Makes a workspace with a name and a purpose and returns its id. It is scratch space in the caller's own database, and nothing in it is in the graph. Held for a credential with its own database account, and for an agent of one. Names are not unique. A request_id is remembered for the credential that sent it: the same id with the same arguments returns the first result, and the same id with other arguments is refused with CONFLICT.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1718,7 +1761,57 @@
     "name": "workspace_create"
   },
   {
-    "description": "Erases a discarded workspace with its entries and its history, and leaves one event that records who deleted it and when. The request_ids of the erased writes are forgotten with them. Held for the credential that owns the database, so an agent's credential is refused. Refused: a workspace that is not discarded, and a delete that passes what one transaction holds, 33554432 bytes of changes: it erases nothing.",
+    "description": "Closes a pending proposal with an optional reason of up to 2000 bytes. Nothing is written to the graph, and the proposal stays readable under status declined. Held for the credential that owns the database: an agent's credential is refused, for its own proposals too.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "Free text such as a model name, at most 200 bytes. Stored as a label on the event of the call and on each entry it adds, never as identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proposal": {
+          "description": "A proposal id, as workspace_proposals and workspace_propose return it.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why it is declined, up to 2000 bytes. Stored on the proposal.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "type": "string"
+        },
+        "revision": {
+          "description": "The proposal's revision, as workspace_proposals reports it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "request_id",
+        "proposal",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_decline"
+  },
+  {
+    "description": "Erases a discarded workspace with its entries, its proposals and its history, and leaves one event that records who deleted it and when. The request_ids of the erased writes are forgotten with them. The rows go in batches. finished is false when a large workspace was not done within the call, and the same call again continues it. Once a delete has begun, the workspace takes no other write, and restore is refused. Returns the counts erased. Held for the credential that owns the database, so an agent's credential is refused. Refused: a workspace that is not discarded, and one with a committed proposal.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -1754,7 +1847,7 @@
     "name": "workspace_delete"
   },
   {
-    "description": "Hides a workspace from workspace_list. Its entries and history stay, and workspace_restore brings it back. The one write a discarded workspace takes is workspace_restore, and workspace_delete erases it.",
+    "description": "Hides a workspace from workspace_list. Its entries and history stay, and workspace_restore brings it back. A discarded workspace takes no other write and no decision on its proposals.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -1832,7 +1925,7 @@
     "name": "workspace_history"
   },
   {
-    "description": "The workspaces of a database: id, name, purpose, who created each, its live entry count and its last change, newest change first. At most 100, a reply ends early at 1 MiB, and partial is true when more exist. No argument returns the rest. A workspace is scratch space, and nothing in one is in the graph. discarded lists the discarded ones in place of the live ones. A database with no workspace returns none.",
+    "description": "The workspaces of a database: id, name, purpose, who created each, its counts of live entries and of pending and committed proposals, and its last change, newest change first. At most 100, a reply ends early at 1 MiB, and partial is true when more exist. No argument returns the rest. A workspace is scratch space, and nothing in one is in the graph. discarded lists the discarded ones in place of the live ones. A database with no workspace returns none.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -1854,6 +1947,252 @@
       "type": "object"
     },
     "name": "workspace_list"
+  },
+  {
+    "description": "Proposals by status, oldest first: pending (the default), committed, declined or retracted. Each holds its id, revision and draft, a copy of the evidence it cites, and who proposed, last revised and decided it: the credential, its role and the user it acts for. A declined one holds the reason when one was given, and a committed one holds the ids it created. workspace keeps one workspace's. Without it, proposals of discarded workspaces are left out. At most limit a call (default 100, most 500), and a reply ends early at 1 MiB. more is the after value of the next page.",
+    "inputSchema": {
+      "$defs": {
+        "ProposalStatus": {
+          "description": "Where a proposal stands. Stored as plain text, and the list can grow (g10).",
+          "enum": [
+            "pending",
+            "committed",
+            "declined",
+            "retracted"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "after": {
+          "description": "The more value of the page before. Omitted: the first page. more is null on the last page.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "The most rows of one page, 1 to 500 (default 100).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProposalStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The status listed. Default pending."
+        },
+        "workspace": {
+          "description": "A workspace id. Omitted: every workspace that is not discarded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "workspace_proposals"
+  },
+  {
+    "description": "Records a draft of a note or a link in a workspace. Nothing reaches the graph until the credential that owns the database commits it. kind is node or edge. A node takes label, text, is, is_not and links. An edge takes from, to, relation and text. Both take graph, evidence, inferred and rationale. graph names an authored graph and defaults to notes. An edge ends at a node of that graph, a document or a code file that exists now. evidence lists up to 10 entry ids of the same workspace, and a copy of each is kept with the draft. An inferred draft carries a rationale. Returns the proposal id and revision 1. Refused: a field the kind does not hold, an end or an entry that is not there, a draft over 64 KiB, evidence over 128 KiB, and a workspace with 500 pending proposals.",
+    "inputSchema": {
+      "$defs": {
+        "DraftLink": {
+          "additionalProperties": false,
+          "properties": {
+            "relation": {
+              "description": "The relation, 1 to 64 letters, digits, underscores or hyphens.",
+              "type": "string"
+            },
+            "text": {
+              "default": "",
+              "description": "Text held on the edge, at most 2000 bytes.",
+              "type": "string"
+            },
+            "to": {
+              "description": "The row the edge ends at, as collection/key: a node of the same graph, a document or a code file.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "to",
+            "relation"
+          ],
+          "type": "object"
+        },
+        "DraftStatement": {
+          "additionalProperties": false,
+          "properties": {
+            "entry": {
+              "default": null,
+              "description": "The id of the evidence entry the statement came from, when there is one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "description": "One statement about the note, 1 to 2000 bytes.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence": {
+          "description": "Up to 10 entry ids of the workspace that the draft rests on.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "from": {
+          "description": "The row an edge starts at, as collection/key. Only an edge holds one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "graph": {
+          "description": "The authored graph the draft is for. Default notes, which holds notes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inferred": {
+          "description": "True when the draft is an inference and not stated by its evidence.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "is": {
+          "description": "What the note is: up to 20 statements. Only a node holds them.",
+          "items": {
+            "$ref": "#/$defs/DraftStatement"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "is_not": {
+          "description": "What the note is not: up to 20 statements. Only a node holds them.",
+          "items": {
+            "$ref": "#/$defs/DraftStatement"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "node or edge",
+          "type": "string"
+        },
+        "label": {
+          "description": "The note's label, 1 to 200 bytes. Only a node holds one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "links": {
+          "description": "Up to 10 edges from the new note to rows that exist. Only a node holds them.",
+          "items": {
+            "$ref": "#/$defs/DraftLink"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "rationale": {
+          "description": "The reasoning, up to 2000 bytes. Required when inferred is true.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relation": {
+          "description": "The edge's relation, 1 to 64 letters, digits, underscores or hyphens. Only an edge holds one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "type": "string"
+        },
+        "sender_label": {
+          "description": "Free text such as a model name, at most 200 bytes. Stored as a label on the proposal and the event, never as identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "description": "The text of the note or of the edge, at most 12000 bytes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to": {
+          "description": "The row an edge ends at, as collection/key. Only an edge holds one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace": {
+          "description": "A workspace id, as workspace_list and workspace_create return it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "workspace",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_propose"
   },
   {
     "description": "Marks one entry removed. It stays in history, and workspace_state leaves it out unless removed is true. Nothing is erased, and no tool brings a removed entry back. revision is the entry's revision, and a stale one is refused with CONFLICT.",
@@ -1954,7 +2293,7 @@
     "name": "workspace_rename"
   },
   {
-    "description": "Brings a discarded workspace back into workspace_list.",
+    "description": "Brings a discarded workspace back into workspace_list. Refused: a workspace that is being deleted.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -1990,7 +2329,240 @@
     "name": "workspace_restore"
   },
   {
-    "description": "One workspace and its entries, oldest first. An entry is an item (a pointer to a row, with an optional excerpt), a pin (a pointer with a note and a seen flag) or a note (text on the workspace or on another entry). Each entry names who added it: the credential, its role and the user it acts for. At most limit entries a call (default 100, most 500), and a reply ends early at 1 MiB. more is the after value of the next page. kinds keeps only the named kinds. Removed entries are left out unless removed is true. Refused: an id that is not a workspace of this database.",
+    "description": "Removes the rows a commit created, and no other row. The proposal stays readable under status retracted. revision is the committed one. Returns the ids removed, and under already_gone the ids that were missing before. Held for the credential that owns the database: an agent's credential is refused. Refused: a proposal that is not committed, a row another edge ends at, and a row that no longer carries the proposal's stamp.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "description": "Free text such as a model name, at most 200 bytes. Stored as a label on the event of the call and on each entry it adds, never as identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proposal": {
+          "description": "A proposal id, as workspace_proposals and workspace_propose return it.",
+          "type": "string"
+        },
+        "request_id": {
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "type": "string"
+        },
+        "revision": {
+          "description": "The proposal's revision, as workspace_proposals reports it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "request_id",
+        "proposal",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_retract"
+  },
+  {
+    "description": "Replaces the draft of a pending proposal, whoever proposed it, and records who revised it. The arguments are the whole new draft, as in workspace_propose. The evidence is copied again as it is now. revision is the proposal's revision, and a stale one is refused with CONFLICT. Returns the new revision. Refused: a proposal that is committed, declined or retracted.",
+    "inputSchema": {
+      "$defs": {
+        "DraftLink": {
+          "additionalProperties": false,
+          "properties": {
+            "relation": {
+              "description": "The relation, 1 to 64 letters, digits, underscores or hyphens.",
+              "type": "string"
+            },
+            "text": {
+              "default": "",
+              "description": "Text held on the edge, at most 2000 bytes.",
+              "type": "string"
+            },
+            "to": {
+              "description": "The row the edge ends at, as collection/key: a node of the same graph, a document or a code file.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "to",
+            "relation"
+          ],
+          "type": "object"
+        },
+        "DraftStatement": {
+          "additionalProperties": false,
+          "properties": {
+            "entry": {
+              "default": null,
+              "description": "The id of the evidence entry the statement came from, when there is one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "description": "One statement about the note, 1 to 2000 bytes.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence": {
+          "description": "Up to 10 entry ids of the workspace that the draft rests on.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "from": {
+          "description": "The row an edge starts at, as collection/key. Only an edge holds one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "graph": {
+          "description": "The authored graph the draft is for. Default notes, which holds notes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inferred": {
+          "description": "True when the draft is an inference and not stated by its evidence.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "is": {
+          "description": "What the note is: up to 20 statements. Only a node holds them.",
+          "items": {
+            "$ref": "#/$defs/DraftStatement"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "is_not": {
+          "description": "What the note is not: up to 20 statements. Only a node holds them.",
+          "items": {
+            "$ref": "#/$defs/DraftStatement"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "node or edge",
+          "type": "string"
+        },
+        "label": {
+          "description": "The note's label, 1 to 200 bytes. Only a node holds one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "links": {
+          "description": "Up to 10 edges from the new note to rows that exist. Only a node holds them.",
+          "items": {
+            "$ref": "#/$defs/DraftLink"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "proposal": {
+          "description": "A proposal id, as workspace_proposals and workspace_propose return it.",
+          "type": "string"
+        },
+        "rationale": {
+          "description": "The reasoning, up to 2000 bytes. Required when inferred is true.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relation": {
+          "description": "The edge's relation, 1 to 64 letters, digits, underscores or hyphens. Only an edge holds one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request_id": {
+          "description": "1 to 96 letters, digits, underscores or hyphens. Remembered for the sending credential with the event of the call. The same id with other arguments is refused with CONFLICT on every workspace tool and in every workspace. A call that changes nothing leaves no event, and its request_id is not remembered.",
+          "type": "string"
+        },
+        "revision": {
+          "description": "The proposal's revision, as workspace_proposals reports it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sender_label": {
+          "description": "Free text such as a model name, at most 200 bytes. Stored as a label on the proposal and the event, never as identity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "description": "The text of the note or of the edge, at most 12000 bytes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to": {
+          "description": "The row an edge ends at, as collection/key. Only an edge holds one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "request_id",
+        "proposal",
+        "revision",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "name": "workspace_revise"
+  },
+  {
+    "description": "One workspace and its entries, oldest first. An entry is an item (a pointer to a row, with an optional excerpt), a pin (a pointer with a note and a seen flag) or a note (text on the workspace or on another entry). Each entry names who added it: the credential, its role and the user it acts for. The first page also lists up to 100 pending proposals without their drafts, and workspace_proposals returns the drafts. At most limit entries a call (default 100, most 500), and a reply ends early at 1 MiB. more is the after value of the next page. kinds keeps only the named kinds. Removed entries are left out unless removed is true. Refused: an id that is not a workspace of this database.",
     "inputSchema": {
       "$defs": {
         "EntryKind": {

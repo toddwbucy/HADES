@@ -621,7 +621,8 @@ async fn handle_request_in_span(
         AccessTier::Provisioning => policy.allow_provisioning && session == policy.max_tier,
         // As for provisioning: granted by the transport, and lost by a session
         // that restricted itself (g8). Until agents hold database accounts of
-        // their own, this is the only wall between an agent and a decision.
+        // their own, this and the write scope are what keep an agent from a
+        // decision: the database itself would take the write.
         AccessTier::Workspace => {
             policy.workspace >= WorkspaceGrant::Write && session == policy.max_tier
         }
@@ -3354,8 +3355,8 @@ mod db_figure_tests {
 #[cfg(test)]
 pub(crate) mod workspace_gate_tests {
     //! Who may write a workspace, who may decide, and as whom each is recorded
-    //! (g8). Until agents hold database accounts of their own, the tier check is
-    //! the only wall between an agent's credential and a decision, so every
+    //! (g8). Until agents hold database accounts of their own, HADES's own checks
+    //! are all that keep an agent's credential from a decision, so every
     //! refusal here is asserted word for word and happens before the database
     //! is touched.
     use super::*;
