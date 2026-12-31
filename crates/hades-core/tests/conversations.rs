@@ -386,6 +386,49 @@ async fn forget_takes_a_conversation_of_many_parts() {
     .await;
 }
 
+/// More parts than one answer holds the ids of, and more pull requests in one group of
+/// parts than one answer holds. The rows are put in by hand, without an embedder.
+#[tokio::test]
+async fn forget_takes_a_conversation_of_about_1500_parts() {
+    with_talk("talk_long", |talk| async move {
+        let clean = talk.everything().await;
+        let part = "CONCAT(\"cv_\", @c, \"_t\", RIGHT(CONCAT(\"0000\", n), 4))";
+        for aql in [
+            format!(
+                "FOR n IN 1..1500 LET key = {part} \
+                   INSERT {{_key: key, kind: \"conversation\", conversation: @c}} INTO documents"
+            ),
+            format!(
+                "FOR n IN 1..1500 LET key = {part} \
+                   INSERT {{_key: key, _from: CONCAT(\"conversations/\", @c), \
+                     _to: CONCAT(\"documents/\", key)}} INTO conversation_part_edges"
+            ),
+            // 30 pull requests of its own for each of the first 50 parts.
+            format!(
+                "FOR n IN 1..50 FOR m IN 1..30 LET key = {part} \
+                   LET pull = MD5(CONCAT(n, \"-\", m)) \
+                   INSERT {{_key: pull, repository: \"example/demo\", number: n * 100 + m}} \
+                     INTO pull_requests \
+                   INSERT {{_key: CONCAT(key, \"_\", pull), _from: CONCAT(\"documents/\", key), \
+                     _to: CONCAT(\"pull_requests/\", pull)}} INTO conversation_pull_edges"
+            ),
+        ] {
+            talk.rows(&aql, json!({"c": ONE})).await;
+        }
+        let reply = talk
+            .forget(json!({"conversation": ONE, "dry_run": true}))
+            .await;
+        assert_eq!(reply["parts"], 1_500);
+        let reply = talk.forget(json!({"conversation": ONE})).await;
+        assert_eq!(
+            (&reply["parts"], &reply["removed"]),
+            (&json!(1_500), &json!(true))
+        );
+        assert_eq!(talk.everything().await, clean);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn forget_of_named_parts_keeps_the_others() {
     with_talk("talk_named", |talk| async move {
