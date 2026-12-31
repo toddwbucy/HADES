@@ -831,8 +831,10 @@ These stay, because nothing shows what they are:
   is sunshine", and one in a sentence, as in "password: sunshine for the test server"
 - the second one of two passwords in one sentence
 - every word but the first of a password with spaces, unless it stands in quotes or on a
-  short line that begins with a word such as `Password:`
-- a name such as `config.password` that is a password itself
+  short line that begins with `Password:`, `wifi password:` or `DB_PASSWORD:`
+- a secret whose word comes only after it, as in "New one: …, that is the root password"
+- a password that looks like code, such as `config.password` or a word with something in
+  brackets at its end
 - a random string with no such word near it, as in `KEY=…` or a program's `-p…`, a short
   code such as a PIN, and a secret that is spread over two messages
 - a cookie outside a `Cookie:` line

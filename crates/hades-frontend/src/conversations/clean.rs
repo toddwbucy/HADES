@@ -1345,6 +1345,8 @@ fn without_values_below(text: &str) -> (String, u64) {
         Nothing,
         /// The next line, or a list that begins there.
         Value,
+        /// The next line, when it is one word: the line above only names a secret.
+        Word,
         List,
         /// The columns of a table.
         Table(Vec<usize>),
@@ -1373,23 +1375,23 @@ fn without_values_below(text: &str) -> (String, u64) {
                 }
                 continue;
             }
-            Below::Value | Below::List if RULE.is_match(line) => continue,
+            Below::Value | Below::Word | Below::List if RULE.is_match(line) => continue,
             Below::Value | Below::List if ITEM.is_match(line) => {
                 found.extend(secret_words(line, start, false));
                 below = Below::List;
                 continue;
             }
-            Below::Value if line.split_whitespace().nth(1).is_none() => {
+            Below::Value | Below::Word if line.split_whitespace().nth(1).is_none() => {
                 found.extend(secret_words(line, start, false));
             }
             _ => {}
         }
         // A longer line is no heading.
-        let announces = line.len() < 200 && NAME.is_match(line) && ENDS.is_match(line);
-        below = if announces {
-            Below::Value
-        } else {
-            Below::Nothing
+        let names_one = line.len() < 200 && NAME.is_match(line);
+        below = match names_one {
+            true if ENDS.is_match(line) => Below::Value,
+            true => Below::Word,
+            false => Below::Nothing,
         };
     }
     let count = found.len() as u64;
@@ -1407,7 +1409,8 @@ fn without_values_below(text: &str) -> (String, u64) {
 /// The words of a line or a cell that look like a secret. A word that fills a cell alone
 /// can be a password in letters.
 fn secret_words(line: &str, start: usize, cell: bool) -> Vec<Range<usize>> {
-    let alone = cell && line.split_whitespace().count() == 1;
+    let one = line.split_whitespace().count() == 1;
+    let alone = cell && one;
     let mut found = Vec::new();
     let mut at = start;
     for word in line.split([' ', '\t', '\n', '\r']) {
@@ -1421,6 +1424,15 @@ fn secret_words(line: &str, start: usize, cell: bool) -> Vec<Range<usize>> {
                 false => value.trim_start_matches(signs),
             });
         let from = at + word.len() - bare.len();
+        // A word for itself can be a password with a bracket in it.
+        let whole = bare.trim_end_matches(MARKS);
+        let is_code = MEMBER
+            .captures(whole)
+            .is_none_or(|member| is_code(whole, &member));
+        if one && whole.contains(['(', '[', '<']) && looks_secret(whole, 8) && !is_code {
+            found.push(from..from + whole.len());
+            break;
+        }
         let bare = bare.trim_end_matches(|c: char| signs(c) || PATH_TAIL.contains(&c));
         let is_word = alone && !is_quoted(word) && bare.len() >= 8 && !is_a_path(bare);
         if is_hidden_secret(bare) || is_word {
@@ -1473,13 +1485,27 @@ fn without_keyed_values(text: &str) -> (String, u64) {
         }
         line.seek(text, open);
         let word = found.name("word").map_or("", |word| word.as_str());
-        let alone = text.get(line.start..start).is_some_and(|before| {
-            before.chars().all(|c| {
-                c.is_whitespace()
-                    || c.is_ascii_digit()
-                    || matches!(c, '-' | '*' | '>' | '#' | '_' | '|' | '.')
-            })
-        });
+        let before = text.get(line.start..start).unwrap_or("a");
+        let is_mark = |c: char| {
+            c.is_whitespace()
+                || c.is_ascii_digit()
+                || matches!(c, '-' | '*' | '>' | '#' | '_' | '|' | '.')
+        };
+        // Also "wifi password: correct horse" and `DB_PASSWORD: correct horse`, but then
+        // what stands there must be words alone.
+        let is_named = || {
+            let mut words = before.split(is_mark).filter(|word| !word.is_empty());
+            let is_word = |word: &str| word.chars().all(char::is_alphabetic);
+            let rest = first_line(&text[open..line.end]);
+            before.len() < 60
+                && all.as_str().contains(':')
+                && words.by_ref().take(3).all(is_word)
+                && words.next().is_none()
+                && rest
+                    .split_whitespace()
+                    .all(|word| is_word(word.trim_end_matches(PATH_TAIL)))
+        };
+        let alone = before.chars().all(is_mark) || is_named();
         // "Password: correct horse battery" is a line for itself.
         let lower = word.to_lowercase();
         let whole_line = alone
@@ -1705,8 +1731,97 @@ fn is_hidden_secret(word: &str) -> bool {
         && !is_id
         && !is_a_name(word)
         && !is_a_path(word)
+        && !is_an_algorithm(word)
         && !word.contains(['(', '[', '<', '{'])
         && !word.contains("::")
+}
+
+/// A name of a program, with the bracket behind it.
+static MEMBER: LazyLock<Regex> = pattern!(concat!(
+    r"^[&*!]{0,2}(?P<name>[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::|->|\?\.)[A-Za-z_][A-Za-z0-9_]*)*)",
+    r"(?:(?P<open>!?[(\[<])|$|[\s,;)?}])"
+));
+
+/// Whether what `member` found at the beginning of a text is an expression of a program,
+/// and not a password with such signs in it, as `Winter(2026)!` or `Zebra.quartz`.
+fn is_code(text: &str, member: &Captures) -> bool {
+    const HOLDERS: [&str; 22] = [
+        "app", "args", "cfg", "conf", "config", "context", "ctx", "data", "env", "opts", "options",
+        "os", "params", "payload", "process", "req", "request", "res", "response", "self",
+        "settings", "this",
+    ];
+    if let Some(open) = member.name("open") {
+        let sign = open.as_str().chars().next_back().unwrap_or('(');
+        let end = match sign {
+            '(' => ')',
+            '[' => ']',
+            _ => '>',
+        };
+        let behind = &text[open.end()..];
+        let mut depth = 1;
+        let close = behind.char_indices().find(|(_, c)| {
+            depth += i32::from(*c == sign) - i32::from(*c == end);
+            depth == 0
+        });
+        return match close {
+            None => behind.trim().is_empty(),
+            Some((at, _)) => behind[at + 1..]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || ";,).?".contains(c)),
+        };
+    }
+    let mut parts = member["name"].split(['.', ':', '-', '>', '?']);
+    let first = parts.next().unwrap_or_default();
+    let last = parts.next_back();
+    let holds = |part: &str| HOLDERS.contains(&part) || part == "std";
+    last.is_some_and(|last| {
+        holds(first) || names_a_secret(last) || text.trim_end().ends_with([';', ','])
+    })
+}
+
+/// Whether a word is an algorithm and not a key, such as `ed25519` or `sha256-hashed`.
+fn is_an_algorithm(word: &str) -> bool {
+    const NAMES: [&str; 31] = [
+        "aes128",
+        "aes256",
+        "argon2",
+        "argon2i",
+        "argon2id",
+        "blake2b",
+        "blake2s",
+        "blake3",
+        "chacha20",
+        "curve25519",
+        "ecdsa",
+        "ed25519",
+        "ed448",
+        "eddsa",
+        "es256",
+        "hs256",
+        "hs512",
+        "md5",
+        "pbkdf2",
+        "poly1305",
+        "rs256",
+        "rsa2048",
+        "rsa4096",
+        "secp256k1",
+        "secp256r1",
+        "sha1",
+        "sha256",
+        "sha384",
+        "sha512",
+        "x25519",
+        "x448",
+    ];
+    let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+    let mut parts = word.split(['-', '_', '/']);
+    let first = parts.next().unwrap_or_default().to_lowercase();
+    NAMES.contains(&&*first)
+        && parts.all(|part| {
+            NAMES.contains(&part) || part.len() <= 10 && part.chars().all(char::is_alphabetic)
+        })
 }
 
 /// The secret in what stands at the place of a value, and `None` when it says something
@@ -1719,10 +1834,6 @@ fn the_secret_in(text: &str, value: Range<usize>) -> Option<Range<usize>> {
     static TYPE: LazyLock<Regex> = pattern!(
         r"^&?(?:Password|Token|Secret|String|string|str|bool|int|bytes|Path|PathBuf|SecretStr(?:ing)?|None|Some|Option)(?:$|[\s,;)=}<])"
     );
-    static MEMBER: LazyLock<Regex> = pattern!(concat!(
-        r"^[&*!]{0,2}(?P<name>[A-Za-z_][A-Za-z0-9_]*(?:(?:\.|::|->|\?\.)[A-Za-z_][A-Za-z0-9_]*)*)",
-        r"(?:(?P<open>!?[(\[<])|$|[\s,;)?}])"
-    ));
     static TYPED: LazyLock<Regex> = pattern!(r#"^[^=\r\n"']{1,60}=[ \t]*"#);
     let quote = text[..value.start]
         .chars()
@@ -1730,13 +1841,13 @@ fn the_secret_in(text: &str, value: Range<usize>) -> Option<Range<usize>> {
         .filter(|c| MARKS.contains(c));
     let whole = &text[value.clone()];
     if let Some(quote) = quote {
-        let is_code = |member: Captures| {
-            let is_call = member.name("open").is_some() && whole.ends_with(')');
+        let is_expression = |member: Captures| {
+            let is_call = member.name("open").is_some() && is_code(whole, &member);
             (is_call || whole.contains("::")) && !looks_secret(&member["name"], 8)
         };
         let stays = is_a_path(whole)
             || VARIABLE.is_match(whole)
-            || quote == '`' && MEMBER.captures(whole).is_some_and(is_code);
+            || quote == '`' && MEMBER.captures(whole).is_some_and(is_expression);
         return (!stays).then_some(value);
     }
     let rest = first_line(&text[value.start..]);
@@ -1750,14 +1861,20 @@ fn the_secret_in(text: &str, value: Range<usize>) -> Option<Range<usize>> {
         let literal = literal_in_call(rest, open?)?;
         return Some(at + literal.start..at + literal.end);
     }
-    if VARIABLE.is_match(rest) || is_a_path(first_word(rest, |_| false)) {
+    let word = first_word(rest, |_| false);
+    if VARIABLE.is_match(rest) || is_a_path(word) || is_an_algorithm(word) {
         return None;
     }
     if TYPE.is_match(rest) {
         let typed = TYPED.find(rest)?;
         let at = value.start + typed.end();
-        let mut line = Line::default();
-        line.seek(text, at);
+        // Not the whole line: a long one would be looked through for each type in it.
+        let end = (value.start + rest.len()).max(at + end_of_word(first_line(&text[at..])));
+        let line = Line {
+            start: value.start,
+            end,
+            is_known: true,
+        };
         return the_secret_in(text, value_at(text, at, &line, false, false)?);
     }
     if let Some(member) = MEMBER.captures(rest) {
@@ -1765,7 +1882,7 @@ fn the_secret_in(text: &str, value: Range<usize>) -> Option<Range<usize>> {
         let is_plain = !name
             .split(['.', ':', '-', '>', '?'])
             .any(|part| looks_secret(part, 8));
-        if is_plain && (member.name("open").is_some() || name.contains(['.', ':', '>'])) {
+        if is_plain && is_code(rest, &member) {
             let open = member.name("open")?;
             return literal_in_call(rest, open.end())
                 .map(|at| value.start + at.start..value.start + at.end);
@@ -2255,7 +2372,8 @@ mod tests {
                 "postgres://u:p@ss@db:5432",
                 "postgres://[secret removed]@db:5432",
             ),
-            ("a password: x here", "a password: [secret removed] here"),
+            ("a password: x here", "a password: [secret removed]"),
+            ("a password: x1 here", "a password: [secret removed] here"),
             (
                 "Password: correct horse battery",
                 "Password: [secret removed]",
@@ -2950,6 +3068,56 @@ mod tests {
         }
     }
 
+    /// A password can hold the signs of a call, and be words.
+    #[test]
+    fn a_password_is_not_taken_for_code() {
+        for value in [
+            "Zebra(9x!",
+            "Zebra<9x!",
+            "Zebra[9x!",
+            "Winter(2026)!",
+            "Abc[123]def",
+            "Pass(word)1",
+            "Zebra.quartz",
+            "horse.battery.staple",
+            "Qx7v.T2mK",
+            "Qx7v->T2mK",
+            "a.B7<q2[z",
+            "correct horse battery staple",
+        ] {
+            for (before, after) in [
+                ("password: ", ""),
+                ("db_password: ", ""),
+                ("wifi password: ", " "),
+                ("For this one: `password: ", "` is it"),
+            ] {
+                let is_line = !after.contains("is it");
+                if value.contains(' ') && !is_line {
+                    continue;
+                }
+                let text = format!("{before}{value}{after}");
+                let (cleaned, _) = plain().clean(&text);
+                for word in value.split(' ') {
+                    assert!(!cleaned.contains(word), "{text}: {cleaned}");
+                }
+            }
+        }
+        for text in [
+            "DB_PASSWORD=Zebra<9x!",
+            "| password | Zebra(9x! |",
+            "| host | password |\n|---|---|\n| a | Zebra(9x! |",
+            "Password:\nZebra(9x!",
+            "--password Zebra(9x!",
+            "my password: `Zebra.9quartz`",
+            "Grab the API token below\n\n```\nZebra9quartz7Lm\n```",
+            "Your password is below.\nZebra9quartz7Lm",
+            "I generated a new token for you, copy it now\n\n`Zebra9quartz7Lm`",
+        ] {
+            let (cleaned, _) = plain().clean(text);
+            assert!(!cleaned.contains("Zebra"), "{text}: {cleaned}");
+        }
+    }
+
     #[test]
     fn code_paths_and_small_numbers_stay() {
         for said in [
@@ -2981,6 +3149,18 @@ mod tests {
             "Client(url, token, timeout2=30)",
             "echo \"done\" | grep -S x",
             "Vec<Token> and </Token>",
+            "password = settings.db_password",
+            "password: row.password",
+            "let secret = row.value;",
+            "token = read_checked(",
+            "let token = fetch(&url)?.trim()",
+            "The signing key should be ed25519",
+            "auth key is x25519",
+            "The API key is sha256-hashed in the database",
+            "The API key should be sha256 of the file.",
+            "Sending the token works\n\n```\ncargo test\n```",
+            "The new token is out in\n4f2a9c1d8e7b",
+            "DB_PASSWORD=$PW make deploy",
         ] {
             assert_eq!(plain().clean(said).0, said);
         }
@@ -3125,6 +3305,7 @@ mod tests {
             "\\\\\\\\",
             "--------",
             "password: [",
+            "password: String = ",
         ] {
             // The first is what took a time that grew with the square of the length.
             let (bytes, limit) = match piece {
