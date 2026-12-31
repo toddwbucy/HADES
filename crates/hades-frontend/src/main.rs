@@ -5,11 +5,13 @@
 //! depends on no other HADES crate (g9 step 2). The credential is in the
 //! identity folder, stays in this process, and is never an argument.
 //!
-//! Two modes:
+//! Its modes:
 //!   * `hades-viewer serve --mcp-endpoint <url> --identity-dir <dir>` -> serve the page
 //!     on loopback, and print the link that opens it.
 //!   * `hades-viewer map --mcp-endpoint <url> --identity-dir <dir>` -> bring the map of the
 //!     home folder in the user's own database in step with the disk (g13 step 1).
+//!   * `hades-viewer hook` -> what Claude Code runs on its events, to pair a session
+//!     with the front end (g9 step 3).
 
 mod access;
 mod calls;
@@ -62,6 +64,8 @@ enum Command {
     /// names, sizes and times, and no file content. `map choose` names what is
     /// to be read, and `map upload` sends the files of it.
     Map(map::MapArgs),
+    /// Used by Claude Code. Not for a person to run.
+    Hook,
 }
 
 /// How this machine reaches the endpoint, the same for `serve` and for `map`.
@@ -146,14 +150,27 @@ where
         .with(tracing_subscriber::fmt::layer().with_writer(writer))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    // The hook comes before the log and before any runtime: it writes nothing
+    // but a packet, and a prompt waits while it runs (g9 step 3).
+    if matches!(cli.command, Command::Hook) {
+        hook::main();
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to start the runtime")?
+        .block_on(run(cli.command))
+}
+
+async fn run(command: Command) -> Result<()> {
     use tracing_subscriber::util::SubscriberInitExt;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "hades_viewer=info".into());
     log_to(filter, std::io::stderr).init();
 
-    match Cli::parse().command {
+    match command {
         Command::Serve(args) => {
             let (endpoint, identity_dir) = args.endpoint.named()?;
             shutdown::install_shutdown_signals()?;
@@ -162,6 +179,7 @@ async fn main() -> Result<()> {
         // With no signal handler: a run is ended by the signal itself, and the
         // next run sends what is left.
         Command::Map(args) => map::command(args, std::env::var_os("HOME").as_deref()).await,
+        Command::Hook => hook::main(),
     }
 }
 
@@ -255,7 +273,7 @@ mod tests {
     fn bind_of(more: &[&str]) -> SocketAddr {
         match parse("serve", more).unwrap() {
             Command::Serve(serve) => serve.bind.parse().unwrap(),
-            Command::Map(_) => panic!("not a serve command"),
+            _ => panic!("not a serve command"),
         }
     }
 
@@ -266,6 +284,7 @@ mod tests {
             let endpoint = match parse(mode, &[]).unwrap() {
                 Command::Serve(serve) => serve.endpoint,
                 Command::Map(map) => map.endpoint,
+                Command::Hook => panic!("not asked for"),
             };
             assert_eq!(
                 endpoint.named().unwrap(),
@@ -328,6 +347,14 @@ mod tests {
                     assert!(!id.contains(word), "{} takes {id}", command.get_name());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_hook_command_takes_no_argument() {
+        assert!(Cli::try_parse_from(["hades-viewer", "hook"]).is_ok());
+        for more in ["x", "--mcp-endpoint"] {
+            assert!(Cli::try_parse_from(["hades-viewer", "hook", more]).is_err());
         }
     }
 
