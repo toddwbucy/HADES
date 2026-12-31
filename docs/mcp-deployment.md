@@ -21,6 +21,11 @@ context for the whole session, so the surface has to earn its size.
 | `db_figure` | one picture that `db_query` listed, read from an attach root (see `--mcp-attach-root`) |
 | `graph_neighbors` / `graph_traverse` | graph walks, bounded depth |
 | `smell_report` | recorded code smells for a file |
+| `db_lookup` | documents with one value in an indexed field |
+| `db_collections` / `graph_list` | the collections, and the named graphs |
+| `create_database` / `db_schema_init` | a new database and its empty schema. Provisioning |
+| `ingest_start` / `ingest_status` | ingest a folder on the host as a job (provisioning), and ask how it goes |
+| `reading_context` / `reading_propose` | read a saved reading, and propose a note (provisioning) |
 | `task_list` / `task_show` / `task_create` / `task_update` | kanban board |
 | `kg_create` / `kg_add_node` / `kg_add_edge` | create an authored graph and add nodes or links to processed documents |
 | `workspace_list` | the workspaces of a database, at most 100, last changed first |
@@ -174,7 +179,7 @@ hades daemon \
   --mcp-dbs WeaverTools_v3,hades_memories
 ```
 
-- `--mcp-bind` accepts loopback or RFC1918 only. It requires the clients file
+- `--mcp-bind` accepts loopback, RFC1918 or IPv6 unique-local (fc00::/7) only. It requires the clients file
   and both TLS files, and startup fails closed when any of them is missing,
   empty or invalid, before the listener opens.
 - `--mcp-dbs` scopes what the endpoint serves. Anything not listed is
@@ -360,7 +365,7 @@ An agent that calls a tool it does not hold gets `ACCESS_DENIED`:
 - `workspace_delete`: `workspace delete is held for the credential that owns database 'laptop_kb'. This credential is an agent of 'laptop'.`
 - `task_create` and `task_update`: `an agent credential writes only the workspace collections of database 'laptop_kb'. 'task.create' writes outside them.`
   with the name of the command.
-- the twelve provisioning tools: `Agent session cannot invoke Provisioning-tier command on this endpoint`.
+- the fourteen provisioning tools: `Agent session cannot invoke Provisioning-tier command on this endpoint`.
   With `--mcp-guided-reading`, all of them but `reading_propose` get
   `guided reading permits proposals, not direct graph or ingestion writes`.
 
@@ -1633,8 +1638,8 @@ never holds any of them.
 The rest of this section describes clients on the shared login. A client with
 its own database account is held to that database instead
 ([Client accounts](#client-accounts-one-database-for-each-client)), and so are its
-agents, which provision nothing. The three `home_*` tools among the ten are only for
-such a client: on the shared login they are refused whatever the prefix.
+agents, which provision nothing. The five `home_*` and two `conversation_*` tools among
+the fourteen are only for such a client: on the shared login they are refused whatever the prefix.
 
 `--mcp-db-prefix` bounds every database a provisioning command may write:
 the one `create_database` creates, the one `db_schema_init` seeds or
@@ -1649,7 +1654,7 @@ server is reachable too, so choose a prefix nothing else uses.
 
 **Databases exposed for reading cannot be provisioned.** The prefix is enforced in the
 service layer (`crates/hades-core/src/service.rs`, the provisioning-limits
-check) for the seven commands that are not of the home map, against the database each
+check) for the seven commands that are not of the home map or of conversations, against the database each
 one would actually write, including the default a call without `db` gets (for
 `reading_propose` that is never the endpoint's own). An `--mcp-dbs`
 entry or default that matches no prefix is never seeded or ingested into
@@ -1713,8 +1718,8 @@ operator can find the file.
 
 **What this does not change.** The tier ceiling stays at Agent, so raw AQL,
 `db.purge`, `db.insert` and `db.graph.drop` remain unavailable to the endpoint.
-Provisioning grants twelve commands, the five that write through the home map among
-them only for a client with its own database account, and not a promotion.
+Provisioning grants fourteen commands, not a promotion. The seven that write the home
+map and conversations are only for a client with its own database account.
 
 **What it assumes.** That ArangoDB is enforcing its own access control. If the
 instance runs with `authentication = false`, the daemon can reach every database
