@@ -17,6 +17,18 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ## [Unreleased]
 
+### Security
+
+- Daemon and CLI hardening (g18, issues 329 and 332). The local socket and the MCP
+  endpoint each have their own cap of 64 connections. The daemon takes all access
+  for "other" users off its socket, and owner and group keep theirs. The endpoint
+  keeps no pool for a database name that only matches a provisioning prefix.
+  `tools install` checks `--version`, bounds the download and the unpacked size,
+  and gives up on a request after ten minutes. A batch checkpoint is not written
+  through a link left at its temporary name. The `db aql` guard reads names in
+  forward ticks. `db graph materialize` refuses a schema name that cannot be
+  quoted. The smell scan reads each folder once, so links in a circle end.
+
 ### Added
 
 - The three MCP check scripts present a client certificate (g9 step 4, s46):
