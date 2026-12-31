@@ -560,10 +560,13 @@ collections already holds a row: `documents`, `chunks`, `embeddings`,
 `conversation_*_edges`. The refusal names the collection. Rows in the `codebase_*`
 collections do not count, so a database that holds only ingested code needs
 nothing more. For a database that is in use, add `--force`. One that got the file before
-the conversations were in it needs that once more. Its named graph `home_map` is kept as
-it is, so a walk by that graph does not follow the links of conversations there. Collections and
-graphs that exist are then kept, a missing lookup index is added, and no document
-outside `hades_schema` is written. In `hades_schema`, the rows of this file replace
+the conversations were in it needs that once more. Collections and graphs that exist are
+then kept, a missing lookup index is added, and no document outside `hades_schema` is
+written. A named graph that exists, such as `home_map`, gets the edge definitions that it
+lacks, so that a walk by the graph follows the links of conversations. No definition or
+vertex collection of it is removed or changed. One with the same edge collection and other
+vertex collections is left as it is, and the output names it under
+`named_graph_edges_differing`. In `hades_schema`, the rows of this file replace
 those with the same key, with or without `--force`. The `relation_order` of a
 schema applied before is one of them.
 

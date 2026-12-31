@@ -31,6 +31,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   Both need the user's own login. `config/schemas/home.yaml` has five more collections for
   them, and a database that holds an older version needs
   `hades schema apply config/schemas/home.yaml --force` once.
+- `hades schema apply --force` adds the edge definitions that a named graph which exists
+  lacks, so an older database gets the conversation links in its graph `home_map` (g16).
+  It removes and changes none. Without `--force` the graph is left alone and the output
+  names what is missing.
 - A search can filter by any field that the database's schema declares in `lookup_fields`:
   `filter` in `db_query`, and `--filter` and `--filter-json` in `hades db query` (g16). One
   value, any of some values, not, and a range. `orient` lists the fields as

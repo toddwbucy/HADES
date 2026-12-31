@@ -6,8 +6,9 @@
 #   hades --db <database> schema apply config/schemas/home.yaml
 #
 # Add `--force` once the database holds map rows or documents: apply refuses such
-# a database without it. With it, collections and graphs that exist are skipped,
-# and no document outside `hades_schema` is touched.
+# a database without it. With it, collections that exist are skipped, a graph that
+# exists gets the edge collections that it lacks, and no document outside
+# `hades_schema` is touched.
 #
 # Who writes which collection:
 #   the mapper   home_folders, home_files, home_contains_edges

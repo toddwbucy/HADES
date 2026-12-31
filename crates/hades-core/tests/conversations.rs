@@ -626,6 +626,47 @@ async fn home_forget_of_a_gone_file_takes_its_conversation_links() {
     .await;
 }
 
+/// A database that had the map before conversations gets their edges into its graph.
+#[tokio::test]
+async fn a_forced_apply_extends_the_graph_of_an_older_map() {
+    with_temp_db("talk_graph", Fixtures::Empty, |pool| async move {
+        let file = include_str!("../../../config/schemas/home.yaml");
+        let file = schema_apply::parse(file).unwrap();
+        let newer = |name: &str| name.starts_with("conversation") || name == "pull_requests";
+        let mut older = file.clone();
+        older.collections.retain(|one| !newer(&one.name));
+        older.edge_definitions.retain(|one| !newer(&one.name));
+        for graph in &mut older.named_graphs {
+            graph.edges.retain(|name| !newer(name));
+        }
+        schema_apply::apply(&pool, &older, ApplyOptions::default())
+            .await
+            .unwrap();
+        let options = ApplyOptions {
+            force: true,
+            ..ApplyOptions::default()
+        };
+        let result = schema_apply::apply(&pool, &file, options.clone())
+            .await
+            .unwrap();
+        let added = [
+            "home_map/conversation_part_edges",
+            "home_map/conversation_file_edges",
+            "home_map/conversation_pull_edges",
+        ];
+        assert_eq!(result.named_graph_edges_added, added);
+        assert!(result.named_graph_edges_differing.is_empty());
+        let graph = pool.reader().get("gharial/home_map").await.unwrap();
+        let definitions = graph["graph"]["edgeDefinitions"].as_array().unwrap();
+        assert_eq!(definitions.len(), 5);
+        // Once more there is nothing to add.
+        let again = schema_apply::apply(&pool, &file, options).await.unwrap();
+        assert!(again.named_graph_edges_added.is_empty());
+        assert!(again.named_graph_edges_differing.is_empty());
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_home_read_and_home_forget_leave_conversations_alone() {
     with_talk("talk_home", |talk| async move {
