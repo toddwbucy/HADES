@@ -245,11 +245,11 @@ administration, not as a research destination. The Unix daemon serves that one
 database. For guided reading, run a daemon against the chosen reading database. The optional MCP
 transport has separate allowlist and provisioning rules.
 
-**With MCP on, do not use `_system`.** The MCP endpoint always serves the
-daemon's default database (`HADES_DATABASE`), whatever `HADES_MCP_DBS` lists,
-so `_system` would be offered to every client holding the token. Create an
-empty database for the endpoint before the daemon starts, and set
-`HADES_DATABASE` to it in `/etc/hades/daemon.conf` in place of the `_system` line
+**With MCP on, do not use `_system`.** The MCP endpoint serves the daemon's
+default database (`HADES_DATABASE`) to every client that has no database account of
+its own, whatever `HADES_MCP_DBS` lists. So `_system` would be open to all of them.
+Create an empty
+database for the endpoint before the daemon starts, and set `HADES_DATABASE` to it in `/etc/hades/daemon.conf` in place of the `_system` line
 above. VM 180 uses `mcp_home`, under its provisioning prefix `mcp_`:
 
 ```bash
