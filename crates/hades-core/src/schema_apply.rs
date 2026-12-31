@@ -211,7 +211,8 @@ pub struct ApplyResult {
     /// `graph/collection`. This list and the two below are left out when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub named_graph_edges_added: Vec<String>,
-    /// Edge definitions that an existing graph lacks, told without `force`.
+    /// Edge definitions that an existing graph lacks: told without `force`, and with it
+    /// when the proxy does not allow adding them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub named_graph_edges_missing: Vec<String>,
     /// Edge definitions that an existing graph holds with other vertex collections than
@@ -780,13 +781,27 @@ async fn extend_graph(
                 warn!(edge = %told, "the named graph holds another definition, which stays");
                 result.named_graph_edges_differing.push(told);
             }
-            None if add => {
-                pool.writer()
-                    .post(&format!("{path}/edge"), definition)
-                    .await?;
-                info!(edge = %told, "added an edge definition to the named graph");
-                result.named_graph_edges_added.push(told);
-            }
+            None if add => match pool
+                .writer()
+                .post(&format!("{path}/edge"), definition)
+                .await
+            {
+                Ok(_) => {
+                    info!(edge = %told, "added an edge definition to the named graph");
+                    result.named_graph_edges_added.push(told);
+                }
+                // The proxy creates graphs and does not change them, and an apply that
+                // passed under it before must not fail now.
+                Err(ArangoError::ProxyRefused { .. }) => {
+                    warn!(
+                        edge = %told,
+                        "the proxy does not allow adding an edge definition, so a walk by \
+                         this graph does not follow that edge"
+                    );
+                    result.named_graph_edges_missing.push(told);
+                }
+                Err(error) => return Err(error.into()),
+            },
             None => {
                 warn!(edge = %told, "the named graph lacks this definition; --force adds it");
                 result.named_graph_edges_missing.push(told);
@@ -1037,6 +1052,74 @@ named_graphs:
                 );
             }
             assert_eq!(graph, expected);
+        }
+    }
+
+    /// A proxy that holds a graph to its creation must not fail an apply that passed
+    /// before. ArangoDB's own refusal still does.
+    #[tokio::test]
+    async fn an_edge_definition_that_the_proxy_refuses_is_told_as_missing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for proxy in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("rw.sock");
+            let mut config = crate::config::HadesConfig::with_database("fixture");
+            config.database.sockets.fallback = false;
+            let ro = dir.path().join("ro.sock");
+            config.database.sockets.readonly = Some(ro.to_string_lossy().into_owned());
+            config.database.sockets.readwrite = Some(socket.to_string_lossy().into_owned());
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            // The graph is read, and the one definition that it lacks is refused.
+            let server = tokio::spawn(async move {
+                for (status, body) in [
+                    ("200 OK", r#"{"graph":{"edgeDefinitions":[]}}"#),
+                    (
+                        "403 Forbidden",
+                        r#"{"error":true,"code":403,"errorNum":11,"errorMessage":"forbidden"}"#,
+                    ),
+                ] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    let marker = if proxy && status.starts_with("403") {
+                        "X-Arango-Proxy: refused\r\n"
+                    } else {
+                        ""
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\n{marker}Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+            let pool = ArangoPool::from_config(&config).unwrap();
+            let file = parse("named_graphs: []").unwrap();
+            let mut result = apply(
+                &pool,
+                &file,
+                ApplyOptions {
+                    dry_run: true,
+                    force: true,
+                },
+            )
+            .await
+            .unwrap();
+            let wanted = [json!({"collection": "new", "from": ["a"], "to": ["b"]})];
+            let extended = extend_graph(&pool, "g", &wanted, true, &mut result).await;
+            if proxy {
+                extended.unwrap();
+                assert_eq!(result.named_graph_edges_missing, ["g/new"]);
+            } else {
+                extended.unwrap_err();
+                assert!(result.named_graph_edges_missing.is_empty());
+            }
+            assert!(result.named_graph_edges_added.is_empty());
+            server.await.unwrap();
         }
     }
 

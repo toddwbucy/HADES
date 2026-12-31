@@ -566,7 +566,9 @@ written. A named graph that exists, such as `home_map`, gets the edge definition
 lacks, so that a walk by the graph follows the links of conversations. No definition or
 vertex collection of it is removed or changed. One with the same edge collection and other
 vertex collections is left as it is, and the output names it under
-`named_graph_edges_differing`. In `hades_schema`, the rows of this file replace
+`named_graph_edges_differing`. Under a proxy-only deployment the proxy refuses the adding
+of a definition, so the apply passes, names it under `named_graph_edges_missing` and warns
+that a walk by the graph does not follow that edge. In `hades_schema`, the rows of this file replace
 those with the same key, with or without `--force`. The `relation_order` of a
 schema applied before is one of them.
 

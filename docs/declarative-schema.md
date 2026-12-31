@@ -164,7 +164,10 @@ A named graph that exists is not created again. With `--force`, `schema apply`
 adds the edge definitions that the file lists for it and that it lacks. It never
 removes or changes an edge definition or a vertex collection of that graph. A
 definition with the same edge collection and other vertex collections is left as
-it is, and is named in `named_graph_edges_differing`. Without `--force`, the
+it is, and is named in `named_graph_edges_differing`. The ArangoDB proxy of a
+proxy-only deployment refuses the adding of a definition; the apply then passes,
+names it in `named_graph_edges_missing` and warns that a walk by the graph does
+not follow that edge. Without `--force`, the
 graph is left alone, and `named_graph_edges_missing` names what it lacks. Both
 lists, and `named_graph_edges_added`, hold entries as `graph/collection` and are
 left out of the output when empty.
