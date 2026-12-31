@@ -9,10 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::ArangoClient;
 use super::error::ArangoError;
 use super::index;
 use super::pool::ArangoPool;
-use super::ArangoClient;
 use crate::dispatch::HandlerError;
 
 /// The most conditions of one search.
@@ -137,10 +137,7 @@ struct Declared {
 
 /// The fields of a collection that a persistent index begins with. A collection that is
 /// not there has none.
-async fn declared(
-    client: &ArangoClient,
-    collection: &str,
-) -> Result<Vec<Declared>, HandlerError> {
+async fn declared(client: &ArangoClient, collection: &str) -> Result<Vec<Declared>, HandlerError> {
     let indexes = match index::list_indexes_via(client, collection).await {
         Ok(indexes) => indexes,
         Err(ArangoError::Api {
@@ -212,7 +209,11 @@ pub async fn matching(
     check(filter)?;
     // The writer route, which the ranking takes too (s32). A search must not fail here
     // when only the read-only proxy is down.
-    build(collection, filter, &declared(pool.writer(), collection).await?)
+    build(
+        collection,
+        filter,
+        &declared(pool.writer(), collection).await?,
+    )
 }
 
 fn build(
