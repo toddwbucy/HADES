@@ -482,6 +482,11 @@ impl<B: TalkBackend> Run<'_, B> {
         // Before the first call: a run that is killed goes on with these marks.
         for session in &found.sessions {
             let key = conversation_key(&session.id);
+            // Also when nothing new is sent of it: a folder that it went to since can
+            // become private when the file is gone.
+            if let Some(known) = self.state.conversations.get_mut(&key) {
+                known.cwd.extend(session.cwds.iter().cloned());
+            }
             if built.forgotten.contains(&key) {
                 claim(self.state, &key, session);
             }
@@ -524,7 +529,7 @@ impl<B: TalkBackend> Run<'_, B> {
         clean: &Cleaner,
     ) -> BTreeMap<String, Option<BTreeSet<String>>> {
         let mut removals = BTreeMap::new();
-        let parts: HashMap<String, BTreeSet<&str>> = built.names();
+        let parts = built.names();
         for (key, known) in &self.state.conversations {
             if built.keeps(key) {
                 if !known.parts.is_empty() {
@@ -533,10 +538,13 @@ impl<B: TalkBackend> Run<'_, B> {
                 continue;
             }
             let goes = |(name, part): &(&String, &KnownPart)| {
-                let is_old = parts
-                    .get(key)
-                    .is_some_and(|names| !names.contains(name.as_str()));
-                is_old || part.folders.iter().any(|text| clean.names_private(text))
+                let now = parts.get(key).map(|names| names.get(name.as_str()));
+                // Made anew by the settings of now, and the same as what is stored.
+                if now.flatten().is_some_and(|sha256| *sha256 == part.sha256) {
+                    return false;
+                }
+                now.is_some_and(|now| now.is_none())
+                    || part.folders.iter().any(|text| clean.names_private(text))
             };
             let names: BTreeSet<String> = known
                 .parts
@@ -624,7 +632,11 @@ impl<B: TalkBackend> Run<'_, B> {
                 let held = held["keys"].as_array().into_iter().flatten();
                 let old: BTreeSet<String> = held
                     .filter_map(Value::as_str)
-                    .filter(|name| names.get(&key).is_some_and(|names| !names.contains(name)))
+                    .filter(|name| {
+                        names
+                            .get(&key)
+                            .is_some_and(|names| !names.contains_key(name))
+                    })
                     .map(str::to_owned)
                     .collect();
                 if !old.is_empty() {
@@ -809,11 +821,14 @@ impl Built<'_> {
         self.withheld(key) || self.forgotten(key)
     }
 
-    /// The names of the parts of each conversation.
-    fn names(&self) -> HashMap<String, BTreeSet<&str>> {
+    /// The names of the parts of each conversation, with their hashes.
+    fn names(&self) -> HashMap<String, BTreeMap<&str, &str>> {
         let mut names = HashMap::new();
         for (session, parts) in &self.talks {
-            let of = parts.iter().map(|part| part.part.as_str()).collect();
+            let of = parts
+                .iter()
+                .map(|part| (part.part.as_str(), part.sha256.as_str()))
+                .collect();
             names.insert(conversation_key(&session.id), of);
         }
         names
@@ -1301,11 +1316,33 @@ mod tests {
         }
     }
 
+    /// The new folder is known also when nothing new is sent.
+    #[tokio::test]
+    async fn a_folder_that_was_visited_without_a_word_is_known() {
+        let mut home = Home::new();
+        home.session(ONE, &[(1, "user", "demo", "Hello")]);
+        home.run().await;
+        let path = home.root().join(format!("sessions/p/{ONE}.jsonl"));
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        let cwd = home.root().join("Secret");
+        text += &json!({"type": "system", "uuid": "uuid-2", "cwd": cwd,
+            "timestamp": "2026-12-24T10:00:02.000Z"})
+        .to_string();
+        std::fs::write(&path, text + "\n").unwrap();
+        home.backend.told();
+        home.run().await;
+        assert!(home.backend.told().is_empty());
+        home.delete(ONE);
+        home.make_private("Secret");
+        home.run().await;
+        assert_eq!(home.backend.told(), ["-all"]);
+    }
+
     #[tokio::test]
     async fn a_part_that_names_a_file_made_private_is_sent_again_without_it() {
         for file_is_gone in [false, true] {
             let mut home = Home::new();
-            let long = format!("See ~/Papers/a.md. {}", "word ".repeat(LONG / 5));
+            let long = format!("See ~/Papers/a.md.\n{}", "word ".repeat(LONG / 5));
             home.session(
                 ONE,
                 &[

@@ -783,6 +783,9 @@ conversations: ~/.claude/projects
 
 - A file in `secrets` holds one secret on each line, or lines such as `NAME=value`. It is
   read at each run. Its values are not sent, shown or stored.
+- Quotes, a comment and a `;` around a value do no harm. Of a line in another form each
+  word of 8 or more characters is taken for a secret, and goes out of your talks too. So
+  keep ordinary words out of such a file.
 - The file belongs to you or to root, nobody else can write it, and it is no link. It
   has at most 64 KiB. A file in JSON form is refused.
 - A named file that cannot be read stops the run. So does a value of fewer than 8
@@ -803,32 +806,51 @@ What you or Claude wrote *about* a file or an output is text, and goes in.
 These are taken out of the text, the titles and the branch names:
 
 - **Names of private and closed folders**, and the paths below them. `[private file]`
-  stands there. A file name alone, without its folder, stays.
-- **The values of the files in `secrets`**, also when they are written in the escaped
-  forms of JSON, web addresses or base64. `[secret removed]` stands there.
+  stands there. Nobody can see where a file name with spaces ends. So **the rest of the
+  line goes too**, up to a closing quote or one of the signs `` ` `` `<` `>` `|`. Ordinary
+  words behind such a path are lost.
+- **The values of the files in `secrets`**, also in the forms that JSON, HTML, a shell, web
+  addresses, base64 and hexadecimal give them. `[secret removed]` stands there.
 - **Secrets of a known shape:** private key blocks, tokens of well known services,
-  passwords in web addresses, `Authorization` lines, and what stands after words such as
-  `password:` or `token=`.
+  passwords in web addresses, `Authorization` and `Cookie` lines, and passwords in the
+  calls of common programs such as `mysql -p` and `curl -u`.
+- **What stands after words** such as `password:`, `DB_PASS=` or `token is`. Without a
+  sign or a quote between them it goes only when it has letters and digits.
 - **Long random strings** close to such a word.
 
 These stay, because nothing shows what they are:
 
-- a password in plain words, or one that is written without a sign such as `:` or `=`
-- every word but the first of a password with spaces in the middle of a sentence, unless
-  it stands in quotes
-- a random string with no such word near it
-- a cookie, and a secret that is spread over two messages
+- a password in plain words with no sign such as `:` or `=` before it, as in "the password
+  is sunshine"
+- a password that stands before its word, as in "use hunter22 as the password", and the
+  second one of two
+- every word but the first of a password with spaces, unless it stands in quotes or on a
+  line that begins with a word such as `Password:`
+- a list of values below a word such as `secrets:`, when they have names of their own
+- a random string with no such word near it, a short code such as a PIN, and a secret that
+  is spread over two messages
+
+Some names of private folders stay too:
+
+- a file name alone, as in `cd ~/Secret` and then `cat tax.md`
+- a path that begins at another folder, such as `../Secret/x.md`
+- a folder in braces or put together by a program, such as `~/{Secret,demo}` or
+  `join(home, "Secret")`
+- another name of the folder, by a link or a mount, when it stands in a text
+- a name in which a letter such as `é` is stored in another way than in the settings file
 
 If you know that a secret was in a talk, put its file into `secrets`, or keep the
 conversation out.
 
-Sometimes too much goes: in program code, `token: String` loses the word `String`.
+Often too much goes: in program code, `token: String` loses the word `String`. A number
+behind a name such as `max_tokens` stays.
 
 ### Which conversations are kept out
 
 A conversation stays on your computer when it was in a private or closed folder, even for
-one message. The same holds for a hidden folder that `open` does not name. The run says
-how many it kept out, and not which.
+one message. The same holds for a hidden folder that `open` does not name. A private
+folder that a mount shows at another place is known too, but not a mount of a folder deeper
+inside it. The run says how many it kept out, and not which.
 
 ### The links to files
 

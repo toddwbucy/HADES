@@ -5,12 +5,13 @@
 //! earlier cut. So a conversation that grew changes its last part and adds new ones.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::Path;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::clean::{Cleaner, Finds};
+use super::clean::{AROUND_PATH, Cleaner, Finds, widened};
 use super::record::{From, Message, Pull, Session};
 
 /// A part ends after the exchange that reaches so many characters.
@@ -122,7 +123,10 @@ pub(crate) fn parts_of(
         }
         // Whole, before any cut: a cut could hide the half of a secret.
         let (text, mut finds) = clean.clean(&message.text);
-        for (at, piece) in pieces(message, &text).into_iter().enumerate() {
+        // Which of them a part names is found below, for each part alone.
+        finds.folders.clear();
+        let named = clean.pieces_with_a_path(&text);
+        for (at, (piece, place)) in pieces(message, &text).into_iter().enumerate() {
             let (chars, bytes) = (piece.chars().count(), json_bytes(&piece));
             let full = |part: &Open| {
                 !part.text.is_empty()
@@ -145,6 +149,15 @@ pub(crate) fn parts_of(
             part.messages.push(message);
             part.last = index;
             part.finds += std::mem::take(&mut finds);
+            let first = named.partition_point(|named| named.end <= place.start);
+            let here = named[first..]
+                .iter()
+                .take_while(|named| named.start < place.end);
+            // A path that the cut goes through is known to both parts.
+            let around = widened(&text, &place, AROUND_PATH);
+            part.finds.folders.extend(here.map(|named| {
+                text[named.start.max(around.start)..named.end.min(around.end)].to_string()
+            }));
         }
     }
     // Only a session that begins with calls of tools has a part without a text.
@@ -333,12 +346,14 @@ fn pulls_of(
     pulls
 }
 
-/// A message with its first line, in pieces that each fit in a part. A message without
-/// a text is one empty piece: it still has its files.
-fn pieces(message: &Message, text: &str) -> Vec<String> {
+/// A message with its first line, in pieces that each fit in a part, and where each
+/// stands in the text. A message without a text is one empty piece: it still has its
+/// files.
+fn pieces(message: &Message, text: &str) -> Vec<(String, Range<usize>)> {
+    let mut at = text.len() - text.trim_start().len();
     let text = text.trim();
     if text.is_empty() {
-        return vec![String::new()];
+        return vec![(String::new(), 0..0)];
     }
     let who = match message.from {
         From::Person => "Person",
@@ -356,7 +371,9 @@ fn pieces(message: &Message, text: &str) -> Vec<String> {
         let goes_on = if pieces.is_empty() { "" } else { ", continued" };
         let head = format!("{who}, {time}{goes_on}:\n");
         let (piece, behind) = rest.split_at(fits(rest, EXCHANGE_CHARS - head.len()));
-        pieces.push(format!("{head}{}", piece.trim_end_matches('\n')));
+        let whole = format!("{head}{}", piece.trim_end_matches('\n'));
+        pieces.push((whole, at..at + piece.len()));
+        at += piece.len();
         rest = behind;
     }
     pieces
@@ -613,6 +630,47 @@ mod tests {
                 assert!(links <= MAX_LINKS);
                 assert!(part.body.to_string().len() <= 512 * 1024);
             }
+        }
+    }
+
+    /// So that a folder made private later takes out each part that names it, and no other.
+    #[test]
+    fn each_part_of_a_long_message_knows_its_own_paths() {
+        let clean = |folder: &str| {
+            let settings = Settings {
+                private: vec![folder.into()],
+                ..Settings::default()
+            };
+            Cleaner::new(Path::new("/home/ann"), &settings).unwrap()
+        };
+        let words = |count: usize| "word ".repeat(count / 5);
+        // In lines, and in one line with a path that the cut goes through.
+        let head = "Person, 2026-12-24 00:01:\n".len();
+        let before = "x".repeat(EXCHANGE_CHARS - head - 8);
+        let lines = format!(
+            "~/first/a.md\n{}\n~/second/b.md\n{}\n~/first/c.md",
+            words(EXCHANGE_CHARS - 50),
+            words(EXCHANGE_CHARS - 55)
+        );
+        for (text, folder, named) in [
+            (&lines, "first", vec![true, false, true]),
+            (&lines, "second", vec![false, true, false]),
+            (
+                &format!("{before} ~/second/b.md {}", words(500)),
+                "second",
+                vec![true, true],
+            ),
+        ] {
+            let session = session(vec![said(1, From::Person, text)]);
+            let parts = cut(&session);
+            let clean = clean(folder);
+            let found: Vec<bool> = parts
+                .iter()
+                .map(|part| part.folders.iter().any(|text| clean.names_private(text)))
+                .collect();
+            assert_eq!(found, named, "{folder}");
+            let long = parts.iter().flat_map(|part| &part.folders);
+            assert!(long.map(String::len).max().unwrap() < 2_000);
         }
     }
 

@@ -174,7 +174,7 @@ mod conversation_outcomes {
 
             // 2. A talk of two exchanges, the first long enough to be a part of its own.
             let first = format!(
-                "The password: {password} and {token} and {named}, as ~/Diary/monday.md says. {}",
+                "The password: {password} and {token} and {named}, as ~/Diary/monday.md says.\n{}",
                 "We chose quartz. ".repeat(600)
             );
             let mut talk = vec![
