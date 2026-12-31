@@ -2016,6 +2016,38 @@ async fn a_chosen_file_is_never_forgotten_and_one_not_chosen_is_mapped_again() {
 }
 
 #[tokio::test]
+async fn a_removal_does_nothing_when_the_choices_changed_after_the_look() {
+    with_home("forget_late_choice", |pool| async move {
+        home_with_code_and_papers(&pool).await;
+        for one in [document(20, 20), code(10, 10, 1, &["main.py"])] {
+            read(&pool, one).await;
+        }
+        let aql = "UPDATE @key WITH {source: \"home_map\"} IN documents";
+        rows(&pool, aql, json!({"key": key(20)})).await;
+        // The document and the code file each have their own removal query.
+        for (file, taken, folder) in [(20, "documents", 3), (10, "codebase_files", 1)] {
+            let id = get(&pool, READING, &key(file)).await["_to"].clone();
+            let id = id.as_str().unwrap();
+            let before = dump(&pool).await;
+            let changed = async { unchoose(&pool, &key(folder)).await };
+            let purged = home::purge_after_for_test(&pool, &key(file), id, changed).await;
+            assert_eq!(purged.unwrap(), links::Purged::Outdated, "{id}");
+            // Nothing of the reading is gone. The choice is all that changed.
+            assert_eq!(all(&pool, taken).await.len(), 1);
+            let but_choices = |mut dump: Vec<(String, Vec<Value>)>| {
+                dump.retain(|(name, _)| name != "home_choices");
+                dump
+            };
+            assert_eq!(but_choices(dump(&pool).await), but_choices(before));
+            let purged = home::purge_after_for_test(&pool, &key(file), id, async {}).await;
+            assert_eq!(purged.unwrap(), links::Purged::Removed(0), "{id}");
+            assert_eq!(all(&pool, taken).await.len(), 0);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_dry_run_of_forget_writes_nothing() {
     with_home("forget_dry", |pool| async move {
         read_with_parts(&pool).await;
