@@ -50,13 +50,15 @@ pub fn document_key(conversation: &str, part: &str) -> String {
     format!("cv_{conversation}_{part}")
 }
 
-/// Remove the links from parts to files whose rows leave the map.
+/// Remove the links from parts to files whose rows leave the map. A file whose row is
+/// present, which it can be again since it was found gone, keeps its links.
 pub(crate) async fn cut_file_links(db: &ArangoPool, files: &[&str]) -> Result<(), ArangoError> {
     if files.is_empty() {
         return Ok(());
     }
     let aql = format!(
-        "FOR k IN @files FOR e IN {PART_FILES} FILTER e._to == CONCAT(\"{FILES}/\", k) \
+        "FOR k IN @files FILTER DOCUMENT(CONCAT(\"{FILES}/\", k)).present != true \
+           FOR e IN {PART_FILES} FILTER e._to == CONCAT(\"{FILES}/\", k) \
            REMOVE e IN {PART_FILES}"
     );
     statement(db, &aql, json!({"files": files})).await?;
@@ -90,5 +92,28 @@ fn database_error(source: ArangoError, doing: &str) -> HandlerError {
     HandlerError::Query {
         context: context.into(),
         source,
+    }
+}
+
+/// ArangoDB's "timeout waiting to lock key" and "conflict", which a write meets that
+/// another call was quicker with.
+const LOCK_TIMEOUT: u32 = 18;
+const WRITE_CONFLICT: u32 = 1200;
+
+/// Say `CONFLICT` where the database was busy with another call. The client tries that
+/// again, and both operations can be made twice.
+fn busy_is_conflict(error: HandlerError) -> HandlerError {
+    match error {
+        HandlerError::Query {
+            context,
+            source:
+                ArangoError::Api {
+                    error_num: LOCK_TIMEOUT | WRITE_CONFLICT,
+                    ..
+                },
+        } => HandlerError::Conflict(format!(
+            "{context}: another call held or wrote the same rows. The same call again does it"
+        )),
+        other => other,
     }
 }

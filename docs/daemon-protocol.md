@@ -270,7 +270,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `DATABASE_UNAVAILABLE` | A pinned proxy socket is missing, refusing or cannot reach ArangoDB (`database.sockets.fallback: false`). Retry later. |
 | `PROXY_REFUSED`        | The ArangoDB proxy refused the request (403 with `X-Arango-Proxy: refused`). Never retry it.                           |
 | `READ_ONLY`            | Write attempted on read-only database                                                                                  |
-| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or it does not fit the state of a workspace, e.g. a stale revision (g8), or a `home.apply` batch names a revision the map is not at, or got no turn while two others were applied, or the map kept changing while `home.list` read its pages or `home.put` read the folders above a file, or two walks for `home.list` with `below` were already running |
+| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or it does not fit the state of a workspace, e.g. a stale revision (g8), or a `home.apply` batch names a revision the map is not at, or got no turn while two others were applied, or the map kept changing while `home.list` read its pages or `home.put` read the folders above a file, or two walks for `home.list` with `below` were already running, or a `conversation.put` or `conversation.forget` met a lock or a write of another call |
 | `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
 | `UPLOAD_REFUSED`       | `home.put` did not take a part of a file. The message starts with the reason and `: `. The reasons are listed under `home.put`. |
 | `READ_REFUSED`         | `home.ingest` started no read, or `home.forget` removed nothing. The message starts with the reason and `: `: `off`, `model_bound`, `busy` or `unavailable`. |
@@ -1814,6 +1814,10 @@ Remove a conversation, or some of its parts. This is final.
 `links` counts by collection the links that somebody made to those parts. These links stay
 and then lead to nothing. The parts go in groups of 50, each in one transaction, so a call
 that is cut off leaves whole parts.
+
+`conversation.put` and `conversation.forget` answer `CONFLICT` when another call was
+quicker: a lock that was not free in time, or a write conflict (ArangoDB errors 18 and
+1200). The same call again does it.
 
 ## Commands — Schema
 

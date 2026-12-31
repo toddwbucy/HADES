@@ -26,14 +26,14 @@
 //! (`onDuplicate=replace`), collection creation tolerates 409 Conflict.
 //! Re-applying the same YAML to the same DB is a no-op semantically.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use serde_yaml::Mapping;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
-use crate::db::segment::collection_segment;
+use crate::db::segment::{collection_segment, name_segment};
 use crate::db::{ArangoError, ArangoErrorKind, ArangoPool};
 
 /// Placeholder used in plan ops and `_key` suffixes when an edge
@@ -207,6 +207,18 @@ pub struct ApplyResult {
     pub edge_definitions_registered: usize,
     pub named_graphs_created: usize,
     pub named_graphs_skipped_existing: usize,
+    /// Edge definitions that `force` added to graphs that existed, as
+    /// `graph/collection`. This list and the two below are left out when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub named_graph_edges_added: Vec<String>,
+    /// Edge definitions that an existing graph lacks: told without `force`, and with it
+    /// when the proxy does not allow adding them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub named_graph_edges_missing: Vec<String>,
+    /// Edge definitions that an existing graph holds with other vertex collections than
+    /// the file's. They are left as they are.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub named_graph_edges_differing: Vec<String>,
 }
 
 /// One planned operation. Public for `--dry-run` JSON output.
@@ -572,6 +584,9 @@ pub async fn apply(
         edge_definitions_registered: 0,
         named_graphs_created: 0,
         named_graphs_skipped_existing: 0,
+        named_graph_edges_added: Vec::new(),
+        named_graph_edges_missing: Vec::new(),
+        named_graph_edges_differing: Vec::new(),
     };
 
     if opts.dry_run {
@@ -671,7 +686,8 @@ pub async fn apply(
     info!("registered schema_meta document");
 
     // 6. Named graphs via gharial. Idempotent: 409 Conflict (graph
-    //    exists) is treated as success; other errors propagate.
+    //    exists) is treated as success; other errors propagate. A graph that
+    //    exists keeps what it has, and `force` adds what it lacks (g16).
     //
     //    Build the edge_definitions lookup once: it depends only on
     //    `file`, not on which graph we're iterating.
@@ -708,6 +724,16 @@ pub async fn apply(
             Err(e) if e.kind() == ArangoErrorKind::Conflict => {
                 result.named_graphs_skipped_existing += 1;
                 info!(name = %ng.name, "named graph already exists");
+                let compared =
+                    extend_graph(pool, &ng.name, &edge_definitions, opts.force, &mut result);
+                match compared.await {
+                    Ok(()) => {}
+                    // Without force this only tells, so it fails nothing.
+                    Err(error) if !opts.force => {
+                        warn!(name = %ng.name, %error, "the named graph was not compared");
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             Err(e) => return Err(e.into()),
         }
@@ -717,6 +743,73 @@ pub async fn apply(
 }
 
 // ── helpers ────────────────────────────────────────────────────────────
+
+/// Compare a graph that exists with the edge definitions that the file gives it. With
+/// `add`, the missing ones are added. Nothing that the graph holds is removed or
+/// changed: a walk by this graph can rely on what it followed before.
+async fn extend_graph(
+    pool: &ArangoPool,
+    graph: &str,
+    wanted: &[Value],
+    add: bool,
+    result: &mut ApplyResult,
+) -> Result<(), ApplyError> {
+    let path = format!("gharial/{}", name_segment("graph name", graph)?);
+    let existing = pool.writer().get(&path).await?;
+    let held = existing["graph"]["edgeDefinitions"]
+        .as_array()
+        .ok_or_else(|| ArangoError::Request("a graph came without edge definitions".into()))?;
+    // ArangoDB gives the vertex collections in an order of its own.
+    let ends = |definition: &Value, end: &str| -> BTreeSet<String> {
+        let names = definition[end].as_array().into_iter().flatten();
+        names
+            .filter_map(|name| name.as_str().map(str::to_owned))
+            .collect()
+    };
+    for definition in wanted {
+        let collection = definition["collection"].as_str().unwrap_or_default();
+        let told = format!("{graph}/{collection}");
+        match held
+            .iter()
+            .find(|one| one["collection"] == definition["collection"])
+        {
+            Some(one)
+                if ["from", "to"]
+                    .iter()
+                    .all(|end| ends(one, end) == ends(definition, end)) => {}
+            Some(_) => {
+                warn!(edge = %told, "the named graph holds another definition, which stays");
+                result.named_graph_edges_differing.push(told);
+            }
+            None if add => match pool
+                .writer()
+                .post(&format!("{path}/edge"), definition)
+                .await
+            {
+                Ok(_) => {
+                    info!(edge = %told, "added an edge definition to the named graph");
+                    result.named_graph_edges_added.push(told);
+                }
+                // The proxy creates graphs and does not change them, and an apply that
+                // passed under it before must not fail now.
+                Err(ArangoError::ProxyRefused { .. }) => {
+                    warn!(
+                        edge = %told,
+                        "the proxy does not allow adding an edge definition, so a walk by \
+                         this graph does not follow that edge"
+                    );
+                    result.named_graph_edges_missing.push(told);
+                }
+                Err(error) => return Err(error.into()),
+            },
+            None => {
+                warn!(edge = %told, "the named graph lacks this definition; --force adds it");
+                result.named_graph_edges_missing.push(told);
+            }
+        }
+    }
+    Ok(())
+}
 
 // Schema application cannot advertise an applied schema using an import reply
 // that omits or contradicts document accounting. Keep the raw reply until checked.
@@ -869,6 +962,164 @@ mod tests {
             "a.[*]",
         ] {
             assert!(errors(wrong), "{wrong}");
+        }
+    }
+
+    /// g16: a graph that exists gets the edge definitions that it lacks, with `--force`
+    /// alone, and keeps every definition that it has.
+    #[tokio::test]
+    async fn an_existing_graph_is_extended_and_never_changed() {
+        use crate::cursor_mock::{Mock, Reply};
+
+        let file = parse(
+            "collections:
+  - {name: things, type: document}
+  - {name: others, type: document}
+  - {name: same, type: edge}
+  - {name: new, type: edge}
+  - {name: odd, type: edge}
+edge_definitions:
+  - {name: same, from_collections: [things, others], to_collections: [things]}
+  - {name: new, from_collections: [things], to_collections: [others]}
+  - {name: odd, from_collections: [things], to_collections: [others]}
+named_graphs:
+  - {name: g, edges: [same, new, odd]}
+",
+        )
+        .unwrap();
+        let conflict = || Reply {
+            status: 409,
+            body: json!({"error": true, "code": 409, "errorNum": 1207, "errorMessage": "there"}),
+            gate: None,
+        };
+        let imported = || {
+            Reply::page(
+                json!({"error": false, "created": 0, "updated": 1, "errors": 0,
+                "empty": 0, "ignored": 0}),
+            )
+        };
+        // In another order, which is the same definition.
+        let held = json!({"graph": {"edgeDefinitions": [
+            {"collection": "same", "from": ["others", "things"], "to": ["things"]},
+            {"collection": "odd", "from": ["things"], "to": ["things"]},
+        ]}});
+        for force in [true, false] {
+            // hades_schema and five collections, then three definitions, the graph's
+            // record and the meta document.
+            let mut replies: Vec<Reply> = (0..6).map(|_| conflict()).collect();
+            replies.extend((0..5).map(|_| imported()));
+            replies.push(conflict());
+            replies.push(Reply::page(held.clone()));
+            if force {
+                replies.push(Reply::page(json!({"error": false, "code": 202})));
+            } else {
+                // The guard asks for each of the five collections.
+                let empty = || Reply::page(json!({"result": [0], "hasMore": false}));
+                replies.splice(0..0, (0..5).map(|_| empty()));
+            }
+            let mut mock = Mock::new(replies).await;
+            let options = ApplyOptions {
+                force,
+                ..ApplyOptions::default()
+            };
+            let result = apply(&mock.pool, &file, options).await.unwrap();
+            let result = serde_json::to_value(result).unwrap();
+            assert_eq!(result["named_graphs_skipped_existing"], 1);
+            let told = |field: &str| result[field].clone();
+            if force {
+                assert_eq!(told("named_graph_edges_added"), json!(["g/new"]));
+                assert_eq!(told("named_graph_edges_missing"), Value::Null);
+            } else {
+                assert_eq!(told("named_graph_edges_added"), Value::Null);
+                assert_eq!(told("named_graph_edges_missing"), json!(["g/new"]));
+            }
+            assert_eq!(told("named_graph_edges_differing"), json!(["g/odd"]));
+
+            let mut sent = Vec::new();
+            while let Ok(event) = mock.events.try_recv() {
+                sent.push(event);
+            }
+            let graph: Vec<&str> = (sent.iter())
+                .map(|(request, _)| request.as_str())
+                .filter(|request| request.contains("gharial"))
+                .collect();
+            let mut expected = vec!["POST gharial", "GET gharial/g"];
+            if force {
+                expected.push("POST gharial/g/edge");
+                assert_eq!(
+                    sent.last().unwrap().1,
+                    json!({"collection": "new", "from": ["things"], "to": ["others"]})
+                );
+            }
+            assert_eq!(graph, expected);
+        }
+    }
+
+    /// A proxy that holds a graph to its creation must not fail an apply that passed
+    /// before. ArangoDB's own refusal still does.
+    #[tokio::test]
+    async fn an_edge_definition_that_the_proxy_refuses_is_told_as_missing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for proxy in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("rw.sock");
+            let mut config = crate::config::HadesConfig::with_database("fixture");
+            config.database.sockets.fallback = false;
+            let ro = dir.path().join("ro.sock");
+            config.database.sockets.readonly = Some(ro.to_string_lossy().into_owned());
+            config.database.sockets.readwrite = Some(socket.to_string_lossy().into_owned());
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            // The graph is read, and the one definition that it lacks is refused.
+            let server = tokio::spawn(async move {
+                for (status, body) in [
+                    ("200 OK", r#"{"graph":{"edgeDefinitions":[]}}"#),
+                    (
+                        "403 Forbidden",
+                        r#"{"error":true,"code":403,"errorNum":11,"errorMessage":"forbidden"}"#,
+                    ),
+                ] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    let marker = if proxy && status.starts_with("403") {
+                        "X-Arango-Proxy: refused\r\n"
+                    } else {
+                        ""
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\n{marker}Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+            let pool = ArangoPool::from_config(&config).unwrap();
+            let file = parse("named_graphs: []").unwrap();
+            let mut result = apply(
+                &pool,
+                &file,
+                ApplyOptions {
+                    dry_run: true,
+                    force: true,
+                },
+            )
+            .await
+            .unwrap();
+            let wanted = [json!({"collection": "new", "from": ["a"], "to": ["b"]})];
+            let extended = extend_graph(&pool, "g", &wanted, true, &mut result).await;
+            if proxy {
+                extended.unwrap();
+                assert_eq!(result.named_graph_edges_missing, ["g/new"]);
+            } else {
+                extended.unwrap_err();
+                assert!(result.named_graph_edges_missing.is_empty());
+            }
+            assert!(result.named_graph_edges_added.is_empty());
+            server.await.unwrap();
         }
     }
 

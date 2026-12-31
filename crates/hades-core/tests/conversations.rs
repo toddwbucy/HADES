@@ -386,6 +386,49 @@ async fn forget_takes_a_conversation_of_many_parts() {
     .await;
 }
 
+/// More parts than one answer holds the ids of, and more pull requests in one group of
+/// parts than one answer holds. The rows are put in by hand, without an embedder.
+#[tokio::test]
+async fn forget_takes_a_conversation_of_about_1500_parts() {
+    with_talk("talk_long", |talk| async move {
+        let clean = talk.everything().await;
+        let part = "CONCAT(\"cv_\", @c, \"_t\", RIGHT(CONCAT(\"0000\", n), 4))";
+        for aql in [
+            format!(
+                "FOR n IN 1..1500 LET key = {part} \
+                   INSERT {{_key: key, kind: \"conversation\", conversation: @c}} INTO documents"
+            ),
+            format!(
+                "FOR n IN 1..1500 LET key = {part} \
+                   INSERT {{_key: key, _from: CONCAT(\"conversations/\", @c), \
+                     _to: CONCAT(\"documents/\", key)}} INTO conversation_part_edges"
+            ),
+            // 30 pull requests of its own for each of the first 50 parts.
+            format!(
+                "FOR n IN 1..50 FOR m IN 1..30 LET key = {part} \
+                   LET pull = MD5(CONCAT(n, \"-\", m)) \
+                   INSERT {{_key: pull, repository: \"example/demo\", number: n * 100 + m}} \
+                     INTO pull_requests \
+                   INSERT {{_key: CONCAT(key, \"_\", pull), _from: CONCAT(\"documents/\", key), \
+                     _to: CONCAT(\"pull_requests/\", pull)}} INTO conversation_pull_edges"
+            ),
+        ] {
+            talk.rows(&aql, json!({"c": ONE})).await;
+        }
+        let reply = talk
+            .forget(json!({"conversation": ONE, "dry_run": true}))
+            .await;
+        assert_eq!(reply["parts"], 1_500);
+        let reply = talk.forget(json!({"conversation": ONE})).await;
+        assert_eq!(
+            (&reply["parts"], &reply["removed"]),
+            (&json!(1_500), &json!(true))
+        );
+        assert_eq!(talk.everything().await, clean);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn forget_of_named_parts_keeps_the_others() {
     with_talk("talk_named", |talk| async move {
@@ -528,6 +571,98 @@ async fn a_map_without_conversations_takes_a_private_file_off() {
         let params = serde_json::from_value(json!({"conversation": ONE})).unwrap();
         let error = conversations::forget(&pool, params).await.unwrap_err();
         assert!(error.to_string().contains("home.yaml"), "{error}");
+    })
+    .await;
+}
+
+/// A gone file whose reading stayed keeps its row and the links to it, until the person
+/// forgets the reading. Then the row goes, and no edge may lead to where it was (g16).
+#[tokio::test]
+async fn home_forget_of_a_gone_file_takes_its_conversation_links() {
+    with_talk("talk_gone_read", |talk| async move {
+        let sent = body("First.", json!([link(10), link(11)]), json!([]));
+        talk.put(ONE, "t0001", &sent).await;
+        // A reading of file 10, as the reader of the map leaves it.
+        let document = json!({"_key": key(10), "source": "home_map", "full_text": "Read."});
+        crud::insert_documents(&talk.pool, "documents", &[document], false)
+            .await
+            .unwrap();
+        let reading = json!({"_key": key(10), "_from": format!("home_files/{}", key(10)),
+            "_to": format!("documents/{}", key(10))});
+        crud::insert_documents(&talk.pool, "home_reading_edges", &[reading], false)
+            .await
+            .unwrap();
+        apply(&talk.pool, 1, json!([{"op": "gone", "key": key(10)}])).await;
+        assert_eq!(of("conversation_file_edges", &talk.everything().await), 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let limits = FileLimits {
+            max_file: 1_000,
+            max_user: 1 << 20,
+            reserve: 0,
+        };
+        let files = UserFiles::for_database(dir.path(), talk.pool.database(), limits).unwrap();
+        let params = home::model::ForgetParams {
+            files: Some(files),
+            ..Default::default()
+        };
+        let told = home::forget(&talk.pool, params).await.unwrap();
+        assert_eq!(told["removed"], 1, "{told}");
+        assert!(talk.get(&format!("home_files/{}", key(10))).await.is_null());
+        let rows = talk.everything().await;
+        // The link to the other file and the part itself stay.
+        assert_eq!(of("conversation_file_edges", &rows), 1);
+        assert!(
+            rows.values()
+                .all(|row| row["_to"] != format!("home_files/{}", key(10)))
+        );
+        assert_eq!(talk.holding("First.").await.len(), 2);
+    })
+    .await;
+}
+
+/// A database that had the map before conversations gets their edges into its graph.
+#[tokio::test]
+async fn a_forced_apply_extends_the_graph_of_an_older_map() {
+    with_temp_db("talk_graph", Fixtures::Empty, |pool| async move {
+        let file = include_str!("../../../config/schemas/home.yaml");
+        let file = schema_apply::parse(file).unwrap();
+        let newer = |name: &str| name.starts_with("conversation") || name == "pull_requests";
+        let mut older = file.clone();
+        older.collections.retain(|one| !newer(&one.name));
+        older.edge_definitions.retain(|one| !newer(&one.name));
+        for graph in &mut older.named_graphs {
+            graph.edges.retain(|name| !newer(name));
+        }
+        schema_apply::apply(&pool, &older, ApplyOptions::default())
+            .await
+            .unwrap();
+        let options = ApplyOptions {
+            force: true,
+            ..ApplyOptions::default()
+        };
+        let result = schema_apply::apply(&pool, &file, options.clone())
+            .await
+            .unwrap();
+        let added = [
+            "home_map/conversation_part_edges",
+            "home_map/conversation_file_edges",
+            "home_map/conversation_pull_edges",
+        ];
+        assert_eq!(result.named_graph_edges_added, added);
+        assert!(result.named_graph_edges_differing.is_empty());
+        let graph = pool.reader().get("gharial/home_map").await.unwrap();
+        let definitions = graph["graph"]["edgeDefinitions"].as_array().unwrap();
+        assert_eq!(definitions.len(), 5);
+        // Once more there is nothing to add.
+        let again = schema_apply::apply(&pool, &file, options).await.unwrap();
+        assert!(again.named_graph_edges_added.is_empty());
+        assert!(again.named_graph_edges_differing.is_empty());
     })
     .await;
 }

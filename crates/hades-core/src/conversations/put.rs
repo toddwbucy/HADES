@@ -1,11 +1,14 @@
 //! Storing one part of a conversation (g16).
 
+use std::collections::BTreeSet;
+
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::model::{PartBody, PutParams, check, hex, invalid};
 use super::{
-    CONVERSATIONS, KIND, PART_FILES, PART_PULLS, PARTS, PULLS, SOURCE, database_error, document_key,
+    CONVERSATIONS, KIND, PART_FILES, PART_PULLS, PARTS, PULLS, SOURCE, busy_is_conflict,
+    database_error, document_key,
 };
 use crate::chunking::TokenChunking;
 use crate::config::HadesConfig;
@@ -24,6 +27,16 @@ use crate::pipeline::{Beside, Pipeline, PipelineConfig, PipelineError};
 /// whether it is. The embedding is made before the transaction, so a call that fails
 /// leaves the part as it was.
 pub async fn put(
+    pool: &ArangoPool,
+    config: &HadesConfig,
+    params: PutParams,
+) -> Result<Value, HandlerError> {
+    put_part(pool, config, params)
+        .await
+        .map_err(busy_is_conflict)
+}
+
+async fn put_part(
     pool: &ArangoPool,
     config: &HadesConfig,
     params: PutParams,
@@ -195,6 +208,10 @@ fn pull_key(repository: &str, number: u64) -> String {
     hex(&Sha256::digest(format!("{repository}\0{number}")))[..32].to_owned()
 }
 
+/// Links to pull requests that one statement removes. Its answer holds their ids, and
+/// about 1,300 fill the largest answer to a statement.
+const CUT_PAGE: usize = 1_000;
+
 /// Remove the links of these parts to files and pull requests, and give the ids of the
 /// pull requests.
 pub(super) async fn cut(db: &ArangoPool, parts: &[String]) -> Result<Value, ArangoError> {
@@ -202,11 +219,19 @@ pub(super) async fn cut(db: &ArangoPool, parts: &[String]) -> Result<Value, Aran
     let files = format!("FOR e IN {PART_FILES} FILTER e._from IN @parts REMOVE e IN {PART_FILES}");
     statement(db, &files, bind.clone()).await?;
     let pulls = format!(
-        "LET cut = (FOR e IN {PART_PULLS} FILTER e._from IN @parts REMOVE e IN {PART_PULLS} \
-           RETURN OLD._to) \
-         RETURN UNIQUE(cut)"
+        "LET cut = (FOR e IN {PART_PULLS} FILTER e._from IN @parts LIMIT {CUT_PAGE} \
+           REMOVE e IN {PART_PULLS} RETURN OLD._to) \
+         RETURN cut"
     );
-    statement(db, &pulls, bind).await
+    let mut named = BTreeSet::new();
+    loop {
+        let page = statement(db, &pulls, bind.clone()).await?;
+        let page = page.as_array().map(Vec::as_slice).unwrap_or_default();
+        named.extend(page.iter().filter_map(|id| id.as_str().map(str::to_owned)));
+        if page.len() < CUT_PAGE {
+            return Ok(json!(named));
+        }
+    }
 }
 
 /// Remove those of these pull requests that no part names any more.
@@ -266,6 +291,22 @@ mod tests {
         Reply::page(json!({"result": result, "hasMore": false}))
     }
 
+    /// The pull requests of 50 parts can be more than one answer may hold.
+    #[tokio::test]
+    async fn the_links_of_many_parts_are_cut_page_by_page() {
+        let ids: Vec<String> = (0..1_500)
+            .map(|n| format!("{PULLS}/{}", pull_key("example/demo", n)))
+            .collect();
+        let mock = Mock::new(vec![
+            Reply::page(json!({"result": [], "hasMore": false})),
+            answer(json!([ids[..1_000]])),
+            answer(json!([ids[1_000..]])),
+        ])
+        .await;
+        let cut = cut(&mock.pool, &["documents/a".into()]).await.unwrap();
+        assert_eq!(cut.as_array().unwrap().len(), 1_500);
+    }
+
     #[tokio::test]
     async fn a_call_out_of_shape_reaches_no_database() {
         let mut mock = Mock::new(vec![]).await;
@@ -313,6 +354,23 @@ mod tests {
             error.contains("422") && !error.contains("planted"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_put_that_meets_a_busy_database_is_a_conflict() {
+        for error_num in [18, 1200] {
+            let mock = Mock::new(vec![Reply {
+                status: 409,
+                body: json!({"error": true, "code": 409, "errorNum": error_num,
+                    "errorMessage": "planted"}),
+                gate: None,
+            }])
+            .await;
+            let error = put(&mock.pool, &HadesConfig::default(), call()).await;
+            let error = error.unwrap_err();
+            let code = crate::service::handler_error_code(&error);
+            assert_eq!(code, "CONFLICT", "{error_num}: {error}");
+        }
     }
 
     #[test]
