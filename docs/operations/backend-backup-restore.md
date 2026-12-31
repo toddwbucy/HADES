@@ -815,10 +815,9 @@ mark to the user who has it now.
    For a database that is used on the shared login, name `hades` instead of
    `laptop`.
 2. In the clients file, set the client's `default_db` to `alpha_kb_check`. If the
-   database is named in the settings of the daemon or the viewer
-   (`/etc/hades/daemon.conf`, `/etc/hades/viewer.conf`), change it there.
-3. Restart the daemon, which reads the clients file at startup, and the viewer if
-   you changed its settings:
+   database is named in the settings of the daemon (`/etc/hades/daemon.conf`),
+   change it there.
+3. Restart the daemon, which reads the clients file at startup:
 
    ```sh
    systemctl restart hades-daemon
