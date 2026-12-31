@@ -6533,7 +6533,8 @@ mod handlers {
                 "FOR item IN @items \
                      LET chunk = DOCUMENT(CONCAT(@chunks_col, '/', item.chunk_key)) \
                      LET meta = DOCUMENT(CONCAT(@metadata_col, '/', item.parent_key)) \
-                     RETURN {{ \
+                     LET talk = meta.kind == @conversation ? KEEP(meta, @talk_fields) : {{}} \
+                     RETURN MERGE({{ \
                          parent_key: item.parent_key, \
                          {fk}: item.parent_key, \
                          text: chunk.text, \
@@ -6543,9 +6544,14 @@ mod handlers {
                          external_id: meta.external_id, \
                          home_file: meta.home_file, \
                          score: item.score \
-                     }}"
+                     }}, talk)"
             );
             let detail_bind = json!({
+                // What was said has a speaker and a date, and may be out of date (g16).
+                "conversation": crate::conversations::KIND,
+                "talk_fields": [
+                    "kind", "speaker", "project", "conversation", "part", "started_at", "ended_at",
+                ],
                 "chunks_col": profile.chunks,
                 "metadata_col": profile.metadata,
                 "items": items,

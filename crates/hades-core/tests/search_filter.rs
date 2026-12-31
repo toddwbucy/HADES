@@ -185,7 +185,6 @@ async fn each_form_of_a_condition() {
                 json!({"speaker": {"not": "helper"}}),
                 vec!["a", "b", "d", "file"],
             ),
-            (json!({"kind": {"not": "conversation"}}), vec!["file"]),
             // `from` is included and `to` is not.
             (
                 json!({"started_at": {"from": "2026-12-01", "to": "2027-01-01"}}),
@@ -399,6 +398,66 @@ async fn without_a_filter_the_request_and_the_answer_are_as_before() {
         let command: DaemonCommand = serde_json::from_value(command).unwrap();
         let sent = serde_json::to_value(command).unwrap();
         assert!(sent["params"].get("filter").is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn without_a_filter_both_come_by_rank() {
+    with_library("filter_both", |library| async move {
+        library.add(shelf()).await;
+        let reply = library.ask(json!({"limit": 5})).await.unwrap();
+        let rows = reply["results"].as_array().unwrap();
+        let keys: Vec<&str> = rows
+            .iter()
+            .map(|r| r["parent_key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["a", "b", "c", "d", "file"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_hit_of_a_conversation_shows_its_date() {
+    with_library("filter_hit", |library| async move {
+        let mut said = part("one", "talk", "2026-11-30T10:00:00.000000000Z");
+        said["ended_at"] = json!("2026-11-30T11:00:00.000000000Z");
+        said["title"] = json!("A talk");
+        said["conversation"] = json!("5d41402abc4b2a76b9719d911017c592");
+        said["part"] = json!("t0001");
+        said["sha256"] = json!("0".repeat(64));
+        let file = json!({"title": "A file", "speaker": "nobody"});
+        library
+            .add(vec![("said", 0.9, said.clone()), ("file", 0.5, file)])
+            .await;
+        let reply = library.ask(json!({})).await.unwrap();
+        let hit = &reply["results"][0];
+        for field in [
+            "kind",
+            "speaker",
+            "project",
+            "title",
+            "conversation",
+            "part",
+            "started_at",
+            "ended_at",
+        ] {
+            assert_eq!(hit[field], said[field], "{field}");
+        }
+        assert!(hit.get("sha256").is_none());
+        let other = &reply["results"][1];
+        assert_eq!(other["title"], "A file");
+        assert!(other.get("speaker").is_none() && other.get("kind").is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_files_with_a_not() {
+    with_library("filter_files", |library| async move {
+        library.add(shelf()).await;
+        let files = json!({"kind": {"not": "conversation"}});
+        assert_eq!(library.found(files).await, ["file"]);
     })
     .await;
 }

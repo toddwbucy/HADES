@@ -126,7 +126,7 @@ request content can elevate a connection above what its transport grants.
 | **Agent**  | Safe, bounded reads and task management. No DDL, no raw AQL. `home.list` is one of them, and it reads only the map in the client's own database. |
 | **Internal** | System diagnostics and schema introspection.            |
 | **Admin**  | Unbounded writes, DDL, raw AQL, schema mutation.         |
-| **Provisioning** | `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `reading.propose`, `home.apply`, `home.choose`, `home.put`, `home.ingest`, `home.forget`. Creating and filling a graph, writing the home map, choosing what is read from it, sending and reading the chosen files, and forgetting what was read. |
+| **Provisioning** | `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `reading.propose`, `home.apply`, `home.choose`, `home.put`, `home.ingest`, `home.forget`, `conversation.put`, `conversation.forget`. Creating and filling a graph, writing the home map, choosing what is read from it, sending and reading the chosen files, forgetting what was read, and storing and removing conversations. |
 | **Workspace** | `workspace.write`. Writes that land only in the four workspace collections (g8). |
 | **Commit** | `workspace.decide`. Erasing a workspace (g8). |
 
@@ -189,7 +189,8 @@ bounds:
   database instead of the prefixes and creates none, and a database such a client
   owns is refused to every other network client except its own agents (s34, g8).
   An agent entry holds no provisioning at all
-- `home.apply`, `home.choose`, `home.put`, `home.ingest` and `home.forget` are held
+- `home.apply`, `home.choose`, `home.put`, `home.ingest`, `home.forget`,
+  `conversation.put` and `conversation.forget` are held
   to the same own database, and no prefix opens them: see [Commands — Home map](#commands--home-map) (g13)
 - an ingest path must exist and canonicalize to somewhere inside one of the
   permitted roots, so `..` and symlinks cannot walk out. A client with its own
@@ -382,7 +383,8 @@ change `results` only.
 
 A hit or a figure that was read from a file of the home map also has `home_file`, the
 row key of that file, and `source_rel`, its place in the home folder now. A rename
-changes `source_rel` and nothing else. All places of one reply hold at most 256 KiB.
+changes `source_rel` and nothing else. A hit in a part of a
+[conversation](#commands--conversations) has the fields named there. All places of one reply hold at most 256 KiB.
 After that `places_state` is `cut`, and a later row has `source_rel: null`. So it is when
 the reply would pass 1 MiB: the places go before any passage or figure. `absent`
 means that no hit was read from a home map, and then nothing was looked up, or that the
@@ -1707,6 +1709,111 @@ A field that these commands do not know, such as one that a reading of the file
 adds, stays on the row when an op changes it, and `home.list` shows it.
 
 ---
+
+## Commands — Conversations
+
+A client with its own database account can hold its own conversations with an agent in
+its database (g16). The front end reads them on the person's machine, takes secrets and
+private paths out there, and sends the rest in parts. The backend stores what it gets. It
+does not look for secrets.
+
+Both commands need the collections of `config/schemas/home.yaml`. They are refused to
+every other connection with `ACCESS_DENIED` and `conversations are held only for a client
+with its own database account, and this connection has none`. An agent of the client is
+refused by its tier. It finds the stored parts with `db.query`.
+
+A call that does not parse is refused with `UNKNOWN_COMMAND`. For `conversation.put` the
+message is one fixed text, because what was sent can be the text of a conversation.
+
+### `conversation.put` (Provisioning)
+
+Store one part, or ask whether it is held.
+
+| Param          | Type     | Default | Description |
+|----------------|----------|---------|-------------|
+| `conversation` | `string` | required | The key of the conversation, 32 lowercase hexadecimal characters |
+| `part`         | `string` | required | `t0001` and on for the talk, `h0001` and on for reports of helper agents. 4 to 6 digits |
+| `sha256`       | `string` | required | The SHA-256 of `body` as JSON with sorted keys and no spaces |
+| `body`         | `object` | null    | The part. Without it, the call asks |
+
+```json
+{
+  "conversation": "5d41402abc4b2a76b9719d911017c592",
+  "part": "t0001",
+  "sha256": "77a8672fb434db2c4ed90ba9515a4a929820d37667a9a6866d0543db2bab4d27",
+  "body": {
+    "title": "Why the reader keeps a map",
+    "project": "demo",
+    "branch": "feat/reader",
+    "started_at": "2026-12-24T10:11:12.123000000Z",
+    "ended_at": "2026-12-24T10:15:00.000000000Z",
+    "speaker": "talk",
+    "text": "Person, 2026-12-24 10:11:\nWhy do we keep a map?\n\nClaude, 2026-12-24 10:15:\nSo that a renamed file keeps its links.",
+    "files": [
+      {
+        "key": "3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+        "how": "changed",
+        "count": 2,
+        "last_at": "2026-12-24T10:14:00.000000000Z"
+      }
+    ],
+    "pulls": [
+      {
+        "repository": "example/demo",
+        "number": 7
+      }
+    ]
+  }
+}
+```
+
+`speaker` is `talk` or `helper`. `how` is `changed` or `read`. `branch` can be left out.
+`project` is a name and no path. A `body` holds at most 512 KiB in the JSON form that
+is hashed, and at most 1,000 links. A name in it holds at most 1,024 bytes.
+
+```json
+{"held": false, "stored": true, "chunks": 1, "links": 2, "not_on_map": 0}
+```
+
+`held` is true when a part of this name with this hash is stored. Then nothing is
+written, with a `body` too. Otherwise the part replaces the one with the same name, with
+its passages, vectors and links, in one transaction. A link to a file that is not in the
+home map is left out and counted in `not_on_map`. When the embedder does not answer, the
+call fails and the old part stays.
+
+A stored part is a row of `documents` with `kind` `conversation`. A hit of `db.query` in
+such a row also has `kind`, `speaker`, `project`, `conversation`, `part`, `started_at` and
+`ended_at`. It is a record of what was said on that date, and may be out of date.
+
+### `conversation.forget` (Provisioning)
+
+Remove a conversation, or some of its parts. This is final.
+
+| Param          | Type       | Default | Description |
+|----------------|------------|---------|-------------|
+| `conversation` | `string`   | required | The key of the conversation |
+| `parts`        | `string[]` | null    | 1 to 1,000 names of parts. Without it, the whole conversation |
+| `dry_run`      | `bool`     | false   | Say what would go, and remove nothing |
+
+```json
+{
+  "conversation": "5d41402abc4b2a76b9719d911017c592",
+  "parts": 2,
+  "keys": [
+    "h0001",
+    "t0002"
+  ],
+  "links": {
+    "kg_demo_edges": 1
+  },
+  "removed": false
+}
+```
+
+`parts` counts what was found and `keys` names it. A part that is not stored is no error.
+`links` counts by collection the links that somebody made to those parts. These links stay
+and then lead to nothing. The parts go in groups of 50, each in one transaction, so a call
+that is cut off leaves whole parts.
 
 ## Commands — Schema
 
