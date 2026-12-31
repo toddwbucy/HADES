@@ -7,9 +7,6 @@
 //! `_` and `-` passes [`own_name`] and is quoted. None can add a line or close a
 //! quote.
 
-// Used from Task 5 on (g9 step 3).
-#![allow(dead_code)]
-
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 

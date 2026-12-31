@@ -6,9 +6,6 @@
 //! is held in memory and nothing is logged, and no type that holds a session's
 //! id, title or folder has `Debug`.
 
-// Used from Task 5 on (g9 step 3).
-#![allow(dead_code)]
-
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
@@ -57,6 +54,9 @@ pub struct HookReply {
 #[serde(deny_unknown_fields)]
 pub struct ViewPost {
     pub tab: String,
+    /// It has to be there: without it, a page that left it out by mistake would
+    /// read as a closed tab.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub view: Option<OpenView>,
 }
 

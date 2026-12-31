@@ -7,9 +7,6 @@
 //! names a session, so nothing of it is logged, not even the parser's error,
 //! which quotes what it read.
 
-// Used from Task 5 on (g9 step 3).
-#![allow(dead_code)]
-
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
