@@ -49,3 +49,8 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
 @media(min-width:1051px){#app{grid-template-columns:260px minmax(0,1fr) minmax(360px,30vw)}body[data-layout="wide"] #app{grid-template-columns:clamp(260px,16vw,380px) minmax(0,1fr) clamp(400px,34vw,900px)}}
 
 #reader-body.derived-text, #reader-body .derived-text { user-select:none; }
+
+#db-name { font-weight:600; overflow-wrap:anywhere; } #db-collections { margin-top:6px; padding-top:0; border-top:0; }
+#start-list,#search-results { max-height:38vh; overflow-y:auto; }
+#notice,#reader-note { font-size:13px; line-height:1.5; color:#d9c491; } #notice { border:1px solid #675b3a; border-radius:6px; padding:8px 12px; margin-bottom:18px; overflow-wrap:anywhere; } #notice[hidden] { display:none; } #reader-note:not(:empty) { margin-top:18px; }
+#reader-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:20px; } #reader-actions button { width:auto; margin:0; }

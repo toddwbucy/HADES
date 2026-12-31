@@ -62,6 +62,11 @@ pub fn now_stamp() -> String {
     stamp(Utc::now())
 }
 
+/// The moment so long ago, in the one shape.
+pub fn stamp_before(ago: std::time::Duration) -> String {
+    stamp(Utc::now() - ago)
+}
+
 /// The stored lookup text of a row: `<parent key>/<name>`.
 ///
 /// A key holds no slash, so the first slash splits it again for any name.

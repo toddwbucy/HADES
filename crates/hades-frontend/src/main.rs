@@ -1,35 +1,36 @@
-//! `hades-viewer` — a local, WebGL graph-visualization frontend for HADES graphs.
+//! `hades-viewer` — the local front end of HADES.
 //!
-//! Graph reads consume the CLI JSON contract. Guided reading uses the shared
-//! core contracts over the daemon Unix socket; the daemon owns all mutations.
+//! It runs on the user's own machine and is a client of the MCP endpoint. It
+//! starts no other program and opens no database connection, and the crate
+//! depends on no other HADES crate (g9 step 2). The credential is in the
+//! identity folder, stays in this process, and is never an argument.
 //!
 //! Two modes:
-//!   * `hades-viewer dump  --db <db> --graph <g>`  -> print the graph-JSON to stdout
-//!     (proves the coupling contract with no frontend involved).
-//!   * `hades-viewer serve --db <db> [--bind ...]` -> serve the viewer + graph API.
+//!   * `hades-viewer serve --mcp-endpoint <url> --identity-dir <dir>` -> serve the page
+//!     on loopback, and print the link that opens it.
+//!   * `hades-viewer map --mcp-endpoint <url> --identity-dir <dir>` -> bring the map of the
+//!     home folder in the user's own database in step with the disk (g13 step 1).
 
 mod access;
-mod assemble;
-mod backend_process;
 mod calls;
 mod channel;
 mod claude_setup;
 mod contract;
 mod hook;
-// Nothing outside its tests calls the client yet. Task 9 of g13 step 1, the
-// mapper's `map` command, is its first caller and removes this allow.
-#[allow(dead_code)]
+mod map;
 mod mcp_client;
 mod packet;
 mod pairing;
+mod passages;
 mod payload;
-mod reading;
 mod server;
 mod settings_edit;
+mod shutdown;
 mod transport_limits;
 
-use anyhow::Result;
-use assemble::Backend;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 
 /// Where `serve` binds with no `--bind`: loopback, on a port that the system
@@ -46,7 +47,7 @@ const DEFAULT_BIND: &str = "127.0.0.1:0";
 #[command(
     name = "hades-viewer",
     version,
-    about = "WebGL graph viewer for HADES graphs"
+    about = "The local HADES front end: a viewer and a home folder mapper over MCP"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -55,78 +56,64 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Assemble a graph snapshot and print it as JSON (no server, no frontend).
-    Dump(DumpArgs),
-    /// Serve the interactive viewer over loopback.
+    /// Serve the viewer on this machine, and print the link that opens it.
     Serve(ServeArgs),
+    /// Map the home folder into the user's own database over MCP. It sends
+    /// names, sizes and times, and no file content. `map choose` names what is
+    /// to be read, and `map upload` sends the files of it.
+    Map(map::MapArgs),
 }
 
-/// Shared backend-invocation options.
-#[derive(Args, Clone)]
-struct BackendArgs {
-    /// Source database (passed to `hades --db`).
-    #[arg(long)]
-    db: String,
-    /// Path to the `hades` binary (defaults to `hades` on PATH).
-    #[arg(long, default_value = "hades")]
-    hades_bin: String,
-    /// Cap documents per collection; marks the snapshot partial when hit.
-    #[arg(long)]
-    limit: Option<u32>,
+/// How this machine reaches the endpoint, the same for `serve` and for `map`.
+/// Neither takes a token or a key.
+///
+/// The two are global, so that they stand before or after a task of `map` (g13
+/// step 2). Clap takes no option that is global and required, so
+/// [`named`](Self::named) asks for them.
+#[derive(Args)]
+struct EndpointArgs {
+    /// Address of the MCP endpoint, its path included.
+    // Its value is not shown in the help: a credential can be pasted into it.
+    #[arg(
+        long,
+        global = true,
+        env = "HADES_MCP_ENDPOINT",
+        hide_env_values = true
+    )]
+    mcp_endpoint: Option<String>,
+    /// Folder that holds client.token and endpoint.crt, and client.crt with
+    /// client.key when the backend's entry lists a certificate.
+    #[arg(
+        long,
+        global = true,
+        env = "HADES_IDENTITY_DIR",
+        hide_env_values = true
+    )]
+    identity_dir: Option<PathBuf>,
 }
 
-impl BackendArgs {
-    fn backend(&self) -> Backend {
-        Backend {
-            bin: self.hades_bin.clone(),
-            database: self.db.clone(),
-            limit: self.limit,
-        }
+impl EndpointArgs {
+    /// The endpoint's address and the identity folder, or what is missing.
+    fn named(&self) -> Result<(&str, &Path)> {
+        let endpoint = self
+            .mcp_endpoint
+            .as_deref()
+            .context("the endpoint is not named. Give --mcp-endpoint or set HADES_MCP_ENDPOINT")?;
+        let folder = self.identity_dir.as_deref().context(
+            "the identity folder is not named. Give --identity-dir or set HADES_IDENTITY_DIR",
+        )?;
+        Ok((endpoint, folder))
     }
 }
 
 #[derive(Args)]
-struct DumpArgs {
-    #[command(flatten)]
-    backend: BackendArgs,
-    /// Named graph to assemble.
-    #[arg(long)]
-    graph: String,
-    /// Pretty-print the JSON.
-    #[arg(long)]
-    pretty: bool,
-}
-
-#[derive(Args)]
 struct ServeArgs {
-    /// Databases the viewer may serve — repeat `--db` to restrict to a specific
-    /// set (first is the default). Omit entirely to serve EVERY database the
-    /// hades user can access (ArangoDB ACLs are the gate).
-    #[arg(long = "db")]
-    databases: Vec<String>,
-    /// Path to the `hades` binary (defaults to `hades` on PATH).
-    #[arg(long, default_value = "hades")]
-    hades_bin: String,
-    /// Cap documents per collection; marks the snapshot partial when hit.
-    #[arg(long)]
-    limit: Option<u32>,
-    /// Require HTTP Basic auth with this password (any username). Mandatory when
-    /// binding to a non-loopback address, since the viewer reads whole databases.
-    #[arg(long)]
-    password: Option<String>,
-    /// Read authentication password from a local file. Required for LAN reading writes.
-    #[arg(long, conflicts_with = "password")]
-    password_file: Option<std::path::PathBuf>,
-    /// Unix daemon serving the guided-reading database.
-    #[arg(long, requires = "reading_db")]
-    reading_socket: Option<std::path::PathBuf>,
-    /// Explicit database served by the reading daemon.
-    #[arg(long, requires = "reading_socket")]
-    reading_db: Option<String>,
-    /// Address to bind, as IP:PORT (loopback or a private LAN IP only).
+    #[command(flatten)]
+    endpoint: EndpointArgs,
+    /// Address to bind, as IP:PORT. Loopback only.
     ///
-    /// With no --bind, the system picks a free port at each start, and the
-    /// viewer prints the address.
+    /// With no --bind, the system picks a free port at each start. The link that
+    /// the viewer prints holds it.
     ///
     /// --bind 127.0.0.1:<port> sets a fixed port, for a machine only you use. On
     /// a shared machine a fixed port leaves this open: a page that another user's
@@ -136,103 +123,221 @@ struct ServeArgs {
     bind: String,
 }
 
+/// The targets of the crates that read ignore rules. At debug level they write
+/// the text of a rule, which can hold a private name, and `RUST_LOG` can ask for
+/// that level (g13 step 1).
+fn may_be_logged(target: &str, level: &tracing::Level) -> bool {
+    let of = |name: &str| target.split("::").next() == Some(name);
+    *level <= tracing::Level::WARN || !(of("ignore") || of("globset"))
+}
+
+/// The log, which goes to `writer`: stderr, because stdout holds a command's
+/// output.
+fn log_to<W>(filter: tracing_subscriber::EnvFilter, writer: W) -> impl tracing::Subscriber
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    use tracing_subscriber::layer::SubscriberExt;
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::filter::filter_fn(|meta| {
+            may_be_logged(meta.target(), meta.level())
+        }))
+        .with(tracing_subscriber::fmt::layer().with_writer(writer))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "hades_viewer=info".into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    use tracing_subscriber::util::SubscriberInitExt;
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "hades_viewer=info".into());
+    log_to(filter, std::io::stderr).init();
 
-    let cli = Cli::parse();
-    backend_process::install_shutdown_signals()?;
-    let result = async {
-        match cli.command {
-            Command::Dump(args) => {
-                let snapshot = args.backend.backend().assemble(&args.graph).await?;
-                let json = if args.pretty {
-                    serde_json::to_string_pretty(&snapshot)?
-                } else {
-                    serde_json::to_string(&snapshot)?
-                };
-                println!("{json}");
-                Ok(())
-            }
-            Command::Serve(args) => {
-                if args.reading_socket.is_some() && args.password.is_some() {
-                    anyhow::bail!("guided reading requires --password-file rather than a command-line password");
-                }
-                let password = load_password(args.password_file, args.password)?;
-                server::serve(
-                    args.hades_bin,
-                    args.limit,
-                    args.databases,
-                    password,
-                    args.reading_socket.zip(args.reading_db),
-                    &args.bind,
-                    print_ready,
-                )
-                .await
-            }
+    match Cli::parse().command {
+        Command::Serve(args) => {
+            let (endpoint, identity_dir) = args.endpoint.named()?;
+            shutdown::install_shutdown_signals()?;
+            server::serve(endpoint, identity_dir, &args.bind).await
         }
+        // With no signal handler: a run is ended by the signal itself, and the
+        // next run sends what is left.
+        Command::Map(args) => map::command(args, std::env::var_os("HOME").as_deref()).await,
     }
-    .await;
-    backend_process::shutdown_and_wait().await;
-    result
-}
-
-/// The ready line is the command's output, so it goes to stdout, not to the log.
-/// A stdout that nobody reads does not stop the viewer: the log on stderr holds
-/// the same address.
-fn print_ready(line: &str) {
-    use std::io::Write;
-    if let Err(error) = writeln!(std::io::stdout(), "{line}") {
-        tracing::warn!(%error, "could not print the viewer's address on stdout");
-    }
-}
-
-/// Read a file-backed credential without treating an empty file as authentication.
-fn load_password(
-    file: Option<std::path::PathBuf>,
-    inline: Option<String>,
-) -> anyhow::Result<Option<String>> {
-    let password = match file {
-        Some(path) => Some(
-            std::fs::read_to_string(path)?
-                .trim_end_matches(['\r', '\n'])
-                .to_owned(),
-        ),
-        None => inline,
-    };
-    anyhow::ensure!(
-        password.as_deref() != Some(""),
-        "password must not be empty"
-    );
-    Ok(password)
 }
 
 #[cfg(test)]
-mod bind_tests {
+mod map_tests {
+    use super::Cli;
+    use clap::error::ErrorKind;
+    use clap::{CommandFactory, Parser};
+
+    fn parse(line: &str) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(line.split(' '))
+    }
+
+    #[test]
+    fn the_map_flags_work_before_and_after_a_subcommand() {
+        Cli::command().debug_assert();
+        const FLAGS: &str = "--mcp-endpoint https://e/mcp --identity-dir id --root r --settings s";
+        for line in [
+            format!("hades-viewer map {FLAGS}"),
+            format!("hades-viewer map {FLAGS} --dry-run --allow-large-removal"),
+            format!("hades-viewer map {FLAGS} choose a b --pattern *.pdf --pattern *.md"),
+            format!("hades-viewer map choose {FLAGS} a --exclude"),
+            format!("hades-viewer map choose a {FLAGS}"),
+            format!("hades-viewer map choose {FLAGS}"),
+            format!("hades-viewer map {FLAGS} --dry-run upload"),
+            format!("hades-viewer map upload --dry-run {FLAGS} --allow-large-removal"),
+            format!("hades-viewer map ingest {FLAGS} --again"),
+            format!("hades-viewer map ingest {FLAGS} --dry-run"),
+            format!("hades-viewer map forget --with-links --not-chosen {FLAGS} --dry-run"),
+            format!("hades-viewer map {FLAGS} forget --yes"),
+        ] {
+            let cli = parse(&line).unwrap_or_else(|error| panic!("{line}: {error}"));
+            let super::Command::Map(args) = cli.command else {
+                panic!("not a map command")
+            };
+            assert_eq!(args.named(), ["https://e/mcp", "id", "r", "s"], "{line}");
+            // Lost on the way, a dry run would be a real one.
+            assert_eq!(args.dry_run, line.contains("--dry-run"), "{line}");
+        }
+    }
+
+    /// One of the two would win without a word, and the wrong one removes for good.
+    #[test]
+    fn yes_and_a_dry_run_exclude_each_other() {
+        for (line, taken) in [
+            ("forget --yes --dry-run", false),
+            ("--dry-run forget --yes", false),
+            ("--allow-large-removal forget", false),
+            ("forget --yes", true),
+            ("forget --dry-run", true),
+        ] {
+            let Ok(cli) = parse(&format!("hades-viewer map {line}")) else {
+                panic!("{line} is not parsed")
+            };
+            let super::Command::Map(args) = cli.command else {
+                panic!("not a map command")
+            };
+            assert_eq!(args.check().is_ok(), taken, "{line}");
+        }
+    }
+
+    #[test]
+    fn remove_stands_alone() {
+        assert!(parse("hades-viewer map choose a --remove").is_ok());
+        for with in ["--exclude", "--pattern *.pdf"] {
+            let error = parse(&format!("hades-viewer map choose a --remove {with}")).err();
+            assert_eq!(error.map(|e| e.kind()), Some(ErrorKind::ArgumentConflict));
+        }
+        // Without a path it would list, and drop the option without a word.
+        for option in ["--remove", "--exclude", "--pattern *.pdf"] {
+            let error = parse(&format!("hades-viewer map choose {option}")).err();
+            let kind = error.map(|e| e.kind());
+            assert_eq!(kind, Some(ErrorKind::MissingRequiredArgument), "{option}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
     use super::*;
     use clap::CommandFactory;
     use std::net::SocketAddr;
 
-    fn bind_of(args: &[&str]) -> SocketAddr {
-        match Cli::try_parse_from(args).unwrap().command {
+    const TWO: [&str; 4] = ["--mcp-endpoint", "https://e/mcp", "--identity-dir", "id"];
+
+    fn parse(mode: &str, more: &[&str]) -> Result<Command, clap::Error> {
+        let args = ["hades-viewer", mode].into_iter().chain(TWO);
+        Cli::try_parse_from(args.chain(more.iter().copied())).map(|cli| cli.command)
+    }
+
+    fn bind_of(more: &[&str]) -> SocketAddr {
+        match parse("serve", more).unwrap() {
             Command::Serve(serve) => serve.bind.parse().unwrap(),
-            Command::Dump(_) => panic!("not a serve command"),
+            Command::Map(_) => panic!("not a serve command"),
+        }
+    }
+
+    /// The two settings are all that `serve` needs, and `map` takes the same.
+    #[test]
+    fn serve_and_map_read_the_same_two_settings() {
+        for mode in ["serve", "map"] {
+            let endpoint = match parse(mode, &[]).unwrap() {
+                Command::Serve(serve) => serve.endpoint,
+                Command::Map(map) => map.endpoint,
+            };
+            assert_eq!(
+                endpoint.named().unwrap(),
+                ("https://e/mcp", Path::new("id"))
+            );
+            let mut cli = Cli::command();
+            let command = cli.find_subcommand_mut(mode).unwrap();
+            for (id, variable) in [
+                ("mcp_endpoint", "HADES_MCP_ENDPOINT"),
+                ("identity_dir", "HADES_IDENTITY_DIR"),
+            ] {
+                let arg = command.get_arguments().find(|arg| arg.get_id() == id);
+                let arg = arg.unwrap_or_else(|| panic!("{mode} has no {id}"));
+                assert_eq!(arg.get_env().unwrap(), variable);
+                assert!(arg.is_hide_env_values_set());
+            }
+        }
+    }
+
+    /// Clap does not ask for them, so what is missing is said here.
+    #[test]
+    fn a_missing_setting_is_named() {
+        for (held, missing) in [(0, "HADES_IDENTITY_DIR"), (1, "HADES_MCP_ENDPOINT")] {
+            let to = EndpointArgs {
+                mcp_endpoint: (held == 0).then(|| "https://e/mcp".into()),
+                identity_dir: (held == 1).then(|| "id".into()),
+            };
+            assert!(to.named().unwrap_err().to_string().contains(missing));
+        }
+    }
+
+    #[test]
+    fn serve_takes_no_secret_and_no_old_flag() {
+        for (flag, value) in [
+            ("--db", Some("a")),
+            ("--hades-bin", Some("hades")),
+            ("--limit", Some("5")),
+            ("--password", Some("x")),
+            ("--password-file", Some("x")),
+            ("--reading-socket", Some("x")),
+            ("--reading-db", Some("x")),
+            ("--token", Some("x")),
+            ("--key", Some("x")),
+        ] {
+            let more: Vec<_> = std::iter::once(flag).chain(value).collect();
+            let error = parse("serve", &more).err().map(|error| error.kind());
+            assert_eq!(
+                error,
+                Some(clap::error::ErrorKind::UnknownArgument),
+                "{flag}"
+            );
+        }
+        let gone = parse("dump", &[]).err().map(|error| error.kind());
+        assert_eq!(gone, Some(clap::error::ErrorKind::InvalidSubcommand));
+
+        for command in Cli::command().get_subcommands() {
+            for arg in command.get_arguments() {
+                let id = arg.get_id().as_str();
+                for word in ["token", "key", "password", "secret"] {
+                    assert!(!id.contains(word), "{} takes {id}", command.get_name());
+                }
+            }
         }
     }
 
     #[test]
     fn serve_asks_the_system_for_a_loopback_port_unless_told_one() {
-        let default = bind_of(&["hades-viewer", "serve"]);
+        let default = bind_of(&[]);
         assert!(default.ip().is_loopback(), "{default}");
         assert_eq!(default.port(), 0, "a known port can be served by another");
 
-        let fixed = ["hades-viewer", "serve", "--bind", "127.0.0.1:4321"];
+        let fixed = ["--bind", "127.0.0.1:4321"];
         assert_eq!(bind_of(&fixed), "127.0.0.1:4321".parse().unwrap());
     }
 
@@ -249,7 +354,7 @@ mod bind_tests {
         let help = bind.get_long_help().unwrap().to_string();
         for part in [
             "the system picks a free port at each start",
-            "prints the address",
+            "The link that the viewer prints holds it",
             "--bind 127.0.0.1:<port>",
             "for a machine only you use",
             "while the viewer was down",
@@ -261,29 +366,43 @@ mod bind_tests {
 }
 
 #[cfg(test)]
-mod password_tests {
-    use super::load_password;
+mod log_tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
 
-    #[test]
-    fn empty_credentials_fail_without_requiring_reading_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("password");
-        for value in ["", "\n", "\r\n"] {
-            std::fs::write(&path, value).unwrap();
-            assert!(load_password(Some(path.clone()), None).is_err());
+    #[derive(Clone, Default)]
+    struct Kept(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Kept {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
         }
-        assert!(load_password(None, Some(String::new())).is_err());
-        assert_eq!(load_password(None, None).unwrap(), None);
-        std::fs::write(&path, " fixture password \r\n").unwrap();
-        assert_eq!(
-            load_password(Some(path), None).unwrap().as_deref(),
-            Some(" fixture password ")
-        );
-        assert_eq!(
-            load_password(None, Some("nonempty".into()))
-                .unwrap()
-                .as_deref(),
-            Some("nonempty")
-        );
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Whatever `RUST_LOG` asks for, no text of an ignore rule is logged. The
+    /// rules are built by the crates themselves, which write records of the `log`
+    /// crate, and those come in through its bridge.
+    #[test]
+    fn the_rule_crates_are_quiet_at_every_filter() {
+        use tracing_subscriber::util::SubscriberInitExt;
+        for filter in ["trace", "globset=trace,ignore=debug", "globset::glob=trace"] {
+            let kept = Kept::default();
+            let writer = kept.clone();
+            let log = super::log_to(filter.into(), move || writer.clone());
+            // Sets the bridge up too, as `init` does.
+            let guard = log.set_default();
+            let mut rules = ignore::gitignore::GitignoreBuilder::new("/");
+            rules.add_line(None, "mark*er/x?[ab]").unwrap();
+            rules.build().unwrap();
+            tracing::warn!(target: "globset", "a warning");
+            drop(guard);
+            let text = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+            assert!(!text.contains("mark"), "{filter}: {text}");
+            assert!(!text.contains("glob set"), "{filter}: {text}");
+            assert_eq!(text.contains("a warning"), !filter.contains("::glob"));
+        }
     }
 }

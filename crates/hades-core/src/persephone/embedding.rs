@@ -171,6 +171,16 @@ impl EmbeddingError {
             .is_none_or(|code| PER_INPUT_CODES.contains(&code.as_str()))
     }
 
+    /// Whether the service said of this very input that it is not taken: with a code that
+    /// means one input, or with the status for one that is too large. Narrower than
+    /// [`Self::is_input_refusal`], for whoever does not try the input again (g13 step 3).
+    pub fn refuses_this_input(&self) -> bool {
+        let Self::Http { status, .. } = self else {
+            return false;
+        };
+        self.is_input_refusal() && (*status == 413 || self.pe_code().is_some())
+    }
+
     /// The PE-API error code of an HTTP error, from the documented
     /// `{"error": {"code": ...}}` envelope or the `{"detail": "PE_...: ..."}`
     /// one older servers answered with.

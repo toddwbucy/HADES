@@ -1,0 +1,6 @@
+{
+  "job_id": "7d1f0b6c2a9e4d58b3c7e1f5a8d20694",
+  "status": "running",
+  "database": "alpha_kb",
+  "poll": "ingest_status"
+}

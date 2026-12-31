@@ -5,35 +5,45 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Local HADES graph and guided-reading workspace"
+description = "The local HADES front end, a client of the MCP endpoint"
 
 [[bin]]
 name = "hades-viewer"
 path = "src/main.rs"
 
+# No other HADES crate, on purpose: the MCP tool contract is all that this crate
+# and the backend share (g9 step 2).
 [dependencies]
-hades-core = { path = "../hades-core" }
 libc.workspace = true
 tokio.workspace = true
 axum.workspace = true
-base64.workspace = true
 serde.workspace = true
 # `raw_value` gives the bytes of one member, so that a settings file can be
 # changed as text (g9 step 3).
 serde_json = { workspace = true, features = ["raw_value"] }
-chrono.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 rand.workspace = true
+base64.workspace = true
 # The MCP client (g13 step 1). It speaks rustls with a configuration of its own,
 # never the native-tls backend that reqwest's default features also build.
 reqwest = { workspace = true, features = ["rustls-tls-manual-roots-no-provider"] }
 rustls.workspace = true
 rustls-pki-types.workspace = true
+# The home folder mapper (g13 step 1): the rules of ignore files, the shape of
+# a time, and the settings file.
+ignore.workspace = true
+chrono.workspace = true
+serde_yaml.workspace = true
+# The upload (g13 step 2): opening a file name by name without a link, and its hash.
+rustix.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
+# A paused clock, for the deadline of a route and the waits of an upload.
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 tempfile.workspace = true
 # The loopback TLS listener of the MCP client's tests.

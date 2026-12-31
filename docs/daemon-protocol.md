@@ -10,7 +10,9 @@ The HADES daemon exposes the CLI's query, CRUD, and management surface over a
 persistent Unix domain socket. Local agents (weaver-tools, Persephone sessions)
 connect once and issue commands without fork-per-call overhead.
 
-**47 commands** across 9 logical groups, gated by a four-tier access model.
+**77 commands**, gated by a six-tier access model. The ten `reading.*` commands,
+`db.create_database`, `ingest.start` and `ingest.status` have no section of their
+own below.
 
 ## Wire Format
 
@@ -87,13 +89,13 @@ JSON payload that follows.
 
 ## Sessions and Access Tiers
 
-The daemon implements four access tiers. Each command is classified
+The daemon implements six access tiers. Each command is classified
 into exactly one tier.
 
 | Session    | Can Execute         | Use Case                    |
 |------------|---------------------|-----------------------------|
-| `"admin"`  | Agent + Internal + Admin | Human operator, CLI, harness |
-| `"agent"`  | Agent only          | AI model agents              |
+| `"admin"`  | Agent + Internal + Admin, and Provisioning + Workspace + Commit, which the Unix socket grants | Human operator, CLI, harness |
+| `"agent"`  | Agent only on the Unix socket. On the MCP endpoint also the tiers its client's entry grants (see [below](#who-holds-which-tier)) | AI model agents |
 
 The session ceiling is a property of the **transport**, not the request.
 Each transport grants its connections a connection policy — the highest
@@ -124,10 +126,49 @@ request content can elevate a connection above what its transport grants.
 | **Agent**  | Safe, bounded reads and task management. No DDL, no raw AQL. `home.list` is one of them, and it reads only the map in the client's own database. |
 | **Internal** | System diagnostics and schema introspection.            |
 | **Admin**  | Unbounded writes, DDL, raw AQL, schema mutation.         |
-| **Provisioning** | `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `home.apply`. Creating and filling a graph, and writing the home map. |
+| **Provisioning** | `db.create_database`, `db.schema.init`, `ingest.start`, `kg.create`, `kg.add_node`, `kg.add_edge`, `reading.propose`, `home.apply`, `home.choose`, `home.put`, `home.ingest`, `home.forget`. Creating and filling a graph, writing the home map, choosing what is read from it, sending and reading the chosen files, and forgetting what was read. |
+| **Workspace** | `workspace.write`. Writes that land only in the four workspace collections (g8). |
+| **Commit** | `workspace.decide`. Erasing a workspace (g8). |
 
 An `"agent"` session attempting an Internal or Admin command receives
 error code `ACCESS_DENIED`.
+
+#### Who holds which tier
+
+The transport decides, and on the MCP endpoint the client's entry in the clients
+file (see [MCP deployment](mcp-deployment.md#agent-entries)):
+
+| Caller | Agent tier | Workspace tier | Commit tier | Provisioning tier |
+|--------|------------|----------------|-------------|-------------------|
+| Person: an entry with `arango_user` | yes | yes | yes | with `tier: provision`, except `db.create_database` and `ingest.start` |
+| Agent: an entry with `agent_of` | yes, except the commands that write | yes | no | no |
+| Shared: an entry with neither | yes | no | no | with `tier: provision` |
+| Unix socket | yes | yes | yes | yes |
+
+Only the Unix socket reaches the Internal and Admin tiers. A socket request that
+declares `"session": "agent"` gives up every tier but Agent.
+
+**An agent's credential writes only workspaces.** It is refused every command that
+writes outside the workspace collections, whatever the tier of that command. Eleven
+Agent-tier commands write elsewhere: `task.create`, `task.update`, `task.close`,
+`task.start`, `task.review`, `task.approve`, `task.block`, `task.unblock`,
+`task.handoff`, `task.dep` and `link_code_smell`. Each gets `ACCESS_DENIED` with
+`an agent credential writes only the workspace collections of database '{database}'. '{command}' writes outside them.`
+`task.dep` is refused even when it only shows blockers, because the rule reads the
+command and not its params.
+
+**One rule holds a client with its own database account to that database.** It covers
+`workspace.write`, `workspace.decide`, `home.list` and every Provisioning command but
+`db.create_database`, and it holds for a person and for an agent, whose own database is
+its user's. The refusal names the command:
+`'{command}' runs only in this client's own database '{own}'; '{name}' is not it`, or
+`this client holds no database, so '{command}' cannot run in '{name}'`.
+On the Unix socket a workspace write lands in the daemon's database.
+
+**Guided reading.** On an endpoint started with `--mcp-guided-reading`, the
+guided-reading check refuses the Provisioning commands except `reading.propose`.
+`workspace.write` and `workspace.decide` are not Provisioning, so they pass that
+check and meet the tier check as on any other endpoint.
 
 **Provisioning is its own tier so a transport can grant exactly it.** An agent
 that builds its own graph needs to create a database, seed its schema and ingest
@@ -142,14 +183,20 @@ bounds:
   and all `kg.*` commands are checked against
   the database they would write, including the transport's default, so a
   database served only for reading is never seeded or ingested into (#193).
-  Agent-tier task writes are not provisioning and are not held to the prefix.
+  Agent-tier task writes are not provisioning and are not held to the prefix,
+  and an agent entry is refused them (above).
   A network client with its own database account is held to that account's one
   database instead of the prefixes and creates none, and a database such a client
-  owns is refused to every other network client (s34)
-- `home.apply` is held to the same own database, and no prefix opens it: see
-  [Commands — Home map](#commands--home-map) (g13 step 1)
+  owns is refused to every other network client except its own agents (s34, g8).
+  An agent entry holds no provisioning at all
+- `home.apply`, `home.choose`, `home.put`, `home.ingest` and `home.forget` are held
+  to the same own database, and no prefix opens them: see [Commands — Home map](#commands--home-map) (g13)
 - an ingest path must exist and canonicalize to somewhere inside one of the
-  permitted roots, so `..` and symlinks cannot walk out
+  permitted roots, so `..` and symlinks cannot walk out. A client with its own
+  database account ingests by no path (g13 step 3), and the refusal comes before the
+  path is looked at: `a client with its own database account reads its files through
+  the home map, and holds no ingest by path. home_ingest starts a read of the chosen
+  files`
 
 Empty bounds mean nothing is permitted rather than everything, so a transport
 that grants the tier and forgets the bounds has granted no reach. Both refusals
@@ -210,11 +257,11 @@ ingestion-only; it places no credentials in command arguments or temporary files
 
 | Code                   | Meaning                                                                                                                |
 |------------------------|------------------------------------------------------------------------------------------------------------------------|
-| `UNKNOWN_COMMAND`      | `command` field not recognized                                                                                         |
-| `INVALID_PARAMS`       | Missing, malformed, or out-of-range params                                                                             |
+| `UNKNOWN_COMMAND`      | `command` field not recognized, or `params` that do not parse as that command's: an unknown field, a required field left out, or a value of the wrong type |
+| `INVALID_PARAMS`       | Missing, malformed, or out-of-range params, including a collection name or document key that cannot be part of a request path (s37) |
 | `INVALID_SESSION`      | `session` field is not `"admin"` or `"agent"`                                                                          |
-| `ACCESS_DENIED`        | Agent session attempted Admin/Internal command, or a request claimed a session above its transport's policy ceiling    |
-| `MALFORMED_JSON`       | Payload is not valid JSON                                                                                              |
+| `ACCESS_DENIED`        | The connection does not hold the command's tier, the command writes outside what the connection may write, or a request claimed a session above its transport's policy ceiling |
+| `MALFORMED_JSON`       | Payload is not valid JSON, or not a JSON object                                                                        |
 | `PAYLOAD_TOO_LARGE`    | Payload exceeds 16 MiB limit                                                                                           |
 | `NOT_FOUND`            | Requested document/collection/node does not exist                                                                      |
 | `QUERY_FAILED`         | ArangoDB query execution error or missing embedding                                                                    |
@@ -222,8 +269,10 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `DATABASE_UNAVAILABLE` | A pinned proxy socket is missing, refusing or cannot reach ArangoDB (`database.sockets.fallback: false`). Retry later. |
 | `PROXY_REFUSED`        | The ArangoDB proxy refused the request (403 with `X-Arango-Proxy: refused`). Never retry it.                           |
 | `READ_ONLY`            | Write attempted on read-only database                                                                                  |
-| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or a `home.apply` batch names a revision the map is not at, or the map kept changing while `home.list` read its paths, or two walks for `home.list` with `below` were already running |
+| `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or it does not fit the state of a workspace, e.g. a stale revision (g8), or a `home.apply` batch names a revision the map is not at, or got no turn while two others were applied, or the map kept changing while `home.list` read its pages or `home.put` read the folders above a file, or two walks for `home.list` with `below` were already running |
 | `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
+| `UPLOAD_REFUSED`       | `home.put` did not take a part of a file. The message starts with the reason and `: `. The reasons are listed under `home.put`. |
+| `READ_REFUSED`         | `home.ingest` started no read, or `home.forget` removed nothing. The message starts with the reason and `: `: `off`, `model_bound`, `busy` or `unavailable`. |
 | `INTERNAL`             | Unexpected server-side error or request timeout                                                                        |
 
 ---
@@ -271,9 +320,26 @@ default where the database supports it).
 | `rerank`     | `bool`   | false   | **Not available.** Sending `true` returns `INVALID_PARAMS`; the cross-encoder does not ship with HADES. Use `hybrid` and/or `structural` |
 | `structural` | `bool`   | false   | Include structural embeddings     |
 | `figure_limit` | `int`  | 3       | Figures to list beside the passages, `0` to `10`. `0` turns the list off. Above 10 returns `INVALID_PARAMS` |
+| `ranking`    | `string` | `"auto"` | How the stored vectors are ranked (s32). `auto` goes through the collection's vector index where one is ready, and reads every stored vector otherwise. `exact` reads every stored vector, and is refused above 100,000. No other value is accepted, and none forces the index |
 
-`hybrid_applied` in the response says which ranking ran (s20). It is `true` only
-when keyword scoring ran. An empty result, or a query with no term of two or more
+The response names how the vectors were ranked (s32):
+
+| Field                    | Type     | Description |
+|--------------------------|----------|-------------|
+| `ranking`                | `string` | `index` or `exact`: which ranked the passages |
+| `ranking_reason`         | `string` | Why. `index_ready` with `index`. With `exact`, one of `requested`, `managed_database`, `no_index`, `index_mismatch`, `index_not_ready`, `index_failed`, `index_short` |
+| `figures_ranking`        | `string` | The same for the figures. Present only when `figures_state` is `ok` |
+| `figures_ranking_reason` | `string` | Why, with the same values. Present only when `figures_state` is `ok` |
+
+An `index` answer is approximate: it can miss a row that `exact` returns. The
+scores of the rows it does return are computed as on the scan. Over 100,000 vectors
+the scan of an unmanaged database fails with `QUERY_FAILED`, or for the figures with
+`figures_state` `failed`. If the scan was a fallback, the error also names why the
+index was not used. What each reason means is in
+[bounded retrieval](bounded-retrieval.md#which-path-a-search-takes).
+
+`hybrid_applied` in the response says whether keyword scoring ran (s20). It is
+`true` only when it did. An empty result, or a query with no term of two or more
 characters, is ranked by vector alone and reports `false`. The CLI sends
 `false` unless `--hybrid` is given, so `hades db query` stays plain by default.
 
@@ -287,10 +353,19 @@ change `results` only.
 | `figure_count`  | `int`    | Length of `figures` |
 | `figures_state` | `string` | Why `figures` holds what it holds. See below |
 | `figures_error` | `string` | Present only when `figures_state` is `failed`. Names the cause |
+| `places_state`  | `string` | Whether the places of home map files are in the rows: `ok`, `cut`, `absent` or `failed` (g13 step 3) |
+
+A hit or a figure that was read from a file of the home map also has `home_file`, the
+row key of that file, and `source_rel`, its place in the home folder now. A rename
+changes `source_rel` and nothing else. All places of one reply hold at most 256 KiB.
+After that `places_state` is `cut`, and a later row has `source_rel: null`. So it is when
+the reply would pass 1 MiB: the places go before any passage or figure. `absent`
+means that no hit was read from a home map, and then nothing was looked up, or that the
+database has no home map. The search never fails for a place.
 
 `figures_state` takes one of five values:
 
-- `ok`: the figure scan ran. An empty list means no figure matched.
+- `ok`: the figures were ranked. An empty list means no figure matched.
 - `off`: the request set `figure_limit` to `0`.
 - `absent`: the database has no figure collections. A database ingested before
   s15 has none, and the `codebase` profile stores no figures.
@@ -337,7 +412,8 @@ dispatch:
 - On the Unix socket, a local admin connection may read any path.
 - The MCP endpoint may read only files that canonicalize to somewhere inside an
   `--mcp-attach-root` folder. That list defaults to the `--mcp-ingest-root`
-  list. With neither flag, every figure is refused.
+  list. A client with its own folder of uploaded files also gets the pictures in
+  that folder (g13 step 2). With neither flag, every other figure is refused.
 
 A picture that cannot be returned fails with `FIGURE_REFUSED`. The message
 starts with one of these reasons, then `: `, then the figure key and its
@@ -355,6 +431,12 @@ The checks run in that order of reading: resolve the path, check the root,
 check the file exists, read and hash it, then decode, scale and encode. Nothing
 outside the roots is read. A figure key that matches no stored figure, or a
 database without a `figures` collection, gives `NOT_FOUND`.
+
+**A figure of a home map file** has no source path (g13 step 3). Its file is found
+through the map, and `source_rel` is its place in the home folder now. The picture is
+made from the kept copy in this client's own folder. `missing` says why there is no
+copy: no choice covers the file, the file is gone from the home folder, or the next
+upload brings one. `changed` means that a newer copy is there and was not read yet.
 
 **A figure inside a PDF** (`kind: "figure"`, s16) is rendered on request. The
 database holds its `page_no` and `bbox`, and the extractor renders that region
@@ -593,13 +675,44 @@ Create a new collection.
 
 ### `db.create_index` (Admin)
 
-Create a vector similarity index.
+Build, rebuild, drop or keep the vector indexes by the size rule (s32). The rule
+is in [the deployment notes](../deploy/systemd/README.md#vector-index).
 
-| Param        | Type     | Default    | Description          |
-|--------------|----------|------------|----------------------|
-| `collection` | `string` | required   | Collection name      |
-| `dimension`  | `int`    | required   | Vector dimension     |
-| `metric`     | `string` | `"cosine"` | Distance metric      |
+| Param        | Type     | Default | Description |
+|--------------|----------|---------|-------------|
+| `collection` | `string` | null    | One vector collection: `embeddings`, `figure_embeddings` or `codebase_embeddings`. Every one of them when omitted. Another name returns `INVALID_PARAMS` |
+| `force`      | `bool`   | false   | Build now, also below the bar, and replace an index that is there |
+
+`dimension` and `metric` are no longer parameters, and a request that sends one is
+refused. The dimension is read from the stored rows and the metric is cosine.
+
+The response is `{indexes: [...]}`, one report per collection:
+`{collection, vectors, outcome, reason, index, n_lists, duration_ms}`.
+
+| `outcome` | `reason` | Meaning |
+|-----------|----------|---------|
+| `skipped` | `managed_database` | The database has a stored embedding profile. Search there always scans |
+| `skipped` | `absent` | The collection does not exist |
+| `none`    | `below_threshold` | No index of ours, and too few vectors for one. Also the answer for no vectors at all, with or without `force` |
+| `built`   | null | There was no index of ours, and now there is one |
+| `rebuilt` | null | A new index replaced the old one |
+| `kept`    | null | The index fits the collection, or a build this call waited for has finished |
+| `dropped` | `below_threshold` | The collection shrank to under the bar, or is empty, and its index is gone |
+| `pending` | `build_timed_out` | The wait ended before the build did. The server keeps building |
+| `failed`  | the cause | The call did not end with the index the rule calls for. `mixed_rows` when the rows do not all name one model and one usable dimension, `untrained` when the server never trained the index and gave no message, otherwise the text of the error |
+
+A `failed` report is still a successful response: the outcome is in the report.
+`hades db create-index` prints `success: false` and exits non-zero for it. A
+`pending` report does neither.
+
+**Through the daemon a long build answers with a timeout.** For each collection
+one call can take up to 110 seconds for a build it finds, up to 110 to read the model
+and dimension of every row, and up to 110 for its own build. The
+daemon ends a request at 60 seconds, so the caller then gets `INTERNAL`
+(`request timed out`) and not `pending`. A build whose create call was already sent
+goes on in the server, and the next call finds that index. Collections the call had not
+reached are not started, and neither is its own build if it was still waiting for an
+earlier one or still reading the rows. The CLI command and the tree ingest do not go through the daemon.
 
 ---
 
@@ -708,36 +821,242 @@ inserts an edge after checking both endpoints exist and belong to the graph.
 Duplicate keys are refused. A later ingest may remove an endpoint, leaving
 its authored edge dangling; query the graph to inspect those links.
 
+## Commands — Workspace
+
+A workspace is scratch space in a database (g8). It holds entries, and nothing in
+it is in the graph. Three commands cover eleven operations, one MCP tool for each:
+
+| Operation | Command and tier | MCP tool |
+|-----------|------------------|----------|
+| `list`    | `workspace.read`, Agent | `workspace_list` |
+| `state`   | `workspace.read`, Agent | `workspace_state` |
+| `history` | `workspace.read`, Agent | `workspace_history` |
+| `create`  | `workspace.write`, Workspace | `workspace_create` |
+| `rename`  | `workspace.write`, Workspace | `workspace_rename` |
+| `add`     | `workspace.write`, Workspace | `workspace_add` |
+| `change`  | `workspace.write`, Workspace | `workspace_change` |
+| `remove`  | `workspace.write`, Workspace | `workspace_remove` |
+| `discard` | `workspace.write`, Workspace | `workspace_discard` |
+| `restore` | `workspace.write`, Workspace | `workspace_restore` |
+| `delete`  | `workspace.decide`, Commit | `workspace_delete` |
+
+The rows are in four collections: `hades_ws_workspaces`, `hades_ws_entries`,
+`hades_ws_proposals` and `hades_ws_events`. `create` makes the ones that are
+missing. A read makes none, and a database without them has no workspace.
+
+**A request cannot name its caller.** The service records on each write the name
+of the credential, its role and the user it acts for, all from the transport. The
+role is `person`, `agent` or `operator`. The user is the person's own
+entry, or the entry that `agent_of` names. On the Unix socket the name is `local`,
+the role is `operator` and the user is null. A `caller` field in the params is an
+unknown field, refused with `UNKNOWN_COMMAND`. The MCP tools have no argument for it.
+
+### `workspace.read` (Agent)
+
+`{"operation": {"op": "state", "workspace": "0123456789abcdef"}}`
+
+| Operation | Param       | Type       | Default  | Description |
+|-----------|-------------|------------|----------|-------------|
+| `list`    | `discarded` | `bool`     | false    | `true` lists the discarded workspaces in place of the live ones |
+| `state`   | `workspace` | `string`   | required | Workspace id, 16 characters of `0-9` and `a-f` |
+|           | `kinds`     | `string[]` | `[]`     | `item`, `pin`, `note`. Empty: every kind |
+|           | `removed`   | `bool`     | false    | `true` returns the removed entries too |
+|           | `after`     | `int`      | null     | The `more` value of the page before |
+|           | `limit`     | `int`      | 100      | Rows of one page, 1 to 500 |
+| `history` | `workspace`, `after`, `limit` | | | As for `state` |
+
+- `list` returns `{workspaces, partial, database}`, last changed first and at most
+  100. `partial` is `true` when more exist, and no param returns the rest. Each has
+  `id`, `name`, `purpose`, `discarded`, `created_by`, `created_at`, `updated_at`,
+  `live_entries` and `event_seq`.
+- `state` returns `{workspace, entries, more}`, oldest entry first. Each entry has
+  `id`, `format`, `workspace`, `seq`, `kind`, the fields of its kind, `added_by`,
+  `label`, `added_at`, `revision`, `removed`, `removed_by`, `removed_at`,
+  `changed_by` and `changed_at`.
+- `history` returns `{workspace, events, more}`, oldest event first. Each event has
+  `_key`, `format`, `workspace`, `sequence`, `operation`, `caller`, `label`, `at`,
+  `request`, `request_hash`, `receipt`, `previous_hash` and `event_hash`.
+  A deleted workspace has one event, the delete.
+
+A reply ends early at 1 MiB. `list` then says `partial: true`. `state` and
+`history` give in `more` the `after` value of the next page, and null on the last.
+
+### `workspace.write` (Workspace)
+
+`{"request_id": "r1", "label": "a model name", "operation": {"op": "create", "name": "Lake papers"}}`
+
+| Param        | Type     | Default  | Description |
+|--------------|----------|----------|-------------|
+| `request_id` | `string` | required | 1 to 96 ASCII letters, digits, `_` or `-`. Not the frame's own `request_id` |
+| `label`      | `string` | null     | Free text, at most 200 bytes. Stored as a label, never as identity |
+| `operation`  | `object` | required | One of the operations below |
+
+| Operation | Fields |
+|-----------|--------|
+| `create`  | `name` (1 to 200 bytes, spaces at its ends dropped), `purpose` (at most 2,000 bytes, default empty) |
+| `rename`  | `workspace`, and `name`, `purpose` or both |
+| `add`     | `workspace`, `entries` (1 to 100, all or none) |
+| `change`  | `workspace`, `entry`, `revision`, and one or more of `excerpt`, `note`, `seen`, `text` |
+| `remove`  | `workspace`, `entry`, `revision` |
+| `discard` | `workspace` |
+| `restore` | `workspace` |
+
+An entry of `add` is one of three kinds:
+
+| `kind` | Fields |
+|--------|--------|
+| `item` | `target`, `excerpt` (at most 12,000 bytes, default null) |
+| `pin`  | `target`, `note` (at most 12,000 bytes, default empty). It also has a `seen` flag, `false` at first |
+| `note` | `text` (1 to 12,000 bytes), `on` (the id of a live entry of the same workspace, default null) |
+
+`target` is a pointer, `collection/key`, to an existing row of the same database.
+The collection's name is at most 256 ASCII letters, digits, `_` and `-`, and does
+not start with `_` or `hades_`. A key is at most 254 bytes. A collection or a key
+that cannot be a segment of a request path is refused when the pointer is written,
+which adds the keys `.` and `..` to what ArangoDB itself refuses. A pointer is
+stored as written.
+
+An `item` with no excerpt whose pointer the workspace already holds, live and with
+no excerpt, is not added again. A removed entry does not come back: no operation
+restores one. A discarded workspace takes no write but `restore`, and `delete`
+erases it.
+
+Every write returns `{workspace, sequence, changed}` and:
+
+| Operation | Also returns |
+|-----------|--------------|
+| `create`  | `name`. `workspace` is the new id |
+| `add`     | `entries`, one `{id, seq, added}` for each entry in the order sent. `added` is `false` for an item that was already there |
+| `change`, `remove` | `entry`, `revision` (the entry's revision after the call) |
+
+A call that changes nothing returns `changed: false` and writes no event.
+
+**Request ids.** Each call that changes something writes one event, and its
+`request_id` is remembered with that event, for the credential that sent it. The
+same call again returns the first result. The same id with anything else changed,
+the label included, is refused with `CONFLICT`, whichever operation, tool or
+workspace it names. A call that changes nothing leaves its id unremembered. A
+`delete` erases the workspace's events, so the ids of its earlier writes are
+forgotten, and only the delete's own is remembered.
+
+### `workspace.decide` (Commit)
+
+`{"request_id": "r2", "operation": {"op": "delete", "workspace": "0123456789abcdef"}}`
+
+`request_id` and `label` are as for `workspace.write`. The one operation is
+`delete`. It erases a discarded workspace with its entries and its events, and
+leaves one event that records the delete. It returns
+`{workspace, sequence, changed, entries_erased, events_erased}`.
+
+A delete is one transaction of at most 33554432 bytes of changes. One that passes
+that size is refused and erases nothing, and the workspace stays as it was.
+
+### Workspace refusals
+
+`ACCESS_DENIED`, checked in this order:
+
+| Case | Message |
+|------|---------|
+| An agent's `delete` | `workspace delete is held for the credential that owns database '{database}'. This credential is an agent of '{user}'.` |
+| A write or a delete by an entry with neither `arango_user` nor `agent_of` | `workspace writes are held for a credential with its own database account. This credential has none.` |
+| A write on the Unix socket under `"session": "agent"` | `Agent session cannot invoke Workspace-tier command on this endpoint`, and `Commit-tier` for a delete |
+| Another database than the caller's own | `'{command}' runs only in this client's own database '{own}'; '{name}' is not it` |
+| A caller whose user holds no database | `this client holds no database, so '{command}' cannot run in '{name}'` |
+
+Over MCP the last two are a second check. The endpoint refuses the call first, with
+`database '{name}' is not held for this client (held: {own})` or
+`this client holds no database`, and that applies to reads too.
+
+`INVALID_PARAMS`. All but the last begin `invalid parameter '{param}': `. For an
+entry of `add`, `{param}` is `entries[N].{field}`, with N counted from 0:
+
+| Param | Message after the lead-in |
+|-------|---------------------------|
+| `request` | `one call holds at most 262144 bytes, got {n}` |
+| `request_id` | `1 to 96 ASCII letters, digits, underscores or hyphens` |
+| `label` | `at most 200 bytes` |
+| `workspace` | `a workspace id is 16 hexadecimal characters` |
+| `entry`, `entries[N].on` | `an entry id of workspace '{workspace}' is that id, a hyphen and a number` |
+| `name` | `1 to 200 bytes` |
+| `purpose` | `at most 2000 bytes` |
+| `excerpt`, `note`, `text` | `at most 12000 bytes` |
+| `text` | `a note holds some text` |
+| `operation` (`rename`) | `rename changes a name, a purpose or both, and this call names neither` |
+| `operation` (`change`) | `change names no field` |
+| `excerpt`, `note`, `seen`, `text` (`change`) | `a {kind} holds no {field}` |
+| `entries` | `1 to 100 entries in one call, got {n}` |
+| `entries[N].target` | `'{target}' is not collection/key` |
+| `entries[N].target` | `collection '{collection}' holds HADES's own records and no entry points into it` |
+| `entries[N].target` | `the document key ".." was refused because it is a relative path segment`. Other endings: `it holds '?'`, `it holds '#'`, `it holds a backslash` |
+| `entries[N].target` | `no row '{target}' in database '{database}'` |
+| `entries[N].on` | `no live entry '{id}' in workspace '{workspace}'` |
+| `limit` | The whole message is `limit must be 1..=500, got {limit}` |
+
+`NOT_FOUND`:
+
+- `document not found: hades_ws_workspaces/{id}`
+- `document not found: hades_ws_entries/{id}`
+
+`CONFLICT`:
+
+- `request_id '{id}' was used by this credential with a different payload`
+- `workspace '{id}' is discarded and takes no write until it is restored`
+- `workspace '{id}' is not discarded, and delete erases only a discarded workspace`
+- `entry '{id}' was removed`
+- `entry '{id}' is at revision {held}, not {revision}`
+- `workspace '{id}' holds {live} live entries and one workspace holds at most 5000. This call adds {n}`
+- `workspace '{id}' holds {entries} entries, removed ones included, and {events} events. A delete erases them in one transaction, and one transaction holds at most 33554432 bytes of changes. This delete passed that size, was refused, and erased nothing`
+- `collection '{name}' is not a document collection, and the workspace store writes only document collections`
+
+### What later steps build on
+
+- A stored pointer always passes `key_segment`, and its collection passes `collection_segment`: both are asked when it is written, and no operation changes a pointer.
+- When a pointer is written, its row existed and its collection's name starts with neither `_` nor `hades_`. Nothing checks it again, so the row can be gone later.
+- An event's key is the hash of the credential's name and the request id, so in one database a request id names at most one event for a credential.
+- `create` makes the four collections. This build writes three of them. It makes `hades_ws_proposals` and never writes a row to it.
+- An agent's calls log in to ArangoDB as its user's account. The tier check and the check on what an agent's credential writes are the only wall between an agent and its user's graph.
+- `delete` runs as one transaction with a limit of 33554432 bytes of changes, so a workspace that passes it cannot be deleted.
+
+---
+
 ## Commands — Home map
 
 The home map (g13 step 1) holds one row for each folder and each file of one
 user's home folder, in that user's own database. A row says where something is
-and what it looks like from outside. It holds no file content. The collections
-come from `config/schemas/home.yaml`, applied on the backend host. In a database
-without them, both commands fail with `NOT_FOUND` and a message that starts with
+and what it looks like from outside. It holds no file content. Choices on the rows
+say which files are read, and the endpoint keeps copies of chosen files on its own
+disk, outside the database (g13 step 2). The collections come from
+`config/schemas/home.yaml`, applied on the backend host. In a database without
+them, the commands fail with `NOT_FOUND` and a message that starts with
 `this database holds no home map collections`.
 
 **Who reaches a map.** Only a network client with its own database account, and
-only in that account's one database. The access tier is checked first, so a
-connection without provisioning gets the tier refusal for `home.apply`. The
-other refusals are `ACCESS_DENIED` too, and none of them reads the database:
+an agent of one, and only in that account's one database. An agent reads the map and
+the choices on it with `home.list`. It is refused `home.apply`, `home.choose`,
+`home.put`, `home.ingest` and `home.forget` by its tier, and by the rule that its
+credential writes only workspaces: the map is written, files are chosen, sent and
+read, and readings are forgotten, with the person's credential. The access tier is
+checked first, so a connection without provisioning gets the tier refusal for these
+five, for a dry run too. The other refusals are `ACCESS_DENIED` too. None of them
+reads the database or touches the disk:
 
-| The connection | `home.list` | `home.apply` |
+| The connection | `home.list` | `home.apply`, `home.choose`, `home.put`, `home.ingest`, `home.forget` |
 |----------------|-------------|--------------|
 | No database account of its own, the local socket included | `the home map is held only for a client with its own database account, and this connection has none` | the same text |
-| An account that holds no database | `this client holds no database, so it holds no home map` | `this client holds no database, so no provisioning write can land; '{name}' was refused` |
-| An account, and the call runs against another database | `the home map of this client is in its own database '{own}', and '{name}' is not it` | `provisioning writes land only in this client's own database '{own}'; '{name}' is not it` |
+| An account that holds no database | `this client holds no database, so 'home.list' cannot run in '{name}'` | the same text, with `'home.apply'` |
+| An account, and the call runs against another database | `'home.list' runs only in this client's own database '{own}'; '{name}' is not it` | the same text, with `'home.apply'` |
 
 The MCP endpoint finds the database of an account client before this check, and
 refuses the last two cases there in its own words, which
 [mcp-deployment.md](mcp-deployment.md) gives.
 
-On a guided-reading endpoint `home.apply` is refused with `guided reading permits
+On a guided-reading endpoint those five are refused with `guided reading permits
 proposals, not direct graph or ingestion writes`.
 
 A field in `params` that is not listed below, or a value of another type, fails
-the parse of the request, with the code `UNKNOWN_COMMAND`. The ops of a batch are
-read later and have refusals of their own.
+the parse of the request, with the code `UNKNOWN_COMMAND`. For `home.put` the
+message is one fixed text, because what was sent can be the content of a file. The
+ops of a batch are read later and have refusals of their own.
 
 ### `home.list` (Agent)
 
@@ -756,13 +1075,15 @@ One page of the stored map. It takes no lock and writes nothing.
 | `from`       | `string` | null    | A time or the start of one, included. It bounds the date that `date_field` names |
 | `to`         | `string` | null    | A time or the start of one, not included. It bounds the date that `date_field` names |
 | `paths`      | `bool`   | true    | `false` leaves `path` out of every row and saves the queries that make it |
+| `chosen`     | `bool`   | false   | `true` gives only the present files that a choice covers, each with `upload` (g13 step 2) |
 | `limit`      | `u32`    | 1000    | Rows in a page, 1 to 2,000 |
 | `cursor`     | `string` | null    | The `next` of the page before |
 
 A call with neither `folder` nor `path` pages the whole map, with or without
 `below`. The home folder's own row is in no page. Rows that are gone are listed
 too, with `present` false. A `path` leads only through present rows. A `path`
-that names a file gives that one row, whatever the filters say.
+that names a file gives that one row, whatever the filters say. Only `chosen`
+still counts there: a file that no choice covers gives an empty page.
 
 ```jsonc
 {
@@ -792,20 +1113,25 @@ that names a file gives that one row, whatever the filters say.
 ```
 
 - `revision` and the rows of a page are read in one query, so they belong
-  together. `path` is made by later queries and is not stored: a folder moved
-  in between shows its new path beside the older revision. A row whose path
+  together. `path` is made by later queries and is not stored. All queries of
+  one call read the same revision: when a batch comes in between, the page is
+  read again, and after three tries the call gets `CONFLICT`, "the map changed
+  each time this page was read". The same call can succeed later. A row whose path
   would pass 4,096 bytes, or whose chain of folders does not end at the home
   folder, has no `path`: one is stated only when it was followed all the way to
   the home folder.
-- A path, and a page of one folder, follow the `parent` of the rows. A page with
-  `below`, and the check of `home.apply` that no folder moves into itself, follow
-  the edges of `home_contains_edges`. `home.apply` writes both in one
-  transaction. Where they differ, after a write from elsewhere, `parent` is the
-  one that says where a row is.
+- A path, a page of one folder, and the check of `home.apply` that every parent
+  reaches the home folder and that no folder moves into itself, follow the
+  `parent` of the rows. A page with `below` follows the edges of
+  `home_contains_edges`. `home.apply` writes both in one transaction. Where they
+  differ, after a write from elsewhere, `parent` is the one that says where a row
+  is.
 - A page with `below` walks everything below the folder, under a server memory
   limit of 256 MiB. Two such walks run at once in the daemon, for all clients
   together, and a third call is refused at once with `CONFLICT`. A walk over the
-  memory limit fails with `QUERY_FAILED`. A page whose reading fails part way is
+  memory limit fails with `QUERY_FAILED`. Measured in CI on ArangoDB 3.12, a walk
+  over 100,000 rows passed under a limit of 32 MiB and was refused under 16 MiB.
+  A home of a million rows was not measured. A page whose reading fails part way is
   an error too, and gives no rows. `below` on the home folder is no walk: it
   pages the whole map.
 - `rows` holds folders first and then files, each in the order of their keys. A
@@ -814,7 +1140,23 @@ that names a file gives that one row, whatever the filters say.
 - `next` is null on the last page. A page also ends before its rows pass 1 MiB,
   so it can hold fewer rows than `limit` while `next` is set. The first row is
   always in the page.
-- `limits` are the most ops of one `home.apply` batch and the largest `limit`.
+- `limits` are the most ops of one `home.apply` batch and the largest `limit`. For a
+  client whose chosen files are kept, `max_file` is the largest file in bytes that
+  `home.put` takes.
+- With `chosen: true` each row also has `upload`, which says what `home.put` would
+  do with the file:
+
+  | `upload`    | Meaning |
+  |-------------|---------|
+  | `kept`      | A copy is held of the size and the `mtime` that the map shows |
+  | `wanted`    | No copy of what the map shows is held |
+  | `not_taken` | The file is chosen and never uploaded. `why` holds the reason |
+
+  `why` is on no other row. It is `link` for a link, `media` for sound and video,
+  and `unrouted` for a file that no ingest pipeline claims. In a repository, a file
+  of up to 1 MiB is taken although no pipeline claims it.
+- The choices are applied after a page is read. So a page with `chosen` can hold
+  few rows or none while `next` is set.
 
 Before the first batch, a call with neither `folder` nor `path`, and one with
 `folder: "root"` or `path: ""`, gives an empty page at revision 0.
@@ -829,8 +1171,15 @@ Before the first batch, a call with neither `folder` nor `path`, and one with
 | A `folder` that names no folder | `NOT_FOUND` | `node not found: home_folders/{folder}` |
 | A `path` that names no present row | `NOT_FOUND` | `node not found: home map row at path '{path}'` |
 | A `path` of more than 4,096 bytes | `INVALID_PARAMS` | `invalid parameter 'path': a path holds at most 4096 bytes` |
+| A `folder` of more than 32 bytes | `INVALID_PARAMS` | `invalid parameter 'folder': the key of a folder holds at most 32 bytes` |
+| A `name` of more than 255 bytes | `INVALID_PARAMS` | `invalid parameter 'name': a name holds at most 255 bytes` |
+| An `ext` of more than 379 bytes, the longest one a name can give in lower case | `INVALID_PARAMS` | `invalid parameter 'ext': an extension holds at most 379 bytes` |
+| `from` or `to` of more than 30 bytes | `INVALID_PARAMS` | `invalid parameter '{name}': a time holds at most 30 bytes` |
 | A page with `below` while two walks run | `CONFLICT` | `two walks below a folder are running, and no more than two run at once` |
-| The map changed under each of three readings of the paths | `CONFLICT` | `the map changed each time the paths of this page were read` |
+| The map changed under each of three readings of the page, its paths included | `CONFLICT` | `the map changed each time this page was read` |
+| `chosen` with `kind: "folder"` | `INVALID_PARAMS` | `invalid parameter 'chosen': chosen is about files` |
+| `chosen`, and the map changed under each of three readings of the page, the folders above the files included | `CONFLICT` | `the map changed each time this page was read` |
+| `chosen`, and a stored choice breaks the rules of `home.choose` | `SERVICE_ERROR` | `service error: home_choices holds a row that home_choose does not write: {key}` |
 
 ### `home.apply` (Provisioning)
 
@@ -850,8 +1199,8 @@ A `caller` in `params` is a field that is not listed, so it is refused.
 | `add`    | `key`, `parent`, `name`, `node` | Makes a row in the folder `parent`. A key that is already in the map at that place with that kind changes nothing, also when its row is gone: the row stays gone |
 | `move`   | `key`, `parent`, `name` | Gives a present row another folder, another name or both. The key stays, and what is below a folder moves with it. The place it already has changes nothing |
 | `change` | `key`, `node` | Replaces what was seen of a present row. The values it already has change nothing |
-| `gone`   | `key` | Takes a row off the map or marks it gone, as below. An unknown key, and a row that is gone already, change nothing |
-| `back`   | `key`, `node` | Returns a gone row to its last place. A present row changes nothing |
+| `gone`   | `key`, `reason` | Takes a row off the map or marks it gone, as below. An unknown key, and a row that is gone already, change nothing. `reason` can be left out. It is `private` or `closed` when the user's own settings take the row off, and then the row and all that was read from it go |
+| `back`   | `key`, `node`, `parent`, `name` | Returns a gone row to the place that `parent` and `name` give. Both can be left out, and then it returns to its last place. The key stays, and with it what was read from the file. A present row at that place changes nothing |
 
 `key` is 32 characters of `0-9` and `a-f`, chosen by the client. `parent` is a
 folder's key, or `root` for the home folder.
@@ -885,6 +1234,49 @@ What follows from an op:
 - `gone` removes the row of a `mapped` file, and of a folder that no row names
   as its parent. Another row is kept with `present` false and `gone_at`, and its
   place is free for another row.
+- A `gone` op also removes the kept copy of its file, after the batch is stored,
+  unless the row is kept and a choice still covers it (g13 step 2). When not all
+  could be removed in time, the batch stands and the reply also has `"copies_left":
+  true`. The daemon then tries again in the background, up to five times within
+  about seven hours, and after its next start.
+- A `gone` op with a `reason` removes the row in every state, also one that was gone
+  already, so its name is in the database no more. A folder must hold no rows at all
+  then, so what is below it goes first, the rows that are gone too. After the batch is
+  stored, the copy of the file goes whatever the choices say, and so does what was read
+  from it: the document or code row with its chunks, vectors, pictures, symbols and
+  code relations, and the edge that led to it (g13 step 3). An op without a reason
+  keeps what was read. The daemon cannot tell a deleted file from one that was made
+  private, so the caller says it.
+- A link that a person or an agent made to such a reading does not hold it back. The
+  link stays with its other end, its note and its time, and is counted. A key of a code
+  row or a symbol holds readable parts of the file's path, so that end gets a new key,
+  `removed_` with 32 random hex characters, which leads to nothing. Several links to one
+  row keep one common end. The same is done in workspaces, their proposals and their
+  history, and in saved guided readings. A link whose own key was made from that end, as
+  `hades link` makes it, gets a new key too. An event that was changed for it has
+  `names_removed: true`, and the hashes of its log are made again from there, so a hash
+  noted before then no longer matches. What somebody wrote in free text, for example in
+  a note, can still name the file: the daemon cannot know that.
+
+A batch with a reason has `withheld` in its reply:
+
+```json
+{"revision": 5, "applied": {"gone": 3}, "unchanged": 0, "withheld": {"rows": 4, "readings": 2, "links_cut": 1}}
+```
+
+`rows` counts all rows that went for a reason. `applied.gone` counts of them those
+that were on the map until now. `readings` counts the files whose reading is out, and
+`links_cut` the links that ended there. When not everything could be removed in time,
+or a read of the user's files runs, the batch stands and the reply also has
+`"readings_left": true`. The rest has its mark in the database. It is removed at the
+end of that read, at the start of the next one, and by the tries for `copies_left`.
+The text of all files goes first, and then the names. When a name could not be taken
+out of a row that somebody wrote, the reply has `"names_left": true`, and it is tried
+again in the same way. One history of a workspace or a saved reading is rewritten in one
+transaction of at most 32 MiB of changes and 60 seconds. A longer one is left as it was,
+keeps the name, and is reported so each time.
+Those tries also remove what a cut off first read had stored of a file that is gone
+since, once no read runs.
 
 ```json
 {"revision": 4, "applied": {"add": 1, "move": 1, "change": 1, "gone": 1, "back": 1}, "unchanged": 0}
@@ -896,14 +1288,33 @@ was applied, also when the ops cancel out. The first batch on a database makes
 the home folder's row, so it gives revision 1 even with no ops. A later batch in
 which every op was unchanged leaves the revision as it is.
 
+An op that gives a row a place needs a parent that reaches the home folder within
+4,096 folders, the parent itself counted. This is checked with the ops before it
+applied. A chain that is longer, that is broken, or that runs in a ring is
+refused, so no batch can hide a ring behind a long chain. A path of 4,096 bytes
+holds at most 2,047 folders. A move of a folder under a deep parent can leave rows
+deeper than 4,096 folders, and then `home.list` gives such a row no `path`, and
+nothing can be added, moved or returned below folder 4,096 of that chain.
+
+A batch that adds, moves or returns a row passes at most 524,288 folders on the
+ways up from the folders it names, as the subject of an op or as a parent, and
+from those that a `back` returns to. A folder that the batch names is not counted,
+and one that several ways share counts about once. A full batch on folders up to
+131 deep is always inside that, and so is any batch on a map of up to 460,000
+folders.
+
 A refused batch has written nothing. Its message ends with `Nothing was applied`.
-The revision is compared before the rules of the single ops are checked:
+A text that is longer than its rule allows is refused before the database is
+read. The revision is compared before the other rules of the single ops are
+checked:
 
 | Refused | Code | Message |
 |---------|------|---------|
 | The map is at another revision | `CONFLICT` | `the map is at revision {held} and this batch was made against revision {revision}. Nothing was applied` |
+| Two other batches are being applied | `CONFLICT` | `at most 2 batches are applied at once, and no turn came free within 5 seconds. Nothing was applied` |
 | Too many ops | `INVALID_PARAMS` | `invalid parameter 'ops': a batch holds at most 2000 ops and this one holds {count}. Nothing was applied` |
 | An op of another shape, for example with a field that is not listed | `INVALID_PARAMS` | `invalid parameter 'ops': op {i}: {what is wrong}. Nothing was applied` |
+| Too many folders on the ways up | `INVALID_PARAMS` | `invalid parameter 'ops': the ways from the parents of this batch to the home folder pass more than 524288 folders. Nothing was applied` |
 | An op that breaks a rule of the map | `INVALID_PARAMS` | `invalid parameter 'ops': op {i} ({op}): {reason}. Nothing was applied` |
 
 `{i}` counts from 0 and names the first op that was refused. The reasons are:
@@ -911,18 +1322,42 @@ The revision is compared before the rules of the single ops are checked:
 | Ops | `{reason}` |
 |-----|------------|
 | all | `the key is not 32 lowercase hex characters` |
-| `add`, `move` | `a name is 1 to 255 bytes, is not '.' or '..', and holds no slash and no null byte` |
+| `add`, `move`, `back` | `a name is 1 to 255 bytes, is not '.' or '..', and holds no slash and no null byte` |
 | `add`, `change`, `back` | `dev and ino are 1 to 20 digits` |
 | `add`, `change`, `back` | `a time has the shape 2026-12-24T10:11:12.123456789Z` |
 | `add`, `change`, `back` | `closed is one of hidden, skip_dir, ignored, other_filesystem, unreadable, settings` |
 | `add` | `key {key} is already in the map at another place`, also for a key held there as the other kind |
+| `add`, `move`, `back` | `the key of a parent holds at most 32 bytes` |
 | `add`, `move`, `back` | `parent {parent} is not an open folder in the map` |
+| `add`, `move`, `back` | `parent {parent} does not reach the home folder within 4096 folders` |
 | `add`, `move`, `back` | `'{name}' is already in folder {parent} as {other}` |
 | `move`, `change`, `back` | `key {key} is not in the map` |
+| `back` | `a back holds both parent and name, or neither` |
+| `back` | `key {key} is present at another place` |
 | `move`, `change` | `key {key} is gone from the home folder` |
 | `move` | `a folder cannot move into itself` |
 | `change`, `back` | `key {key} is a folder` or `key {key} is a file`, when `node` is the other kind |
 | `gone`, and `change` that closes a folder | `folder {key} still holds present rows` |
+| `gone` with a `reason` | `folder {key} still holds rows` |
+
+At most two batches are applied at once in the daemon, for all clients and all
+databases together. A call takes its turn once it has the locks of its database,
+so calls on one database use one turn between them. A third call, on another
+database, waits up to 5 seconds for a turn and is refused with `CONFLICT` when
+none comes free. It holds the locks of its own database while it waits. Another
+`home.apply` call on that database waits for them meanwhile, and gets
+`QUERY_FAILED` when it cannot get them within 5 seconds. `home.list` takes no
+locks and is not held up. The number of the ops and the shape of each are checked
+before any wait.
+
+A call holds at most 128 MiB of the daemon's memory for its batch while it has its
+turn, beside its request, so the two calls with a turn hold at most 256 MiB for
+their batches. Both numbers hold for a map whose rows are as `home.apply` stores
+them, and not for a document of another shape that an admin stored by hand. Every
+other call holds its request while it waits, and a request is at most 16 MiB as
+sent and takes more than that once it is read. A query that is still running when
+a batch reaches its time limit can hold up to 40 MiB more, for about 30 seconds at
+most.
 
 Of two batches made against one revision, only the first is applied. The second
 waits for the locks and then gets `CONFLICT`. A call that cannot get the locks
@@ -934,6 +1369,283 @@ holds `transaction commit outcome uncertain`. The other is `INTERNAL` with
 `request timed out`, when the commit was already sent. The `revision` of a
 `home.list` page shows whether the map moved on.
 
+### `home.choose` (Provisioning)
+
+Set and remove the choices of what is read, all of them or none, and list the
+choices held (g13 step 2). A call with neither `set` nor `remove` changes nothing.
+
+| Param    | Type    | Default | Description |
+|----------|---------|---------|-------------|
+| `set`    | `array` | `[]`    | Choices to store: `{"node", "rule", "patterns"}`. A choice replaces the one of the same node and rule |
+| `remove` | `array` | `[]`    | Choices to remove: `{"node", "rule"}`. Without `rule`, both choices of the node. One that is not held changes nothing |
+
+`node` is the key of a folder or a file, or `root` for the home folder. `rule` is
+`include` or `exclude`. `patterns` may be left out, and only a choice on a folder
+holds any. One call holds at most 100 entries in both lists together, and what it
+removes goes before what it sets. The name of the client is taken from the
+connection and stored as `set_by`.
+
+**Which files are chosen.** The nearest place at or above a file that has something
+to say about its name decides:
+
+- An `exclude` that applies there takes the file out, also when an `include` stands
+  at the same place.
+- Otherwise an `include` there decides alone: the file is chosen when it applies,
+  and not chosen when it does not.
+- An `exclude` that does not apply says nothing, and the next place above is asked.
+- A file for which no place decides is not chosen.
+
+A choice without patterns applies to every name. One with patterns applies to a name
+that matches one of them: `*` is any run of characters, `?` is one character, and
+letter case is ignored.
+
+```json
+{
+  "choices": [
+    {
+      "node": "3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+      "rule": "include",
+      "patterns": ["*.pdf", "*.md"],
+      "kind": "folder",
+      "path": "café projects",
+      "present": true,
+      "set_at": "2026-12-24T10:11:12.123456789Z"
+    }
+  ],
+  "more": false
+}
+```
+
+`choices` is in the order of `node` and then `rule`. An entry has no `path` where
+`home.list` would give the row none. `more` is true when the list was cut because it
+passes 1 MiB. A choice whose row has left the map covers nothing. It is not listed,
+and the next call that changes something drops it.
+
+This command removes no kept copy. The copy of a file that is no longer chosen is
+removed later: by a sweep of `home.put`, by a `gone` op of `home.apply`, by the next
+`home.ingest`, or by the comparison that the daemon makes after each start. So is the
+copy of a chosen file that is no longer taken, for example because it was renamed to
+another extension. An unfinished upload of the same file goes with it, and goes as
+well when there is no finished copy yet.
+
+A refusal has the code `INVALID_PARAMS` and the message `invalid parameter '{list}':
+{reason}. Nothing was changed`, where `{list}` is `set` or `remove`:
+
+| `{list}` | `{reason}` |
+|----------|------------|
+| `set`, for both lists | `one call holds at most 100 choices and this one holds {count}` |
+| both  | `a node is a row key of the home map, or root` |
+| `set` | `one choice holds at most 16 patterns` |
+| `set` | `a pattern is 1 to 64 bytes and holds no slash and no control character` |
+| `set` | `node {node} is set twice with one rule` |
+| `set` | `node {node} is not a present row of the home map` |
+| `set` | `a choice on a file holds no patterns` |
+| `set` | `folder {node} is closed, and the map holds nothing inside it` |
+| `set` | `one map holds at most 500 choices and this one would hold {held}` |
+
+A stored choice that breaks these rules gives `SERVICE_ERROR`, as for `home.list`
+with `chosen`. The list is read after the change is stored. When only that fails, the
+message starts with `the choices were changed as asked, and only the list of them
+could not be read`. The locks, and the two failures that leave the outcome unknown,
+are as for `home.apply`.
+
+### `home.put` (Provisioning)
+
+Take one part of a chosen file, or say whether its copy is held (g13 step 2). The
+params have no field for a path or a folder. The folder of the copies comes from the
+connection, and a file is named by the key of its row.
+
+| Param    | Type     | Default  | Description |
+|----------|----------|----------|-------------|
+| `key`    | `string` | required | The key of the file's row |
+| `sha256` | `string` | required | The SHA-256 of the whole file, 64 lowercase hex characters |
+| `size`   | `u64`    | required | The size of the whole file, as the map holds it |
+| `mtime`  | `string` | required | The time of the file, as the map holds it |
+| `offset` | `u64`    | 0        | Where `data` starts in the file. Only together with `data` |
+| `data`   | `string` | null     | One part of the file in base64 with padding, 1 byte to 8 MiB before encoding |
+
+**Without `data`** the call asks for the copy. It is held when the bytes under that
+key have that size and hash. When they do not, and another copy of the same user has
+them, they are copied from it and nothing has to be sent. An empty file is written by
+this call.
+
+**With `data`** the parts are sent in order, each at the `offset` where the one
+before ended. A part at 0 starts the upload over. With the last part the endpoint
+hashes the whole file, and puts it in place of the copy held before only when the hash
+is the one named. Until then that copy stays.
+
+```json
+{"key": "5c0e7a21d9f64b8a93c1e4d6a8b02f75", "held": true, "received": 5, "part_bytes": 8388608}
+```
+
+- `held` says whether the whole copy is in place.
+- `received` is how many bytes of the file have arrived: `size` when it is held, and
+  0 after a call without `data` when it is not.
+- `part_bytes` is the largest part, before encoding.
+
+One copy is held for each file. The row then has `content_hash`, `hashed_size`,
+`hashed_mtime` and `kept_at`. Its `state` does not change, because nothing was read.
+`kept_at` says that the copy was put in place, and not that it was looked at since.
+After each start the daemon compares the rows with the folder. It takes `kept_at` off a
+row whose copy is not there with its size, and the file is `wanted` again.
+
+When the first part finds no room, copies that no choice covers are removed for up to
+10 seconds, with unfinished uploads older than one hour, and the part is tried once
+more.
+
+A value of the right type and the wrong shape gives `INVALID_PARAMS`, and the message
+does not repeat it. A file that is not taken gives `UPLOAD_REFUSED`. The message
+starts with one of these reasons, then `: `. None of them names the folder on the
+backend:
+
+| Reason          | Meaning |
+|-----------------|---------|
+| `off`           | This endpoint keeps no copies |
+| `not_mapped`    | No file with this key is in the map |
+| `gone`          | The file is gone from the home folder, as the map has it |
+| `not_chosen`    | No choice covers the file |
+| `not_taken`     | The file is chosen and never uploaded. The message ends with `(link)`, `(media)` or `(unrouted)`, as `why` in `home.list` |
+| `too_large`     | `size` is over the endpoint's limit for one file |
+| `changed`       | The map holds another size or time for the file, or its row changed while the file was sent |
+| `out_of_order`  | The part does not start where the upload ends. The message says how many bytes are there |
+| `hash_mismatch` | The bytes received do not hash to `sha256`. They are not taken as the copy |
+| `quota`         | The user's copies are at the most bytes or the most files held for one user |
+| `no_space`      | The disk is at the reserve that the endpoint keeps free |
+| `busy`          | Another upload of the same user was still being written after 10 seconds, or two calls of that user waited already |
+| `unavailable`   | The user's folder on the backend is not usable. The daemon's log has the cause |
+
+Whether the file is chosen is checked before the disk is touched, and again when the
+call has the folder to itself. A call refused by the first check makes no folder and
+writes nothing.
+
+A call can also fail with `CONFLICT`, when the map changed under each of three readings
+of the folders above the file, and with `SERVICE_ERROR`, when a stored choice breaks
+the rules of `home.choose`.
+
+### `home.ingest` (Provisioning)
+
+Start a read of the chosen files whose copies are held, or count them (g13 step 3).
+The text of the documents and of the code goes into this client's own database,
+under keys of the home map. So a file that is moved or renamed keeps its reading.
+
+| Param        | Type       | Default | Description |
+|--------------|------------|---------|-------------|
+| `dry_run`    | `bool`     | false   | Count, and start and change nothing |
+| `older_than` | `string`   | null    | A time. A reading that was made before it is made again |
+| `files`      | `string[]` | null    | 1 to 20 row keys of `home_files`, each once. The job reads these and no other file |
+
+The reply is that of `ingest.start`, with `job_id`, `status` and `database`, and
+`ingest.status` reports the job. A dry run answers `{dry_run, database, counts}`.
+`counts` holds `chosen`, `current`, `documents`, `code_files` and `code_roots` (what
+waits), `needs_bytes`, `not_taken`, `cannot_read`, `left`, `unrouted` by extension, and
+`complete`, which is false when the time ran out before the whole map was looked at.
+One job reads at most 20,000 files.
+
+With `files` the reply also has `not_read`, a list of `{key, reason}`. When no file is
+left to read, no job starts: `job_id` is `null` and `status` is `nothing_to_read`. The
+reasons:
+
+| `reason`      | Meaning |
+|---------------|---------|
+| `not_mapped`  | no file with this key is in the map. A key of another user's map gives the same answer |
+| `gone`        | the file is gone from the home folder |
+| `not_chosen`  | no choice covers it |
+| `not_taken`   | it is chosen, and no upload takes it, for example a link or a file that is too large |
+| `unrouted`    | nothing here reads such a file |
+| `needs_bytes` | the backend holds no copy of the file as the map has it. An upload brings it |
+| `current`     | it is read already |
+
+A file that could not be read is tried again when its bytes change, when `files` names
+it, or when `older_than` is later than the failure. Until then it counts under
+`cannot_read` and not under what waits, so it holds up neither its project nor another
+file, and each read names it under `failed`. When the cause was a service or a database
+that was away, or the time ran out, nothing is noted and the next read tries again. When
+the cause is in doubt, it is tried again after a day.
+
+The `reason` `stopped` means that the reading process itself ended while it was at this
+file, for example for lack of memory. When it ended while it made the links between the
+files of a project, all waiting files of that project have this reason, and the project
+is tried again after a day. When a read was stopped from outside twice at one file, that
+file is tried again after a day too. When it was at several files at once, the next read
+takes each of them alone, and only the one that ends it again is named.
+
+The job row of a read holds no text of its process, because such a text can name a file.
+`detail` has the exit status and fixed sentences. The daemon's log has the job, the exit
+code and the signal, and no more.
+
+A read without `files` first removes the copies of files that are no longer chosen.
+What was read from them stays.
+
+`READ_REFUSED` has these reasons:
+
+| Reason        | Meaning |
+|---------------|---------|
+| `off`         | the endpoint keeps no copies of chosen files |
+| `model_bound` | the database is bound to a model profile and holds no home map |
+| `busy`        | a read of this user's files is running, or the backend runs as many jobs as it takes |
+| `unavailable` | this user's folder on the backend is not usable |
+
+When a read is cut off, or a file changes meanwhile:
+
+| What happens | What is left | What the next read does |
+| --- | --- | --- |
+| The job dies by itself at one file, for example for lack of memory | The old reading, and a mark at the file | Names the file with the reason `stopped`, and reads the others |
+| The job is stopped during a document | The old reading, or the new one without its hash. The store is one transaction | Reads it, or records it by its hash with nothing embedded |
+| The job is stopped during a code project | Whole files. No file of it is marked as read | Runs the project again. Unchanged files are skipped by hash |
+| The daemon dies | The job runs on under its lock, or dies with it. Its row says `running` | Closes the row and removes the job's names for the copies |
+| A new upload during the read | The job goes on with the old bytes, and the state is `drifted` | Reads the new bytes |
+| The file is edited at home and not mapped yet | `current`, for the bytes that the map knows | The next map run makes it `drifted` |
+| The file leaves the map during the read | No reading, and a failed file `left_map` | Nothing |
+| The choice is taken back during the read | The reading, and the copy until the next read | Removes the copy. The reading stays |
+
+### `home.forget` (Provisioning)
+
+Remove what was read from files that are gone from the home folder, or that no choice
+covers (g13 step 3). Nothing else does: a file that is deleted, or moved to where the
+map does not look, keeps its text in the graph until this call. A chosen file is never
+touched, and no param names a file.
+
+| Param        | Type     | Default | Description |
+|--------------|----------|---------|-------------|
+| `dry_run`    | `bool`   | false   | List the readings, and remove nothing |
+| `with_links` | `bool`   | false   | Also remove a reading that authored links end at |
+| `gone_only`  | `bool`   | false   | Only files that are gone, and not those that are only not chosen |
+| `cursor`     | `string` | null    | The `next` of the call before |
+
+```json
+{
+  "dry_run": true,
+  "removed": 0,
+  "kept_for_links": 1,
+  "next": null,
+  "readings": [
+    {
+      "file": "e91b4d7a06c352f8b4a9d1c70e8f2a36",
+      "reading": "documents/e91b4d7a06c352f8b4a9d1c70e8f2a36",
+      "name": "a.pdf",
+      "why": "gone",
+      "links": {"notes_edges": 2},
+      "done": false
+    }
+  ]
+}
+```
+
+`why` is `gone` or `not_chosen`. `links` counts the links that somebody made to the
+reading or to a part of it, by collection. Without `with_links` such a reading stays.
+The links themselves are never removed. Once their reading is gone they lead to
+nothing, and that end loses the name of the file, as for a `gone` op with a reason. When
+that could not be done everywhere, the reply has `"names_left": true`, and the file is
+listed again by the next call. One call handles at most 50 readings and starts none after 30 seconds. `next` is
+set while more may follow, also after fewer than 50.
+
+With its reading, a gone file leaves the map, and so does each gone folder that then
+holds nothing. That raises the map's `revision`. A present file stays with the state
+`mapped`. The call holds the lock of a read, so it is refused with `READ_REFUSED` and
+`busy` while one runs. Its other reasons are `off` and `unavailable`. The choices are
+looked at again right before each file. A choice that comes in the moment after that is
+too late for the reading, and the next read makes it again.
+
 ### What the map stores
 
 | Collection            | One row for |
@@ -941,6 +1653,8 @@ holds `transaction commit outcome uncertain`. The other is `INTERNAL` with
 | `home_folders`        | each folder, and the home folder itself under the key `root` |
 | `home_files`          | each file, links included |
 | `home_contains_edges` | each folder or file, under the same key: the edge from its folder to it |
+| `home_reading_edges`  | each file that was read, under the key of its row: the edge from it to its row in `documents` or `codebase_files`, with `hash`, `read_at` and `job`, and `failed`, `trying` or `lost` after a read that did not go well |
+| `home_choices`        | each choice, under the key `<node>-<rule>`, with `node`, `rule`, `patterns`, `set_at` and `set_by` |
 
 The fields of a folder or file row:
 
@@ -959,6 +1673,8 @@ The fields of a folder or file row:
 | `ext`        | files | the extension of the name in lower case without its dot, `""` when there is none |
 | `route`      | files | the ingest pipeline its name selects: `code`, `document` or `unrouted` |
 | `state`      | files | `mapped`, `current`, `drifted` or `gone` |
+| `content_hash`, `hashed_size`, `hashed_mtime` | files that were uploaded | the `sha256`, `size` and `mtime` of the last `home.put` that answered `held: true`. They stay when the copy is removed |
+| `kept_at`    | files with a kept copy | the time of that answer. It is taken off before the copy is replaced or removed |
 | `revision`, `applied_at`, `applied_by` | `root` | the map revision, and the time and client of the last batch that raised it |
 
 A field that these commands do not know, such as one that a reading of the file
@@ -1041,7 +1757,8 @@ Find k-nearest structural neighbors of a node.
 ## Commands — Task Management
 
 All task commands are **Agent** tier. They operate on the Persephone
-kanban system in the configured database.
+kanban system in the configured database. An agent entry's credential is refused
+the ten that write, listed under [Who holds which tier](#who-holds-which-tier).
 
 ### `task.list` (Agent)
 
@@ -1219,7 +1936,8 @@ Agent callers that previously scanned files must use stored graph reports.
 
 ### `link_code_smell` (Agent)
 
-Link a code smell to a source node.
+Link a code smell to a source node. An agent entry's credential is refused this
+command ([Who holds which tier](#who-holds-which-tier)).
 
 | Param         | Type       | Default  | Description            |
 |---------------|------------|----------|------------------------|
@@ -1261,7 +1979,8 @@ request-response socket model.
 | `db create-database`       | Infrastructure DDL (rare)            |
 | `db setup`                 | Managed-database setup ledger (#225) |
 | `db databases`             | Multi-database query (rare)          |
-| `db index-status`          | Index diagnostics (rare)             |
+| `db index-status`          | Vector index per collection, and what `db create-index` would do next (rare) |
+| `db index-verify`          | Compares the vector index of one collection with the scan (`embeddings` unless `-c` or `HADES_DEFAULT_COLLECTION` names another); one full scan per probe |
 | `db search`                | Use `db.query` via daemon instead    |
 | `embed service start/stop` | Service lifecycle management         |
 | `embed gpu status/list`    | Hardware query                       |
@@ -1375,6 +2094,34 @@ Every failure still emits a WARN, which a direct CLI caller can capture from
 stderr. Daemon jobs capture only a bounded stderr tail, and successful job
 records do not store that tail. The bounded-summary contract does not promise
 a complete diagnostic archive for daemon/MCP jobs.
+
+### The vector index step of a tree ingest (s32)
+
+The last step of `hades ingest <directory>`, and so of an `ingest.start` job over a
+directory, applies the vector index rule to each vector collection. The envelope
+carries the reports as `data.vector_index`: an array with one report per vector
+collection, in the shape and with the outcomes of [`db.create_index`](#dbcreate_index-admin).
+It is there also when nothing was built. An ingest of named files and
+`hades codebase ingest` have no such step.
+
+- `force` is never set in this step, also when the ingest itself ran with `force`.
+- The step changes neither `success`, `outcome` nor the exit code. A failed build is
+  an entry with `outcome: "failed"`.
+- `data.duration_ms` includes it, and each report has its own `duration_ms`. In the
+  worst case it adds about 330 seconds for each vector collection.
+- It runs on every path that prints the envelope, so also after a phase with failed
+  files and after a document phase that could not start. An ingest that ends in an
+  error before the envelope, such as a code phase that cannot start, skips it. The
+  next tree ingest or `hades db create-index` then applies the rule.
+
+A job stores the whole envelope, so `ingest.status` returns the reports at
+`result.data.vector_index`. The envelope is printed after this step. A job that is
+stopped during it, by the job time limit of six hours or a service shutdown, is
+recorded as `failed` with `result: null`, although its rows are stored. On a
+database that is not managed, running the ingest again skips the unchanged files and
+applies the rule. On a managed one a file that is already stored fails with
+`source already exists` unless the request sets `force`, which ingests it again, and the
+step answers `skipped` (`managed_database`).
 
 ### Ingest provenance handoff (#186)
 

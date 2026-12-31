@@ -177,6 +177,15 @@ pub struct RouteDiscovery {
 mod tests {
     use super::*;
 
+    /// The home map skips the same folders. `hades-frontend` depends on no other
+    /// HADES crate, so both lists are compared with one file (g9 step 2).
+    #[test]
+    fn the_skip_list_is_its_file() {
+        let file = include_str!("../../testdata/ingest/skip_dirs.json");
+        let listed: Vec<&str> = serde_json::from_str(file).unwrap();
+        assert_eq!(SKIP_DIRS, listed);
+    }
+
     #[test]
     fn test_first_line_probe_is_bounded() {
         let dir = tempfile::tempdir().unwrap();

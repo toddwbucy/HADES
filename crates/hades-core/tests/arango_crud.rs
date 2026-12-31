@@ -2,7 +2,9 @@
 //! makes missing prerequisites fail. Each test creates and drops its own database.
 
 mod common;
+use hades_core::config::HadesConfig;
 use hades_core::db::{ArangoPool, crud, query};
+use hades_core::dispatch::{DaemonCommand, DbCheckParams, dispatch};
 
 /// Helper to ensure a collection exists, dropping first if present.
 async fn setup(pool: &ArangoPool, name: &str) {
@@ -183,6 +185,173 @@ async fn test_replace_document() {
         assert!(doc.get("extra").is_none() || doc["extra"].is_null());
 
         teardown(&pool, col).await;
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// Percent-encoded keys on every route (s37)
+// ---------------------------------------------------------------------------
+
+/// Every character ArangoDB documents as legal in a key, alone and together.
+/// `a%41b` and `aAb` are two rows: a server that decoded a path twice, or a
+/// client that sent `%` bare, would take one for the other.
+const LEGAL_KEYS: &[&str] = &[
+    "plain",
+    "a_b-c.d",
+    "a:b",
+    "a@b",
+    "a(b",
+    "a)b",
+    "a+b",
+    "a,b",
+    "a=b",
+    "a;b",
+    "a$b",
+    "a!b",
+    "a*b",
+    "a'b",
+    "a%b",
+    "a%41b",
+    "aAb",
+    "all_-.@()+,=;$!*'%:end",
+];
+
+/// `db.check`, the one existence check HADES has, through its real handler.
+async fn exists(pool: &ArangoPool, col: &str, key: &str) -> bool {
+    let command = DaemonCommand::DbCheck(DbCheckParams {
+        document_id: format!("{col}/{key}"),
+    });
+    dispatch(pool, &HadesConfig::default(), command)
+        .await
+        .unwrap_or_else(|e| panic!("db.check {key}: {e:?}"))["exists"]
+        .as_bool()
+        .unwrap()
+}
+
+/// Read `key` and check that its own row came back, last written by `step`.
+async fn read_back(pool: &ArangoPool, col: &str, key: &str, step: &str) -> serde_json::Value {
+    let row = crud::get_document(pool, col, key)
+        .await
+        .unwrap_or_else(|e| panic!("get {key} after {step}: {e}"));
+    assert_eq!(row["_key"], key, "after {step}");
+    assert_eq!(row["_id"], format!("{col}/{key}"), "after {step}");
+    assert_eq!(row["step"], step, "{key}");
+    row
+}
+
+/// s37 percent-encodes what enters a request path. This proves the server
+/// decodes it back to the same key on every `db::crud` route.
+///
+/// All keys share one collection, so a key that decoded to another row, or
+/// created a new one, shows up as a wrong row or a wrong count.
+///
+/// The collection name needs no encoding. One that does is only legal with
+/// `--database.extended-names`, which `scripts/test_isolated_database.py` does
+/// not pass and which cannot be turned off again once a server has used it, so
+/// encoded collection names are not covered here.
+#[tokio::test]
+async fn test_encoded_keys_round_trip_on_every_route() {
+    common::with_tasks_db("crud_test_encoded_keys", |pool| async move {
+        let col = "Encoded-Keys_1";
+        setup(&pool, col).await;
+        let total = LEGAL_KEYS.len() as u64;
+        let row = |key: &str, step: &str| serde_json::json!({"_key": key, "step": step});
+
+        for key in LEGAL_KEYS {
+            let mut doc = row(key, "inserted");
+            doc["kept"] = serde_json::json!(key);
+            let reply = crud::insert_document(&pool, col, &doc)
+                .await
+                .unwrap_or_else(|e| panic!("insert {key}: {e}"));
+            assert_eq!(reply["_key"], *key);
+        }
+        assert_eq!(crud::count_collection(&pool, col).await.unwrap(), total);
+
+        for key in LEGAL_KEYS {
+            read_back(&pool, col, key, "inserted").await;
+            assert!(exists(&pool, col, key).await, "{key}");
+
+            // PATCH keeps the field it does not name.
+            let patch = serde_json::json!({"step": "updated"});
+            let reply = crud::update_document(&pool, col, key, &patch)
+                .await
+                .unwrap_or_else(|e| panic!("update {key}: {e}"));
+            assert_eq!(reply["_key"], *key);
+            let doc = read_back(&pool, col, key, "updated").await;
+            assert_eq!(doc["kept"], *key);
+
+            // PUT drops it.
+            let whole = serde_json::json!({"step": "replaced"});
+            let reply = crud::replace_document(&pool, col, key, &whole)
+                .await
+                .unwrap_or_else(|e| panic!("replace {key}: {e}"));
+            assert_eq!(reply["_key"], *key);
+            let doc = read_back(&pool, col, key, "replaced").await;
+            assert!(doc.get("kept").is_none(), "{doc}");
+
+            // The import routes carry the key in the body and the collection
+            // in the query string.
+            let result = crud::insert_documents(&pool, col, &[row(key, "imported")], true)
+                .await
+                .unwrap();
+            assert_eq!((result.updated, result.errors), (1, 0), "{key}");
+            read_back(&pool, col, key, "imported").await;
+
+            let (result, details) =
+                crud::insert_documents_detailed(&pool, col, &[row(key, "detailed")], true)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                (result.updated, result.errors),
+                (1, 0),
+                "{key}: {details:?}"
+            );
+            read_back(&pool, col, key, "detailed").await;
+
+            let result = crud::upsert_documents(&pool, col, &[row(key, "upserted")])
+                .await
+                .unwrap();
+            assert_eq!((result.updated, result.errors), (1, 0), "{key}");
+            read_back(&pool, col, key, "upserted").await;
+        }
+        // No write above made a row under another key.
+        assert_eq!(crud::count_collection(&pool, col).await.unwrap(), total);
+
+        for (removed, key) in (1u64..).zip(LEGAL_KEYS) {
+            let reply = crud::delete_document(&pool, col, key)
+                .await
+                .unwrap_or_else(|e| panic!("delete {key}: {e}"));
+            assert_eq!(reply["_key"], *key);
+            let gone = crud::get_document(&pool, col, key).await.unwrap_err();
+            assert!(gone.is_not_found(), "{key}: {gone}");
+            assert!(!exists(&pool, col, key).await, "{key}");
+            assert_eq!(
+                crud::count_collection(&pool, col).await.unwrap(),
+                total - removed,
+                "{key}"
+            );
+        }
+
+        // The two import forms that create, then truncate and drop.
+        let all: Vec<_> = LEGAL_KEYS.iter().map(|key| row(key, "created")).collect();
+        let result = crud::insert_documents(&pool, col, &all, false)
+            .await
+            .unwrap();
+        assert_eq!((result.created, result.errors), (total, 0));
+        crud::truncate_collection(&pool, col, false).await.unwrap();
+        assert_eq!(crud::count_collection(&pool, col).await.unwrap(), 0);
+
+        let (result, details) = crud::insert_documents_detailed(&pool, col, &all, false)
+            .await
+            .unwrap();
+        assert_eq!((result.created, result.errors), (total, 0), "{details:?}");
+        for key in LEGAL_KEYS {
+            read_back(&pool, col, key, "created").await;
+        }
+        crud::drop_collection(&pool, col, false).await.unwrap();
+        let gone = crud::count_collection(&pool, col).await.unwrap_err();
+        assert!(gone.is_not_found(), "{gone}");
     })
     .await;
 }

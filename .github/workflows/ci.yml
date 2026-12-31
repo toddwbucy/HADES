@@ -94,6 +94,7 @@ jobs:
       - name: Frontend workspace projections
         run: |
           node crates/hades-frontend/web/tests/workspace.test.cjs
+          node crates/hades-frontend/web/tests/viewer-start.test.cjs
           node crates/hades-frontend/web/tests/reading-poll.test.cjs
           node crates/hades-frontend/web/tests/reading-desk.test.cjs
           node crates/hades-frontend/web/tests/open.test.cjs
@@ -109,7 +110,6 @@ jobs:
       # Explicit service-free targets; analyzer/CUDA probes remain opt-in.
       - name: cargo test (service-free tests/ targets)
         run: |
-          cargo test -p hades-frontend --test process_lifecycle --verbose
           cargo test -p hades-cli --test daemon_shutdown --test db_response_shapes --test db_setup_refusals --test proxy_error_codes --verbose
           cargo test -p hades-proto --test proto_types --verbose
           cargo test -p hades-core --test structural_vectors --verbose
@@ -125,6 +125,9 @@ jobs:
           # real docling.rs on the Office and text formats (the Python
           # converter test this job ran until s9), `.json` read as text, and
           # audio and video refused.
+          # The real hades-viewer against a stand-in endpoint, with no hades on
+          # its PATH. Its browser test stays opt-in.
+          cargo test -p hades-frontend --test viewer_without_hades --verbose
           cargo test -p hades-extractor --test contract --test scanned --test socket --test binary --test formats --verbose
 
   python-contracts:
@@ -190,8 +193,17 @@ jobs:
         run: python3 scripts/test_isolated_database.py --docker
       # The server above runs with logins off, so no grant can refuse anything
       # there. This one has them on, and proves ArangoDB is the wall (s34).
+      # It runs after a failed step too, so one run shows every failure. The job
+      # still fails with that step.
       - name: Account wall contracts with logins on
+        if: ${{ !cancelled() }}
         run: python3 scripts/test_isolated_database.py --docker --accounts
+      # The dump tools exist only inside the pinned image. The runner wraps
+      # them in one-shot containers on the same private socket (s33).
+      # After a failed step too, for the same reason as the account wall.
+      - name: Backup, export and restore contract with logins on
+        if: ${{ !cancelled() }}
+        run: python3 scripts/test_isolated_database.py --docker --backup
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

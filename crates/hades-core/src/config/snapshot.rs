@@ -21,6 +21,8 @@ struct Envelope {
     provenance: crate::source_git::Snapshot,
     #[serde(default)]
     profile_pin: Option<crate::embedding_profile::store::ProfilePin>,
+    #[serde(default)]
+    home_read: Option<crate::home::HomeRead>,
     // These remain skipped in ordinary configuration YAML.
     password: Option<String>,
     cuda_visible_devices: Option<String>,
@@ -86,7 +88,7 @@ impl Snapshot {
             "cannot restrict ingestion configuration"
         );
         let envelope = Envelope {
-            version: 3,
+            version: 4,
             profile_pin: match &config.ingest_binding {
                 Some(crate::ingest_jobs::Binding::Profiled(pin)) => {
                     pin.validate()?;
@@ -94,6 +96,7 @@ impl Snapshot {
                 }
                 _ => None,
             },
+            home_read: config.home_read.clone(),
             provenance,
             config: config.clone(),
             // s34: the envelope keeps a plain string so the sealed format does
@@ -179,13 +182,17 @@ pub fn load_ingest(fd: i32) -> Result<(HadesConfig, crate::source_git::Snapshot)
     let envelope: Envelope = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow!("invalid inherited ingestion configuration"))?;
     ensure!(
-        matches!(envelope.version, 1..=3),
+        matches!(envelope.version, 1..=4),
         "unsupported ingestion configuration version"
     );
     let mut config = envelope.config;
     ensure!(
-        envelope.version == 3 || envelope.profile_pin.is_none(),
+        envelope.version >= 3 || envelope.profile_pin.is_none(),
         "old ingestion handoff cannot carry a profile pin"
+    );
+    ensure!(
+        envelope.version >= 4 || envelope.home_read.is_none(),
+        "old ingestion handoff cannot carry a home read"
     );
     config.ingest_binding = Some(match envelope.profile_pin {
         Some(pin) => {
@@ -194,6 +201,7 @@ pub fn load_ingest(fd: i32) -> Result<(HadesConfig, crate::source_git::Snapshot)
         }
         None => crate::ingest_jobs::Binding::Legacy,
     });
+    config.home_read = envelope.home_read;
     config.database.password = envelope.password.map(Password::from);
     config.gpu.cuda_visible_devices = envelope.cuda_visible_devices;
     Ok((config, envelope.provenance))
@@ -260,6 +268,43 @@ mod tests {
         }
         assert!(load_inherited(tempfile::tempfile().unwrap().as_raw_fd()).is_err());
     }
+    /// A read of a user's folder is told by the daemon alone (g13 step 3).
+    #[test]
+    fn the_snapshot_carries_a_home_read_and_yaml_cannot() {
+        use crate::home::files::{FileLimits, UserFiles};
+        let limits = FileLimits {
+            max_file: 1,
+            max_user: 2,
+            reserve: 3,
+        };
+        let files = UserFiles::for_database(std::path::Path::new("/srv/files"), "alpha_kb", limits)
+            .unwrap();
+        let mut config = fixture();
+        config.home_read = Some(crate::home::HomeRead {
+            files: files.clone(),
+            job: "0a".repeat(16),
+            which: crate::home::reading::Which {
+                only: Some(vec!["0b".repeat(16)]),
+                older_than: None,
+            },
+        });
+        let snapshot = Snapshot::new(&config).unwrap();
+        let read = load_inherited(snapshot.0.as_raw_fd()).unwrap().home_read;
+        let read = read.unwrap();
+        assert_eq!(read.files, files);
+        assert_eq!(read.job, "0a".repeat(16));
+        assert_eq!(read.which.only, Some(vec!["0b".repeat(16)]));
+
+        let yaml = serde_json::to_value(&config).unwrap();
+        assert!(yaml.get("home_read").is_none());
+        let named = serde_json::json!({"home_read": {"job": "x"}});
+        let config = serde_json::from_value::<HadesConfig>(named);
+        assert!(config.map_or(true, |config| config.home_read.is_none()));
+        let plain = Snapshot::new(&fixture()).unwrap();
+        let plain = load_inherited(plain.0.as_raw_fd()).unwrap();
+        assert!(plain.home_read.is_none());
+    }
+
     #[test]
     fn inherited_probe() {
         let Ok(fd) = std::env::var("HADES_TEST_SNAPSHOT_FD") else {

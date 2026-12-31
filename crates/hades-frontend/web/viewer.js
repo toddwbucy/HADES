@@ -1,11 +1,13 @@
-/* hades-viewer — WebGL graph explorer over the /api/graph-data contract.
+/* hades-viewer — a graph that grows from what a person opens (g9 step 2).
+ *
+ * The page asks the seven /api/ routes of its own viewer process and nothing
+ * else. It starts empty: a row of a list or a search hit puts one node on the
+ * map, and a node grows by its neighbors in the chosen graph.
  *
  * Rendering is sigma.js (WebGL); topology is a graphology MultiDirectedGraph;
  * layout is ForceAtlas2 in a Web Worker. All styling is driven by attributes
- * DISCOVERED from the snapshot (meta.attribute_index) — nothing about any
- * particular graph's domain is hard-coded. That is what makes the viewer work
- * on any HADES graph, and how "grounded vs. asserted" edges become visually
- * distinct without a fixed field name. */
+ * found on the loaded nodes and edges — nothing about any particular graph's
+ * domain is hard-coded. That is what makes the viewer work on any HADES graph. */
 
 const Graph = window.graphology.MultiDirectedGraph;
 const { forceAtlas2, FA2Layout } = window.HadesFA2;
@@ -21,8 +23,8 @@ const HILITE = "#f2cc60";
 
 // ---- Live UI/render state read by the sigma reducers. ----
 const state = {
-  db: null,                // selected database (from the allowlist)
-  snapshot: null,
+  db: null,                // the user's one database, as /api/start names it
+  graphName: null,         // the named graph a node grows by, or null
   colorBy: "collection",   // node attribute (or "collection")
   sizeBy: "degree",        // "degree" or a numeric node attribute
   edgeColorBy: "collection", // edge attribute (or "collection") driving persistent edge colour
@@ -36,29 +38,62 @@ const state = {
   edgeColorMap: new Map(), // edge category value -> colour, for current edgeColorBy
 };
 
-let graph = null;
+let graph = new Graph();
 let renderer = null;
 let layout = null;
-let navigationEpoch = 0;
 
-function beginNavigation() {
-  navigationEpoch++;
-  stopLayout();
-  if (layout) { layout.kill(); layout = null; }
-  clearTimeout(runLayout._t);
-  if (renderer) renderer.kill();
-  renderer = null; graph = null; state.snapshot = null; state.selected = null; state.selectedEdge = null;
-  setInspector('<div class="empty">Loading workspace…</div>');
-  window.workspace?.loading();
-  return navigationEpoch;
+// Nodes that /api/node has answered for. A neighbor comes without its text.
+const full = new Set();
+// Nodes that /api/neighbors has answered for.
+const grown = new Set();
+// Nodes that are being asked for now, so a double click asks once.
+const asking = new Map();
+
+// ---------- the viewer's own API ----------
+
+// `open.js` puts it there when the one-time link is opened.
+const PAGE_KEY = "hades.viewer.pageKey";
+const STALE = "This page was opened on another database. Reload it.";
+const TEXTS = {
+  401: "This page has no access. Open the link that hades-viewer printed when it started. If that link was used already, restart hades-viewer and open its new link.",
+  409: STALE,
+  413: "This is too large to show here.",
+  503: "The library is busy. Try again.",
+};
+
+function failure(message, code) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+/// Every request of the page goes through here. It names the database the page
+/// was opened on, so a page that outlived a change gets a refusal and no rows.
+/// An error holds a text that can be shown as it is, and the viewer's code.
+async function api(path, params = {}) {
+  const headers = {};
+  // Without a key the viewer answers 401, and the person reads what to do.
+  try { headers["x-hades-page-key"] = localStorage.getItem(PAGE_KEY) || ""; } catch (_) { /* 401 */ }
+  if (state.db) headers["x-hades-database"] = state.db;
+  const query = new URLSearchParams(params).toString();
+  let response;
+  try {
+    response = await fetch(query ? `${path}?${query}` : path, { headers });
+  } catch (_) {
+    throw failure("hades-viewer does not answer. If it has stopped, start it again and open the link it prints.", "VIEWER_GONE");
+  }
+  let body = null;
+  try { body = await response.json(); } catch (_) { /* a refusal can be plain text */ }
+  if (response.ok && body) return body;
+  const code = body?.code || `HTTP ${response.status}`;
+  throw failure(TEXTS[response.status] || `${body?.error || "The request failed."} (${code})`, code);
 }
 
 // ---------- deep links ----------
 //
-// Every view is addressable: ?db=&graph=&node=&expand=1&limit=N. This is the
-// agent->human half of the shared-reference channel — an agent can hand back a
-// URL that opens this exact database/graph focused on the node it means, and the
-// address bar always holds a link to what you're currently looking at.
+// Every view is addressable: ?db=&graph=&node=&edge=&expand=1. The address bar
+// always holds a link to what you're currently looking at. It holds the viewer's
+// port too, so it opens the view until the viewer restarts.
 
 const deepLink = (() => {
   const p = new URLSearchParams(location.search);
@@ -68,22 +103,18 @@ const deepLink = (() => {
     node: p.get("node"),
     edge: p.get("edge"),
     expand: p.get("expand") === "1",
-    limit: p.get("limit"),
   };
 })();
-// Consumed once on load, so later navigation isn't hijacked by the initial URL.
-let pendingLink = { ...deepLink };
 
 /// Build a shareable URL for the current view (optionally focused on a node).
 function currentLink(nodeId, edgeId) {
   const u = new URL(location.origin + location.pathname);
   if (state.db) u.searchParams.set("db", state.db);
-  if (state.snapshot) u.searchParams.set("graph", state.snapshot.meta.named_graph);
-  const lim = parseInt(document.getElementById("load-limit").value, 10);
-  if (Number.isFinite(lim) && lim > 0) u.searchParams.set("limit", lim);
+  if (state.graphName) u.searchParams.set("graph", state.graphName);
   if (nodeId) {
     u.searchParams.set("node", nodeId);
-    u.searchParams.set("expand", "1");
+    // An edge is in a view only once one of its ends has grown.
+    if (edgeId || grown.has(nodeId)) u.searchParams.set("expand", "1");
   }
   if (edgeId) u.searchParams.set("edge", edgeId);
   return u.toString();
@@ -96,158 +127,77 @@ function syncUrl(nodeId, edgeId) {
 
 // ---------- data loading ----------
 
-async function navigationJson(url, ticket) {
+/// One request, and then the person decides what to open.
+async function start() {
+  let data;
   try {
-    const response = await fetch(url);
-    if (!response.ok) throw new Error("Workspace request failed");
-    const value = await response.json();
-    return ticket === navigationEpoch ? value : null;
-  } catch (_) {
-    if (ticket === navigationEpoch) {
-      setStats("Workspace unavailable. Refresh to retry.");
-      window.workspace?.empty("The workspace could not be loaded. Refresh to try again.");
-    }
-    return null;
+    data = await api("/api/start");
+  } catch (error) {
+    setStats("Not connected.");
+    window.workspace?.unavailable(error.message);
+    return;
   }
-}
-
-async function loadDatabases() {
-  const r = await fetch("/api/databases");
-  const { databases = [] } = await r.json();
-  const picker = document.getElementById("db-picker");
-  picker.innerHTML = databases.map((d) => `<option>${esc(d)}</option>`).join("");
-  // Honor ?db= when it names a database this server actually serves.
-  const wanted = pendingLink.db && databases.includes(pendingLink.db) ? pendingLink.db : databases[0];
-  state.db = wanted || null;
-  picker.value = state.db || "";
-  await loadGraphList();
-}
-
-async function loadGraphList() {
-  const ticket = beginNavigation();
-  const data = await navigationJson("/api/graphs?db=" + encodeURIComponent(state.db), ticket);
-  if (!data) return;
-  const { graphs = [] } = data;
-  if (ticket !== navigationEpoch) return;
+  state.db = data.database;
+  document.getElementById("db-name").textContent = data.database;
+  document.title = `${data.database} · HADES`;
+  const names = data.graphs.map((g) => g.name);
+  state.graphName = names.includes(deepLink.graph) ? deepLink.graph : names[0] || null;
   const picker = document.getElementById("graph-picker");
-  picker.innerHTML = graphs.map((g) => `<option>${esc(g)}</option>`).join("");
-  if (!graphs.length) { setStats(`no named graphs in ${esc(state.db)}`); window.workspace?.empty("No named graphs in this database."); return; }
-  const wanted = pendingLink.graph && graphs.includes(pendingLink.graph) ? pendingLink.graph : graphs[0];
-  picker.value = wanted;
-  if (pendingLink.limit) document.getElementById("load-limit").value = pendingLink.limit;
-  await loadGraph(wanted);
-}
-
-/// After a graph loads, honor ?node= — focus it, and expand if asked. When the
-/// node isn't in the loaded slice, pull it in via expansion rather than failing.
-async function applyPendingNode() {
-  const ticket = navigationEpoch;
-  const target = pendingLink.node;
-  const targetEdge = pendingLink.edge;
-  pendingLink = {}; // one-shot
-  if (!target) { syncUrl(state.selected); return; }
-  if (!graph.hasNode(target)) {
-    setOverlay("fetching linked node…");
-    await expandNode(target).catch(() => {});
-  }
-  if (ticket !== navigationEpoch || !graph) return;
-  if (graph.hasNode(target)) {
-    if (deepLink.expand) await expandNode(target).catch(() => {});
-    if (ticket !== navigationEpoch || !graph) return;
-    focusNode(target);
-    if (targetEdge && graph.hasEdge(targetEdge)) inspectEdge(targetEdge);
-    else if (targetEdge) setOverlay("Linked edge is not in this view. Expand its endpoint or reload the snapshot.");
-  } else {
-    setOverlay(`linked node not found: ${target}`);
-  }
-}
-
-/// Center the camera on a node and select it.
-function focusNode(id) {
-  const dd = renderer.getNodeDisplayData(id);
-  if (dd) renderer.getCamera().animate({ x: dd.x, y: dd.y, ratio: 0.3 }, { duration: 400 });
-  selectNode(id);
-}
-
-async function loadGraph(name) {
-  const ticket = beginNavigation();
-  setStats(`loading ${name}…`);
-  // Optional server-side cap for large graphs (0/empty = load all).
-  const limit = parseInt(document.getElementById("load-limit").value, 10);
-  let url = "/api/graph-data?db=" + encodeURIComponent(state.db) + "&graph=" + encodeURIComponent(name);
-  if (Number.isFinite(limit) && limit > 0) url += "&limit=" + limit;
-  const snapshot = await navigationJson(url, ticket);
-  if (!snapshot) return;
-  if (ticket !== navigationEpoch) return;
-  state.snapshot = snapshot;
-  // Per-graph view state must not survive a graph/database switch: a selection
-  // or filter carried over from the previous graph refers to ids and
-  // collections that don't exist here, which would silently dim or hide the
-  // entire new graph.
-  resetViewState();
-  buildGraph();
-  buildControls();
+  picker.innerHTML = names.map((g) => `<option value="${esc(g)}">${esc(g)}</option>`).join("")
+    || '<option value="">no named graph</option>';
+  picker.value = state.graphName || "";
+  picker.disabled = !names.length;
   render();
-  runLayout();
   reportStats();
-  window.workspace?.loaded();
-  await applyPendingNode();
+  window.workspace?.started(data);
+  await followLink();
 }
 
-/// Clear selection/filter state and drop styling choices that the newly loaded
-/// graph cannot honor. A styling field is kept only if the new snapshot actually
-/// exposes it, so a deliberate choice survives where it still means something.
-function resetViewState() {
-  state.selected = null;
-  state.selectedEdge = null;
-  state.neighbors = new Set();
-  state.hidden = new Set();
-  state.edgeVal = "";
-  setInspector('<div class="empty">Click a node or edge.</div>');
-
-  const m = state.snapshot.meta;
-  const nodeKeys = unionKeys(m.attribute_index, m.node_collections);
-  const edgeKeys = unionKeys(m.attribute_index, m.edge_collections);
-  if (state.colorBy !== "collection" && !nodeKeys.includes(state.colorBy)) state.colorBy = "collection";
-  if (state.sizeBy !== "degree" && !nodeKeys.includes(state.sizeBy)) state.sizeBy = "degree";
-  if (state.edgeColorBy !== "collection" && !edgeKeys.includes(state.edgeColorBy)) state.edgeColorBy = "collection";
-  if (state.edgeAttr !== "collection" && !edgeKeys.includes(state.edgeAttr)) state.edgeAttr = "collection";
-}
-
-// ---------- graph construction ----------
-
-function buildGraph() {
-  graph = new Graph();
-  const { nodes, edges } = state.snapshot;
-
-  // Seed positions on a circle so FA2 has something to expand from.
-  nodes.forEach((n, i) => {
-    const a = (2 * Math.PI * i) / nodes.length;
-    graph.addNode(n.id, {
-      x: Math.cos(a) * 100,
-      y: Math.sin(a) * 100,
-      size: 3,
-      label: n.label,
-      collection: n.collection,
-      degree: n.degree,
-      attrs: n.attrs,
-    });
-  });
-
-  let skipped = 0;
-  for (const e of edges) {
-    if (!graph.hasNode(e.source) || !graph.hasNode(e.target)) { skipped++; continue; }
-    graph.addEdgeWithKey(e.id, e.source, e.target, {
-      collection: e.collection,
-      attrs: e.attrs,
-      size: 1,
-    });
+async function followLink() {
+  const { db, node, edge, expand } = deepLink;
+  if (db && db !== state.db) {
+    window.workspace?.notice(STALE);
+    // The address now names this database, so a reload opens it.
+    syncUrl();
+    return;
   }
-  if (skipped) console.warn(`${skipped} edges skipped (endpoint outside snapshot)`);
+  if (!node) { syncUrl(); return; }
+  if (!await window.workspace?.open(node) || !expand) return;
+  await expandNode(node);
+  if (!edge || state.selected !== node) return;
+  if (graph.hasEdge(edge)) inspectEdge(edge);
+  else window.workspace?.notice("The relationship in this link is not among the connections that were loaded.");
+}
 
-  recomputeColors();
-  recomputeEdgeColors();
-  recomputeSizes();
+/// Ask for one node with its text, once, and put it on the map.
+async function loadNode(id) {
+  if (full.has(id)) return;
+  if (!asking.has(id)) {
+    asking.set(id, api("/api/node", { id }).finally(() => asking.delete(id)));
+  }
+  const node = await asking.get(id);
+  // Two callers can wait for one answer.
+  if (full.has(id)) return;
+  full.add(id);
+  if (graph.hasNode(id)) {
+    graph.setNodeAttribute(id, "label", node.label);
+    graph.setNodeAttribute(id, "attrs", node.attrs);
+    changed();
+  } else {
+    mergeDelta({ nodes: [node], edges: [] }, { x: 0, y: 0 });
+  }
+}
+
+/// Move the camera to a node. A small map is shown whole: close to one of a few
+/// nodes, the others are outside the view.
+function frame(id) {
+  const dd = graph.order > 30 && renderer.getNodeDisplayData(id);
+  renderer.getCamera().animate(dd ? { x: dd.x, y: dd.y, ratio: 0.3 } : { x: 0.5, y: 0.5, ratio: 1 }, { duration: 400 });
+}
+
+function focusNode(id) {
+  frame(id);
+  selectNode(id);
 }
 
 // ---------- attribute helpers ----------
@@ -372,6 +322,8 @@ function edgeReducer(edge, data) {
 
 function runLayout() {
   if (layout) { layout.kill(); layout = null; }
+  // One node has no layout.
+  if (graph.order < 2) return;
   const settings = forceAtlas2.inferSettings(graph);
   layout = new FA2Layout(graph, { settings });
   layout.start();
@@ -388,40 +340,32 @@ function setLayoutButton(running) {
   b.classList.toggle("active", running);
 }
 
-// ---------- neighborhood expansion (live/scale) ----------
+// ---------- neighborhood expansion ----------
 
+// The most that one request for neighbors gives.
 const EXPAND_LIMIT = 100;
 
+/// Pull a node's neighbors in the chosen graph onto the map. Gives how many came.
 async function expandNode(id) {
-  if (!graph || !state.snapshot) return 0;
-  const ticket = navigationEpoch;
-  const g = state.snapshot.meta.named_graph;
+  if (!graph.hasNode(id)) return 0;
+  const params = { id }, asked = state.graphName;
+  if (asked) params.graph = asked;
   setOverlay("expanding…");
   try {
-    // A deep link may target a node outside the loaded slice — fetch it first so
-    // its edges have an endpoint to attach to.
-    if (!graph.hasNode(id)) {
-      const nr = await fetch(`/api/node?db=${encodeURIComponent(state.db)}&id=${encodeURIComponent(id)}`);
-      if (ticket !== navigationEpoch) return 0;
-      if (!nr.ok) { setOverlay("node not found"); return 0; }
-      const node = await nr.json();
-      if (ticket !== navigationEpoch) return 0;
-      mergeDelta({ nodes: [node], edges: [] }, { x: 0, y: 0 });
-    }
-    const r = await fetch(`/api/expand?db=${encodeURIComponent(state.db)}&graph=${encodeURIComponent(g)}&node=${encodeURIComponent(id)}&limit=${EXPAND_LIMIT}`);
-    if (ticket !== navigationEpoch) return 0;
-    if (!r.ok) { setOverlay("expand failed"); return 0; }
-    const delta = await r.json();
-    if (ticket !== navigationEpoch) return 0;
-    const anchor = graph.hasNode(id)
-      ? { x: graph.getNodeAttribute(id, "x"), y: graph.getNodeAttribute(id, "y") }
-      : { x: 0, y: 0 };
+    const delta = await api("/api/neighbors", params);
+    // The person can change the graph while the answer is on its way.
+    if (state.graphName === asked) grown.add(id);
+    const anchor = { x: graph.getNodeAttribute(id, "x"), y: graph.getNodeAttribute(id, "y") };
     const added = mergeDelta(delta, anchor);
-    setOverlay(added ? `+${added} nodes` : "no new nodes");
-    if (added) runLayout();
+    // The endpoint gives no more than this and does not say whether it stopped.
+    const cut = delta.rows >= EXPAND_LIMIT ? ` · one request loads at most ${EXPAND_LIMIT} connections. There may be more.` : "";
+    setOverlay((added ? `+${added} nodes` : `nothing new in ${asked || "this database"}`) + cut);
+    if (added) { frame(id); runLayout(); }
+    if (state.selected === id && !state.selectedEdge) selectNode(id, true);
     return added;
-  } catch (_) {
-    if (ticket === navigationEpoch) setOverlay("expand error");
+  } catch (error) {
+    setOverlay(error.message);
+    window.workspace?.notice(error.message);
     return 0;
   }
 }
@@ -448,16 +392,20 @@ function mergeDelta(delta, anchor) {
       graph.addEdgeWithKey(e.id, e.source, e.target, { collection: e.collection, attrs: e.attrs, size: 1 });
     }
   }
-  if (added || delta.edges.length) {
-    recomputeDegrees();
-    recomputeColors();
-    recomputeEdgeColors();
-    recomputeSizes();
-    refreshLiveStats();
-    renderer.refresh();
-    window.workspace?.expanded();
-  }
+  if (added || delta.edges.length) changed();
   return added;
+}
+
+/// Everything that is worked out from the nodes and edges on the map.
+function changed() {
+  recomputeDegrees();
+  recomputeColors();
+  recomputeEdgeColors();
+  buildControls();
+  recomputeSizes();
+  reportStats();
+  renderer.refresh();
+  window.workspace?.changed();
 }
 
 // Recompute degree from the live (possibly merged) graph.
@@ -465,22 +413,11 @@ function recomputeDegrees() {
   graph.forEachNode((id) => graph.setNodeAttribute(id, "degree", graph.degree(id)));
 }
 
-// After a merge the payload no longer matches the snapshot counts; report live.
-function refreshLiveStats() {
-  const m = state.snapshot.meta;
-  setStats(
-    `<b>${esc(m.named_graph)}</b> @ ${esc(m.database)}<br>` +
-    `<b>${graph.order}</b> nodes · <b>${graph.size}</b> edges (live)` +
-    (m.partial ? ' · <span id="partial">seeded from a partial slice</span>' : "")
-  );
-}
-
-// ---------- shared reference: send-to-agent + deep links ----------
+// ---------- shared reference: node briefing + deep links ----------
 //
-// The human->agent half of the channel. Right-click a node to copy a structured
-// briefing an agent can act on: identity, attributes, connections, a deep link
-// back into this view, and the exact `hades` commands to investigate further.
-// Clipboard-based on purpose — it works with ANY agent and needs no server state.
+// Right-click a node to copy a briefing: identity, attributes, connections and a
+// deep link back into this view. It holds facts and no command. Clipboard-based
+// on purpose — it works anywhere and needs no server state.
 
 // Total characters a briefing may occupy. Spent where the information is,
 // rather than as fixed per-field caps that cut mid-structure.
@@ -495,7 +432,7 @@ const CONN_SAMPLES_PER_GROUP = 8;
 /// than slicing the bytes. A JSON array cut mid-token is actively misleading —
 /// it looks like data but isn't parseable and hides how much is missing.
 /// "[13 objects, 8421 chars — fields: id, name, statement, …]" tells the reader
-/// exactly what's there and that it must be fetched to be read.
+/// exactly what's there.
 function briefValue(v, budget) {
   if (v === null || v === undefined) return String(v);
   if (Array.isArray(v) && v.length > 12 && v.every((x) => typeof x === "number")) {
@@ -507,7 +444,7 @@ function briefValue(v, budget) {
     const head = v.slice(0, budget);
     const brk = Math.max(head.lastIndexOf("\n"), head.lastIndexOf(" "));
     const at = brk > budget * 0.6 ? brk : budget;
-    return v.slice(0, at) + ` …[+${v.length - at} chars — fetch with the CLI command below]`;
+    return v.slice(0, at) + ` …[+${v.length - at} chars]`;
   }
   if (typeof v !== "object") return String(v);
 
@@ -592,37 +529,25 @@ function renderConnections(conns) {
   return out;
 }
 
-/// Build the agent-facing briefing for a node (markdown), inside PAYLOAD_BUDGET.
+/// Build the briefing for a node (markdown), inside PAYLOAD_BUDGET.
 function agentPayload(id) {
   const a = graph.getNodeAttributes(id);
   const db = state.db;
-  const g = state.snapshot.meta.named_graph;
-  const [collection, ...rest] = id.split("/");
-  const key = rest.join("/");
+  const collection = id.split("/")[0];
 
   const header = [
     `## HADES node: ${a.label}`,
     "",
     `- **database**: \`${db}\``,
-    `- **graph**: \`${g}\``,
+    ...(state.graphName ? [`- **graph**: \`${state.graphName}\``] : []),
     `- **_id**: \`${id}\``,
     `- **collection**: \`${collection}\``,
     `- **degree (in view)**: ${a.degree}`,
   ];
   const footer = [
     "",
-    "### Open this view",
+    "### Link to this view",
     currentLink(id),
-    "",
-    "### Inspect from the CLI",
-    "```bash",
-    // Shell-quoted: this block is meant to be handed to an agent that RUNS it,
-    // and HADES keys are path-derived, so they can carry spaces, $, backticks,
-    // or ;. Unquoted interpolation here would be command injection into the
-    // agent's shell, not merely a broken command.
-    `hades --db ${shq(db)} db get ${shq(collection)} ${shq(key)}`,
-    `hades --db ${shq(db)} db graph neighbors --graph ${shq(g)} -- ${shq(id)}`,
-    "```",
   ];
   const connBlock = renderConnections(collectConnections(id));
 
@@ -644,17 +569,14 @@ function agentPayload(id) {
       attrBlock.push(`- **${k}**: ${rendered}`);
     });
     if (elided) {
-      attrBlock.push(
-        "",
-        `> ${elided} attribute(s) summarized to fit. Run the \`db get\` command below for full values.`
-      );
+      attrBlock.push("", `> ${elided} attribute(s) shortened to fit.`);
     }
   }
   return [...header, ...attrBlock, ...connBlock, ...footer].join("\n");
 }
 
 /// Copy text, degrading gracefully: the Clipboard API needs a secure context,
-/// which plain-HTTP LAN access is NOT — so fall back to execCommand, then to a
+/// and loopback is one only in some browsers — so fall back to execCommand, then to a
 /// modal the user can copy from by hand.
 async function copyText(text, what) {
   try {
@@ -714,11 +636,7 @@ function wireContextMenu() {
     else if (act === "link") await copyText(currentLink(id), "Deep link");
     else if (act === "expand") await expandNode(id);
     else if (act === "focus") focusNode(id);
-    else if (act === "source") {
-      selectNode(id);
-      const btn = document.getElementById("load-source");
-      if (btn) btn.click();
-    }
+    else if (act === "source") await window.workspace?.readText(id);
   };
   document.addEventListener("click", hideContextMenu);
   document.getElementById("modal-close").onclick = () => {
@@ -754,7 +672,7 @@ function wireInteraction() {
   renderer.on("clickEdge", ({ edge }) => inspectEdge(edge));
   renderer.on("clickStage", () => selectNode(null));
   // Double-click a node to pull its real neighborhood from the backend and
-  // merge it in — the interactive path for graphs too large to load whole.
+  // merge it in.
   renderer.on("doubleClickNode", (e) => {
     if (e.preventSigmaDefault) e.preventSigmaDefault(); // suppress the default zoom
     expandNode(e.node);
@@ -771,8 +689,10 @@ function wireInteraction() {
   renderer.getContainer().addEventListener("contextmenu", (ev) => ev.preventDefault());
 }
 
-function selectNode(id) {
-  if (!graph || !renderer || (id && !graph.hasNode(id))) return;
+/// `again` is for showing the selected node anew, when no person picked it: an
+/// object that the person is opening meanwhile still opens.
+function selectNode(id, again = false) {
+  if (!renderer || (id && !graph.hasNode(id))) return;
   state.selected = id;
   state.selectedEdge = null;
   state.neighbors = new Set();
@@ -784,7 +704,14 @@ function selectNode(id) {
   }
   syncUrl(id); // the address bar always holds a link to what you're looking at
   renderer.refresh();
-  window.workspace?.node(id);
+  window.workspace?.node(id, again);
+  // A neighbor came without its text, so it is asked for when a person picks it.
+  if (id && !full.has(id)) {
+    loadNode(id).then(
+      () => { if (state.selected === id && !state.selectedEdge) selectNode(id, true); },
+      (error) => { if (state.selected === id) window.workspace?.notice(error.message); }
+    );
+  }
 }
 
 // ---------- inspector ----------
@@ -792,13 +719,9 @@ function selectNode(id) {
 function inspectNode(id) {
   const a = graph.getNodeAttributes(id);
   rows(`${a.collection} · degree ${a.degree}`, a.label, id, a.attrs);
-  // Source text isn't stored on file/symbol nodes — it lives in codebase_chunks
-  // keyed by file_key. Offer to fetch it when we can derive that key.
-  const fk = fileKeyFor(id, a);
-  if (fk) appendSourceAffordance(fk);
 }
 function inspectEdge(edge) {
-  if (!graph?.hasEdge(edge)) return;
+  if (!graph.hasEdge(edge)) return;
   state.selectedEdge = edge;
   const a = graph.getEdgeAttributes(edge);
   const [s, t] = graph.extremities(edge);
@@ -822,39 +745,24 @@ function fmtValue(v) {
   return typeof v === "object" && v !== null ? JSON.stringify(v, null, 1) : String(v);
 }
 
-// The file_key a node's source is keyed under: an explicit attr, or (for file
-// nodes) the node's own key. Null when the node has no associated source.
-function fileKeyFor(id, a) {
-  if (a.attrs && a.attrs.file_key) return a.attrs.file_key;
-  if (a.collection === "codebase_files") return id.split("/").slice(1).join("/");
-  return null;
-}
-
-function appendSourceAffordance(fileKey) {
-  const div = document.createElement("div");
-  div.innerHTML = `<button id="load-source">Load source</button><pre id="source-view" class="source"></pre>`;
-  document.getElementById("inspect-body").appendChild(div);
-  document.getElementById("load-source").onclick = () => loadSource(fileKey);
-}
-
-async function loadSource(fileKey) {
-  const pre = document.getElementById("source-view");
-  pre.textContent = "loading…";
-  try {
-    const r = await fetch(`/api/content?db=${encodeURIComponent(state.db)}&file_key=${encodeURIComponent(fileKey)}`);
-    if (!r.ok) { pre.textContent = "(failed to load source)"; return; }
-    const { chunks = [] } = await r.json();
-    // textContent (not innerHTML) — source text is untrusted and must not render as HTML.
-    pre.textContent = chunks.length ? chunks.map((c) => c.text).join("") : "(no source text for this node)";
-  } catch (_) {
-    pre.textContent = "(failed to load source)";
-  }
-}
-
 // ---------- controls ----------
 
+/// The collections on the map and the attribute names each one's items carry.
+/// Every name in a picker comes from here, so no domain is assumed.
+function discover() {
+  const m = { node_collections: [], edge_collections: [], attribute_index: {} };
+  const note = (list) => (_, a) => {
+    if (!m.attribute_index[a.collection]) { m.attribute_index[a.collection] = new Set(); list.push(a.collection); }
+    for (const k of Object.keys(a.attrs || {})) m.attribute_index[a.collection].add(k);
+  };
+  graph.forEachNode(note(m.node_collections));
+  graph.forEachEdge(note(m.edge_collections));
+  m.node_collections.sort();
+  return m;
+}
+
 function buildControls() {
-  const m = state.snapshot.meta;
+  const m = discover();
   // Node attribute keys = union across node collections.
   const nodeKeys = unionKeys(m.attribute_index, m.node_collections);
   const edgeKeys = unionKeys(m.attribute_index, m.edge_collections);
@@ -869,7 +777,7 @@ function buildControls() {
   const filters = document.getElementById("filters");
   const all = [...m.node_collections];
   filters.innerHTML = all.map((c) =>
-    `<label><input type="checkbox" data-col="${esc(c)}" checked>
+    `<label><input type="checkbox" data-col="${esc(c)}"${state.hidden.has(c) ? "" : " checked"}>
        <span class="swatch" style="background:${state.colorMap.get(c) || "#888"}"></span>${esc(c)}</label>`
   ).join("");
   filters.querySelectorAll("input").forEach((cb) =>
@@ -879,7 +787,7 @@ function buildControls() {
       renderer.refresh();
     }));
 
-  // Styling controls depend on the loaded snapshot, so they are (re)bound here.
+  // The styling controls depend on what is on the map, so they are (re)bound here.
   onChange("color-by", (v) => { state.colorBy = v; recomputeColors(); syncFilterSwatches(); renderer.refresh(); });
   onChange("size-by", (v) => { state.sizeBy = v; recomputeSizes(); renderer.refresh(); });
   onChange("edge-color-by", (v) => { state.edgeColorBy = v; recomputeEdgeColors(); renderer.refresh(); });
@@ -887,23 +795,21 @@ function buildControls() {
   onChange("edge-val", (v) => { state.edgeVal = v; renderer.refresh(); });
 }
 
-/// Wire the controls that must work even when NO graph has loaded — the database
-/// and graph pickers, reload, and layout. These live outside `buildControls`
-/// because that only runs after a *successful* graph load: binding them there
-/// would leave the UI permanently inert whenever the first database has no
-/// graphs (e.g. `_system`, commonly first in the discovered list) or the first
-/// load errors, with no way out but editing the URL by hand.
+/// The controls that work before anything is opened.
 function wireStaticControls() {
-  onChange("db-picker", (v) => { state.db = v; loadGraphList(); });
-  onChange("graph-picker", (v) => loadGraph(v));
-  document.getElementById("reload").onclick = () => {
-    const g = document.getElementById("graph-picker").value;
-    if (g) loadGraph(g);
-    else loadGraphList();
-  };
+  // The graph decides which edges a node grows by. What is on the map stays, and
+  // every node can grow again, by the edges of the other graph.
+  onChange("graph-picker", (v) => {
+    state.graphName = v || null;
+    grown.clear();
+    reportStats();
+    // An edge belongs to the graph before, so the reader goes to its node.
+    const id = state.selected || (state.selectedEdge && graph.source(state.selectedEdge));
+    if (id) selectNode(id, true); else syncUrl();
+  });
   document.getElementById("layout-toggle").onclick = () => {
     if (layout && layout.isRunning()) stopLayout();
-    else if (graph) runLayout();
+    else runLayout();
   };
 }
 
@@ -958,24 +864,18 @@ function fillSelect(id, options, current) {
   const el = document.getElementById(id);
   el.innerHTML = options.map((o) => `<option${o === current ? " selected" : ""}>${esc(o)}</option>`).join("");
 }
-// Assign (not addEventListener) so re-running buildControls per graph load
+// Assign (not addEventListener) so re-running buildControls after each merge
 // replaces the handler instead of stacking duplicates.
 function onChange(id, fn) { document.getElementById(id).onchange = (e) => fn(e.target.value); }
 function setStats(t) { document.getElementById("stats").innerHTML = t; }
 function reportStats() {
-  const m = state.snapshot.meta;
-  setStats(
-    `<b>${esc(m.named_graph)}</b> @ ${esc(m.database)}<br>` +
-    `<b>${m.node_count}</b>/${m.node_total} nodes · <b>${m.edge_count}</b>/${m.edge_total} edges` +
-    (m.partial ? ' <span id="partial">(partial slice)</span>' : "")
-  );
+  setStats(graph.order ? `<b>${graph.order}</b> nodes · <b>${graph.size}</b> edges on the map` : "nothing opened yet");
 }
 function setInspector(html) { document.getElementById("inspect-body").innerHTML = html; }
 function setOverlay(t) { const el = document.getElementById("overlay"); if (el) el.textContent = t; }
 function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
-/// POSIX shell single-quoting for values pasted into a runnable command.
-function shq(s) { return `'${String(s).replace(/'/g, "'\\''")}'`; }
 
 wireContextMenu();
 wireStaticControls();
-loadDatabases().catch(() => { setStats("Workspace unavailable. Refresh to retry."); window.workspace?.empty("The workspace could not be loaded."); });
+// After workspace.js, which comes next and shows what this finds.
+document.addEventListener("DOMContentLoaded", start);

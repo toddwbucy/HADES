@@ -1,19 +1,26 @@
-/* Reading, source navigation, and bounded conversation references over viewer state. */
+/* Starting points, reading, and bounded conversation references over viewer state. */
 (() => {
   const M = window.HadesWorkspaceModel;
   const $ = id => document.getElementById(id);
-  let mode = "outline", selected = null, refs = [], epoch = 0, searchSequence = 0, selectionSequence = 0;
+  let mode = "all", selected = null, refs = [], listSequence = 0, searchSequence = 0, selectionSequence = 0;
+  const START = "Open a document, a file or a search hit to start.";
+  // The two sets that can be listed: the collection of their rows, and what a row is.
+  const CORPORA = {
+    default: {rows:"documents", one:"document", many:"documents"},
+    codebase: {rows:"codebase_files", one:"file", many:"code files"},
+  };
+  // What a list or the text route has shown, by document id.
+  const labels = new Map(), texts = new Map();
   const el = (tag, text, className) => {
     const node = document.createElement(tag); if (text !== undefined) node.textContent = text;
     if (className) node.className = className; return node;
   };
   function snapshot() {
-    if (!graph || !state.snapshot) return {nodes:[],edges:[]};
     const nodes = graph.nodes().map(id => ({id, ...graph.getNodeAttributes(id)}));
     const edges = graph.edges().map(id => ({id, source:graph.source(id), target:graph.target(id), ...graph.getEdgeAttributes(id)}));
     return {nodes, edges};
   }
-  const scope = () => ({db:state.db,graph:state.snapshot?.meta.named_graph});
+  const scope = () => ({db:state.db,graph:state.graphName});
   function renderLibrary() {
     const rows = M.library(snapshot(), mode, $("library-filter").value);
     $("library-count").textContent = rows.length;
@@ -27,18 +34,75 @@
       button.onclick = () => open(node.id);
       $("library").append(button);
     }
-    if (!rows.length) $("library").append(el("p", state.snapshot?.meta.partial
-      ? "No matches in this loaded slice. Expand the graph or increase its limit."
-      : "No matching objects. Try another library tab or graph.", "empty-state"));
+    if (!rows.length) $("library").append(el("p", graph.order
+      ? "Nothing on the map matches. Try another tab."
+      : START, "empty-state"));
   }
-  async function open(id, expand = false) {
-    const ticket = epoch, selection = ++selectionSequence;
-    if (expand || !graph?.hasNode(id)) await expandNode(id);
-    if (ticket !== epoch || selection !== selectionSequence) return;
-    if (graph?.hasNode(id)) { focusNode(id); $("reader").scrollTop = 0; }
-    else $("search-status").textContent = "This reference could not be loaded. Refresh the graph and try again.";
+  // Which text route a document's text comes from, or null.
+  const corpusOf = id => Object.keys(CORPORA).find(name => id.startsWith(`${CORPORA[name].rows}/`)) || null;
+  const keyOf = id => id.slice(id.indexOf("/") + 1);
+  // The document or file that a chunk or a symbol is part of, or null.
+  function parentOf(item) {
+    const a = item.attrs || {};
+    if (corpusOf(item.id)) return null;
+    if (typeof a.file_key === "string") return {id:`${CORPORA.codebase.rows}/${a.file_key}`, one:CORPORA.codebase.one};
+    if (item.collection === "chunks" && typeof a.parent_key === "string") return {id:`${CORPORA.default.rows}/${a.parent_key}`, one:CORPORA.default.one};
+    return null;
+  }
+  function notice(message = "") { $("notice").textContent = message; $("notice").hidden = !message; }
+  /// Put one object on the map and show it. Gives false when it did not come, or
+  /// when the person has picked something else since.
+  async function open(id) {
+    const selection = ++selectionSequence;
+    notice();
+    try { await loadNode(id); }
+    catch (error) { if (selection === selectionSequence) notice(error.message); return false; }
+    if (selection !== selectionSequence) return false;
+    focusNode(id); $("reader").scrollTop = 0;
+    return true;
+  }
+  /// The text of a document or a file, in the reader.
+  async function readText(id) {
+    if (graph.hasNode(id)) {
+      const parent = parentOf({id, ...graph.getNodeAttributes(id)});
+      if (parent) id = parent.id;
+    }
+    const corpus = corpusOf(id);
+    if (!corpus) { if (state.selected !== id) selectNode(id); notice("This object has no text of its own to read."); return; }
+    if ((state.selected !== id || state.selectedEdge) && !await open(id)) return;
+    if (texts.has(id)) return;
+    // Not by the sequence: the object itself may still be loading, and is then
+    // selected a second time.
+    const here = () => state.selected === id && !state.selectedEdge;
+    notice("Loading the text…");
+    try {
+      const reply = await api("/api/text", {corpus, parent:keyOf(id)});
+      texts.set(id, {text:reply.text, note:inexact(reply)});
+      if (!here()) return;
+      notice(reply.text ? "" : "No text is stored for this one.");
+      show("node", {id, ...graph.getNodeAttributes(id)});
+    } catch (error) { if (here()) notice(error.message); }
+  }
+  /// What the stored passages do not tell about the text, in words.
+  const inexact = ({whole, gap, overlap, spacing}) => [
+    whole ? "" : "This text is longer than one reply can hold. Some parts are missing.",
+    gap ? "[…] stands where a part may be missing." : "",
+    overlap ? "Some passages may overlap, so words can be here twice." : "",
+    spacing ? "Blank lines and spaces between passages may differ from the original." : "",
+  ].filter(Boolean).join(" ");
+  function renderActions(kind, item) {
+    const actions = $("reader-actions"); actions.replaceChildren();
+    $("reader-note").textContent = item.sourceNote || "";
+    if (kind !== "node") return;
+    const act = (name, run) => { const button = el("button", name); button.onclick = run; actions.append(button); };
+    const parent = parentOf(item);
+    if (corpusOf(item.id) && !texts.has(item.id)) act("Read the text", () => readText(item.id));
+    if (parent) act(`Read the whole ${parent.one}`, () => readText(parent.id));
+    if (!grown.has(item.id)) act("Show what it connects to", () => expandNode(item.id));
   }
   function show(kind, item) {
+    const stored = kind === "node" ? texts.get(item.id) : undefined;
+    item = {...item, sourceText:stored?.text, sourceNote:stored?.note};
     selected = {kind, id:item.id, item};
     $("add-context").disabled = false;
     $("reader-kind").textContent = kind === "edge" ? "Relationship" : M.kind(item).replaceAll("_", " ");
@@ -55,11 +119,14 @@
     $("reader-body").classList.toggle("derived-text", !body);
     $("reader-body").textContent = body || (kind === "edge"
       ? `${item.source}\n${M.relation(item)}\n${item.target}`
-      : "This object has no inline source text. Explore its connections or open Object details for its metadata.");
+      : texts.has(item.id) ? "No text is stored for this one."
+      : corpusOf(item.id) ? "The text is not loaded yet."
+      : "This object has no text of its own. Its fields are under Object details.");
+    renderActions(kind, item);
     if (kind === "edge" && a.evidence) {
       $("reader-body").append(el("p", "Source evidence\n" + JSON.stringify(a.evidence, null, 2), "derived-text"));
     }
-    $("reader-links").replaceChildren(el("div", "Connected objects · in this view", "eyebrow"));
+    $("reader-links").replaceChildren(el("div", "Connected objects · on the map", "eyebrow"));
     const connections = [];
     if (kind === "node") {
       graph.forEachEdge(item.id, (id, attrs, source, target) => {
@@ -82,7 +149,7 @@
       $("reader-links").append(row);
     }
     if (connections.length > 60) $("reader-links").append(el("p", `Showing 60 of ${connections.length} connections. Use the graph to explore further.`, "hint"));
-    if (!connections.length) $("reader-links").append(el("p", "No connections in the loaded view.", "hint"));
+    if (!connections.length) $("reader-links").append(el("p", "No connections on the map yet.", "hint"));
     for (const button of $("library").querySelectorAll(".library-item")) {
       const current = kind === "node" && button.dataset.id === item.id;
       button.classList.toggle("selected", current);
@@ -142,37 +209,90 @@
     applyLayout(layoutPicker.value);
     try { localStorage.setItem("hades-workspace-layout", layoutPicker.value); } catch (_) {}
   };
-  $("search-form").onsubmit = async event => {
-    event.preventDefault(); const ticket=epoch, request=++searchSequence;
-    const query = $("search-query").value.trim(); if (!query) return;
-    $("search-status").textContent = "Searching the embedded corpus…";
-    $("search-results").replaceChildren();
-    const params = new URLSearchParams({db:state.db,text:query,profile:$("search-profile").value});
+  /// A row that opens one object: its name, and a smaller line under it.
+  function startRow(name, detail, run) {
+    const button = el("button", name, "search-hit");
+    if (detail) button.append(el("small", detail));
+    button.onclick = run; return button;
+  }
+  async function showList(corpus) {
+    const request = ++listSequence, {many} = CORPORA[corpus];
+    for (const button of $("start-tabs").children) button.classList.toggle("active", button.dataset.list === corpus);
+    $("start-status").textContent = `Loading ${many}…`; $("start-list").replaceChildren();
     try {
-      const response = await fetch(`/api/search?${params}`);
-      if (!response.ok) throw new Error("Search unavailable. Check that this corpus is embedded and the embedder is running.");
-      const data = await response.json(); if (ticket !== epoch || request !== searchSequence) return;
-      $("search-status").textContent = `${data.results.length} matches in ${data.profile === "default" ? "documents" : "code"}. Results cover the database, not just this graph.`;
-      for (const hit of data.results) {
-        const button = el("button",hit.title || hit.parent_key,"search-hit");
-        button.append(el("small",String(hit.text || "").slice(0,180) + "…"));
-        button.onclick = async () => {
-          if (ticket !== epoch) return;
-          const id = hit.chunk_id || hit.parent_id;
-          await open(id, true);
-        };
-        $("search-results").append(button);
+      const {rows, total} = await api("/api/list", {corpus});
+      if (request !== listSequence) return;
+      for (const row of rows) {
+        labels.set(row.id, row.label);
+        $("start-list").append(startRow(row.label, "", () => open(row.id)));
       }
-      if (!data.results.length) $("search-status").textContent = "No embedded matches. You can still browse the library and graph.";
-    } catch(error) { if (ticket === epoch && request === searchSequence) $("search-status").textContent = error.message; }
+      $("start-status").textContent = total > rows.length
+        ? `Showing ${rows.length} of ${total}. Search may find others.` : `${total} ${many}.`;
+    } catch (error) { if (request === listSequence) $("start-status").textContent = error.message; }
+  }
+  $("start-tabs").onclick = event => { if (event.target.dataset.list) showList(event.target.dataset.list); };
+  /// A hit names its document and a place in it. The chunk's id is asked for when
+  /// a person opens the hit, and the document opens when no chunk is found.
+  async function openHit(hit) {
+    const selection = ++selectionSequence;
+    let id = null, problem = "";
+    if (hit.index !== null) {
+      notice();
+      try { ({id} = await api("/api/passage", {corpus:hit.corpus, parent:hit.parent, index:hit.index})); }
+      catch (error) {
+        if (selection !== selectionSequence) return;
+        if (error.code !== "NO_PASSAGE_INDEX") { notice(error.message); return; }
+        // No passage of this database can be found, but its documents can.
+        problem = error.message;
+      }
+    }
+    if (selection === selectionSequence && await open(id || hit.parent_id) && problem) notice(problem);
+  }
+  $("search-form").onsubmit = async event => {
+    event.preventDefault(); const request = ++searchSequence;
+    const text = $("search-query").value.trim(); if (!text) return;
+    const corpus = $("search-profile").value;
+    $("search-status").textContent = "Searching…";
+    $("search-results").replaceChildren();
+    try {
+      const {hits} = await api("/api/search", {corpus, text});
+      if (request !== searchSequence) return;
+      $("search-status").textContent = hits.length
+        ? `${hits.length} matches in ${CORPORA[corpus].many}. They come from the whole database, not just the map.`
+        : `No matches in ${CORPORA[corpus].many}. Only embedded text can be found.`;
+      for (const hit of hits) {
+        const part = hit.text.length > 180 ? hit.text.slice(0, 180) + "…" : hit.text;
+        $("search-results").append(startRow(labels.get(hit.parent_id) || hit.title, part, () => openHit(hit)));
+      }
+    } catch (error) { if (request === searchSequence) $("search-status").textContent = error.message; }
   };
+  function nothingOpened() {
+    selected = null; $("add-context").disabled = true;
+    $("reader-kind").textContent = "A shared point of reference"; $("reader-title").textContent = "Knowledge, in context.";
+    $("view-title").textContent = "Explore your knowledge";
+    $("reader-body").textContent = START;
+    for (const part of ["reader-meta", "reader-links", "reader-actions"]) $(part).replaceChildren();
+    $("reader-note").textContent = "";
+  }
   window.workspace = {
-    empty(message) { $("reader-title").textContent="Workspace unavailable"; $("reader-body").textContent=message; },
-    loading() { epoch++; searchSequence++; selected=null; $("add-context").disabled=true; $("library").replaceChildren(); $("search-results").replaceChildren(); $("search-status").textContent=""; $("reader-title").textContent="Loading workspace…"; $("reader-body").textContent=""; $("reader-meta").replaceChildren(); $("reader-links").replaceChildren(); },
-    loaded() { renderLibrary(); const root = M.library(snapshot(),"outline")[0]?.node; if (root && !pendingLink.node) selectNode(root.id); },
-    expanded() { renderLibrary(); },
-    node(id) { selectionSequence++; if (id) show("node",{id,...graph.getNodeAttributes(id)}); else {selected=null;$("add-context").disabled=true;} },
-    edge(id) { selectionSequence++; show("edge",{id,source:graph.source(id),target:graph.target(id),...graph.getEdgeAttributes(id)}); },
+    open, readText, notice,
+    unavailable(message) { nothingOpened(); $("reader-title").textContent = "Workspace unavailable"; $("reader-body").textContent = message; },
+    /// The counts are in the first reply, so an empty database is told at once.
+    started(data) {
+      const count = name => data.collections.find(c => c.name === name)?.count || 0;
+      let total = 0;
+      for (const button of $("start-tabs").children) {
+        const {rows, many} = CORPORA[button.dataset.list], held = count(rows);
+        button.textContent = `${many[0].toUpperCase()}${many.slice(1)} (${held})`; button.disabled = !held; total += held;
+      }
+      $("search-submit").disabled = !total;
+      $("collections").replaceChildren(...data.collections.map(c => el("div", `${c.name} · ${c.count}`)));
+      nothingOpened(); renderLibrary();
+      if (!total) $("reader-body").textContent = "This database holds no documents and no code files yet.";
+    },
+    changed() { renderLibrary(); },
+    node(id, again) { if (!again) selectionSequence++; notice(); if (id) show("node",{id,...graph.getNodeAttributes(id)}); else nothingOpened(); },
+    edge(id) { selectionSequence++; notice(); show("edge",{id,source:graph.source(id),target:graph.target(id),...graph.getEdgeAttributes(id)}); },
   };
   renderContext();
 })();

@@ -1,6 +1,6 @@
 //! Who may talk to the viewer (g9 step 2).
 //!
-//! The viewer is about to hold a person's credential for a remote endpoint, so
+//! The viewer holds a person's credential for a remote endpoint, so
 //! whatever talks to it on loopback has to prove itself. There are two
 //! attackers: another local user, who can open a loopback port, and any web
 //! site the person visits, which can make the browser send requests to it.
@@ -54,8 +54,6 @@
 //!
 //! Nothing here keeps out a program that can read the person's browser profile
 //! or this process.
-
-#![allow(dead_code)] // used from the next task on (g9 step 2)
 
 use crate::payload::BoundedJson;
 use anyhow::{Result, anyhow};
@@ -256,6 +254,14 @@ fn allowed_hosts_for(addr: &SocketAddr) -> Vec<String> {
         hosts.push(format!("localhost:{port}"));
         hosts.push(format!("127.0.0.1:{port}"));
         hosts.push(format!("[::1]:{port}"));
+    }
+    // A browser leaves the default port of `http` out of the header.
+    if port == 80 {
+        let bare: Vec<_> = hosts
+            .iter()
+            .filter_map(|host| host.strip_suffix(":80").map(str::to_owned))
+            .collect();
+        hosts.extend(bare);
     }
     hosts.sort();
     hosts.dedup();
@@ -1053,6 +1059,26 @@ mod tests {
         ] {
             let reply = fetch(&viewer.app, "/", &[("cookie", &cookie)]).await;
             assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{cookie}");
+        }
+    }
+
+    /// A browser leaves the default port of `http` out of the Host header.
+    #[test]
+    fn a_host_without_a_port_is_known_only_on_port_80() {
+        for (bind, bare) in [
+            ("127.0.0.1:80", true),
+            ("[::1]:80", true),
+            ("127.0.0.1:8080", false),
+            ("127.0.0.1:8088", false),
+            ("[::1]:8088", false),
+        ] {
+            let addr: SocketAddr = bind.parse().unwrap();
+            let hosts = allowed_hosts_for(&addr);
+            for name in ["127.0.0.1", "localhost", "[::1]"] {
+                assert_eq!(hosts.iter().any(|h| h == name), bare, "{name} on {bind}");
+                let full = format!("{name}:{}", addr.port());
+                assert!(hosts.contains(&full), "{full} on {bind}");
+            }
         }
     }
 

@@ -57,7 +57,8 @@ axum = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging"] }
-# Test certificates only.
+# `hades user` makes the key and the certificate of a client, so that no second
+# program is needed on the backend host (g9). Tests make theirs with it too.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rmcp = { version = "3.14", features = ["server", "transport-streamable-http-server"] }
 schemars = "1.1"
@@ -118,7 +119,8 @@ roxmltree = "0.21"
 # Date/time
 chrono = { version = "0.4", features = ["serde"] }
 
-# URL parsing
+# URL encoding
+urlencoding = "2"
 url = "2"
 
 # Tokio utilities (StreamReader for streaming downloads)
@@ -137,6 +139,11 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 # .gitignore / .ignore / .git/info/exclude / custom ignore files by default;
 # walkdir is no longer needed.
 ignore = "0.4"
+
+# A user's folder of kept copies (g13 step 2): safe calls that work relative to
+# an open folder and never follow a link, which std does not offer. The version
+# tempfile already locks.
+rustix = { version = "1", features = ["fs"] }
 
 # Tensor serialization
 safetensors = "0.7"

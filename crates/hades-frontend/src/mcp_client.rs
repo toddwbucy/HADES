@@ -55,17 +55,17 @@ const PROTOCOL_VERSION: &str = "2025-03-26";
 
 /// The code of a failure below the tool contract: TLS, HTTP or a reply that is
 /// not one.
-const TRANSPORT: &str = "TRANSPORT";
+pub const TRANSPORT: &str = "TRANSPORT";
 
 /// The code of an envelope that reports a failure and names no code.
 const TOOL_ERROR: &str = "TOOL_ERROR";
 
 /// The code of the endpoint's own refusal, which is plain text and no envelope.
 /// It has a code of its own because the viewer answers it with 403 (g9 step 2).
-const REFUSED: &str = "REFUSED";
+pub const REFUSED: &str = "REFUSED";
 
 /// The code of a JSON-RPC error whose text names none (g9 step 2).
-const RPC_ERROR: &str = "RPC_ERROR";
+pub const RPC_ERROR: &str = "RPC_ERROR";
 
 // ---------------------------------------------------------------------------
 // The identity folder
@@ -111,7 +111,7 @@ pub fn load_identity(dir: &Path) -> anyhow::Result<Identity> {
     check_folder(dir, user)?;
     let endpoint = dir.join("endpoint.crt");
     Ok(Identity {
-        token: read_token(&dir.join("client.token"))?,
+        token: read_token(&dir.join("client.token"), user)?,
         endpoint_certs: read_certs(&endpoint, user)?
             .with_context(|| format!("{} is missing", endpoint.display()))?,
         client: client_identity(dir, user)?,
@@ -165,7 +165,7 @@ fn client_identity(dir: &Path, user: u32) -> anyhow::Result<Option<ClientIdentit
     Ok(Some(ClientIdentity { chain, key }))
 }
 
-fn effective_user() -> u32 {
+pub(crate) fn effective_user() -> u32 {
     // SAFETY: geteuid takes no arguments and cannot fail.
     unsafe { libc::geteuid() }
 }
@@ -176,9 +176,10 @@ fn effective_user() -> u32 {
 ///
 /// The limit of this check: the folder may be reached through a link, the
 /// folders above it are not looked at, and the files are then opened by path.
-/// A link at the folder's own path, like a rename of the folder, can be changed
-/// only by someone who can write the folder above.
-fn check_folder(dir: &Path, user: u32) -> anyhow::Result<()> {
+/// So which folder the path leads to can be changed, by a link or a rename, by
+/// anyone who can write any folder on the way to it, the parent of a link's
+/// target included.
+pub(crate) fn check_folder(dir: &Path, user: u32) -> anyhow::Result<()> {
     let at = dir.display();
     let folder = match OpenOptions::new()
         .read(true)
@@ -200,7 +201,7 @@ fn check_folder(dir: &Path, user: u32) -> anyhow::Result<()> {
 }
 
 /// `owner` is who `path` belongs to, and `user` whom this process runs as.
-fn check_owner(path: &Path, owner: u32, user: u32) -> anyhow::Result<()> {
+pub(crate) fn check_owner(path: &Path, owner: u32, user: u32) -> anyhow::Result<()> {
     anyhow::ensure!(
         owner == user || owner == 0,
         "{} belongs to another user (uid {owner}), and the owner it needs is uid {user} or root",
@@ -210,7 +211,7 @@ fn check_owner(path: &Path, owner: u32, user: u32) -> anyhow::Result<()> {
 }
 
 /// Only the owner may write. `needed` is the mode the refusal names.
-fn check_not_writable(path: &Path, meta: &Metadata, needed: u32) -> anyhow::Result<()> {
+pub(crate) fn check_not_writable(path: &Path, meta: &Metadata, needed: u32) -> anyhow::Result<()> {
     let mode = meta.permissions().mode() & 0o777;
     anyhow::ensure!(
         mode & 0o022 == 0,
@@ -277,10 +278,20 @@ fn read_checked(
 }
 
 /// The token in `path`.
-fn read_token(path: &Path) -> anyhow::Result<Token> {
+///
+/// It must belong to `user` or to root, as `endpoint.crt` must, and nobody else
+/// may read it. For most processes the mode alone implies the owner: a private
+/// file that opens is our own. A process that runs as root opens any file, and
+/// there only the owner check stops it from sending a token that another
+/// account wrote (the coordinator's ruling on the token file's owner, g13
+/// step 1).
+fn read_token(path: &Path, user: u32) -> anyhow::Result<Token> {
     let at = path.display();
-    let mut bytes = read_checked(path, MAX_TOKEN_BYTES, |meta| check_private(path, meta))?
-        .with_context(|| format!("{at} is missing"))?;
+    let mut bytes = read_checked(path, MAX_TOKEN_BYTES, |meta| {
+        check_owner(path, meta.uid(), user)?;
+        check_private(path, meta)
+    })?
+    .with_context(|| format!("{at} is missing"))?;
     // One line break, the one an editor adds.
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
@@ -456,6 +467,10 @@ pub struct ToolError {
     pub message: String,
 }
 
+/// The request and the opening of the session have the same limit, and either
+/// can end first. A person reads one sentence for both.
+const NO_ANSWER_IN_TIME: &str = "The endpoint did not answer in time.";
+
 impl ToolError {
     fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
@@ -472,6 +487,9 @@ impl ToolError {
     /// URL is left out: it says nothing the caller does not know, and a query
     /// in it could.
     fn http(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            return Self::transport(NO_ANSWER_IN_TIME);
+        }
         Self::transport(format!("{:#}", anyhow::Error::new(error.without_url())))
     }
 
@@ -556,7 +574,7 @@ impl McpClient {
         };
         client.database = tokio::time::timeout(limit, client.open_session())
             .await
-            .map_err(|_| ToolError::transport("the session did not open in time"))??;
+            .map_err(|_| ToolError::transport(NO_ANSWER_IN_TIME))??;
         Ok(client)
     }
 
@@ -1370,6 +1388,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_token_file_of_another_user_is_refused_before_it_is_read() {
+        // As in the test above: this user's file, read as if for another one.
+        let user = effective_user();
+        if user == 0 {
+            return;
+        }
+        let dir = identity_dir(&[&made().cert]);
+        let token = dir.path().join("client.token");
+        assert!(read_token(&token, user).is_ok());
+        // An empty file is refused for its content once it is read, so a
+        // refusal for its owner came first.
+        std::fs::write(&token, "").unwrap();
+        let error = shown(&read_token(&token, user).err().unwrap());
+        assert!(error.contains("is empty"), "{error}");
+        let error = shown(&read_token(&token, user + 1).err().unwrap());
+        let expected = format!(
+            "{} belongs to another user (uid {user}), and the owner it needs is uid {} or root",
+            token.display(),
+            user + 1
+        );
+        assert!(error.contains(&expected), "{error}");
+    }
+
     #[tokio::test]
     async fn a_public_endpoint_file_in_a_private_folder_connects() {
         let pair = made();
@@ -1404,6 +1446,97 @@ mod tests {
         assert!(!presented.is_empty());
         let chain = [client.cert.der().clone(), second.cert.der().clone()];
         assert!(presented.iter().all(|seen| *seen == chain));
+    }
+
+    /// An endpoint whose map holds the one file that it was sent, chosen and not
+    /// yet kept.
+    fn one_file_answers(message: &Value) -> Reply {
+        static SENT: Mutex<Value> = Mutex::new(Value::Null);
+        let asked = &message["params"]["arguments"];
+        let mut sent = SENT.lock().unwrap();
+        let data = match message["params"]["name"].as_str() {
+            Some("home_apply") => {
+                *sent = asked["ops"][0].clone();
+                json!({"revision": 1,
+                    "applied": {"add": 1, "move": 0, "change": 0, "gone": 0, "back": 0}})
+            }
+            Some("home_list") => {
+                let mut rows = Vec::new();
+                if sent.is_object() {
+                    let mut row = sent["node"].clone();
+                    for (field, value) in [
+                        ("_key", sent["key"].clone()),
+                        ("parent", sent["parent"].clone()),
+                        ("name", sent["name"].clone()),
+                        ("present", json!(true)),
+                        ("upload", json!("wanted")),
+                    ] {
+                        row[field] = value;
+                    }
+                    rows.push(row);
+                }
+                json!({"revision": rows.len(), "rows": rows, "next": null,
+                    "limits": {"batch_ops": 500, "max_file": 1000}})
+            }
+            Some("home_choose") => json!({"choices": [], "more": false}),
+            Some("home_put") => json!({"held": true, "received": 1, "part_bytes": 1000}),
+            _ => return healthy(message),
+        };
+        envelope(message, data)
+    }
+
+    /// The mapper reaches the endpoint through this client, so it presents the
+    /// certificate too (g9 step 2), and so do `choose` and `upload` (g13 step 2).
+    /// Whole runs, from the command line on, against a listener that lets no
+    /// client in without one.
+    #[tokio::test]
+    async fn the_mapper_presents_the_certificate_in_its_identity_folder() {
+        use clap::Parser;
+        let (pair, client) = (made(), made());
+        let dir = identity_dir(&[&pair.cert]);
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("note.txt"), "x").unwrap();
+        let listener = serve(asking_server(&pair, true), one_file_answers).await;
+        let run = async |task: &[&str]| {
+            let mut args = vec![
+                "hades-viewer".as_ref(),
+                "map".as_ref(),
+                "--mcp-endpoint".as_ref(),
+                listener.url.as_ref(),
+                "--identity-dir".as_ref(),
+                dir.path().as_os_str(),
+            ];
+            args.extend(task.iter().map(std::ffi::OsStr::new));
+            let crate::Command::Map(args) = crate::Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("not the mapper");
+            };
+            crate::map::command(args, Some(home.path().as_os_str())).await
+        };
+
+        // The calls that only this run makes.
+        let runs: [(&[&str], &str); 3] = [
+            (&["--dry-run"], "home_list"),
+            (&["choose"], "home_choose"),
+            (&["upload"], "home_put"),
+        ];
+        for (task, _) in runs {
+            shown(&run(task).await.expect_err("a folder with no certificate"));
+        }
+        assert!(listener.presented.lock().unwrap().is_empty());
+        add_client(dir.path(), &[&client.cert], &client.key);
+        for (task, call) in runs {
+            assert_eq!(listener.calls_of(call), 0, "{task:?}");
+            run(task).await.unwrap();
+            assert!(listener.calls_of(call) > 0, "{task:?}");
+        }
+        let presented = listener.presented.lock().unwrap();
+        assert!(!presented.is_empty());
+        assert!(
+            presented
+                .iter()
+                .all(|seen| *seen == [client.cert.der().clone()])
+        );
     }
 
     #[tokio::test]
@@ -2008,7 +2141,9 @@ mod tests {
             .await
             .unwrap();
         let started = Instant::now();
-        assert_eq!(call_err(&client).await.code, "TRANSPORT");
+        let error = call_err(&client).await;
+        assert_eq!(error.code, "TRANSPORT");
+        assert_eq!(error.message, "The endpoint did not answer in time.");
         assert!(started.elapsed() >= limit && started.elapsed() < limit * 5);
         assert_eq!(listener.calls_of("home_list"), 1);
 
@@ -2017,7 +2152,8 @@ mod tests {
         let url = format!("https://{}/mcp", silent.local_addr().unwrap());
         let started = Instant::now();
         let connecting = McpClient::connect_within(&url, identity(&[&pair.cert]), limit);
-        shown(&connecting.await.err().unwrap());
+        let error = shown(&connecting.await.err().unwrap());
+        assert!(error.contains("did not answer in time"), "{error}");
         assert!(started.elapsed() < limit * 5);
     }
 }

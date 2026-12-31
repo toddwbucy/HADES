@@ -1,0 +1,300 @@
+{
+  "step": "s36",
+  "goal": "g7",
+  "date": "2026-12-26",
+  "what": "The MCP endpoint of the backend host moved from the shared ArangoDB login to one account per client. Two check users proved the wall and were removed. The laptop is the first user, with its own empty database.",
+  "runbook": "docs/superpowers/plans/2026-12-24-s36-deploy-g7.md, tasks D0 to D10, run on 2026-12-25 and 2026-12-26",
+  "host": "the backend host (ArangoDB behind two proxies, no fallback) and the laptop",
+  "revision": {
+    "before": "5766cce",
+    "after": "e39f71d20ee14a5d461ed2a82064282212285bf7"
+  },
+  "checks": [
+    {
+      "id": "start-limit",
+      "source": "D1 step 2",
+      "what": "the start limit, type and restart policy of the daemon's unit",
+      "expected": "a restart limit that leaves room for the switch and its rollback",
+      "got": {
+        "StartLimitIntervalUSec": "5min",
+        "StartLimitBurst": 3,
+        "Type": "simple",
+        "Restart": "on-failure",
+        "RestartUSec": "10s"
+      },
+      "result": "pass for these five values. The step itself ended in a stop, see the deviation arango-username."
+    },
+    {
+      "id": "authentication-on",
+      "source": "D1 step 5",
+      "what": "a request with no login on ArangoDB's own socket",
+      "expected": "401, with authentication on for Unix sockets and no TCP endpoint",
+      "got": {
+        "status": 401,
+        "authentication": true,
+        "authentication_unix_sockets": true,
+        "tcp_endpoint": false
+      },
+      "result": "pass"
+    },
+    {
+      "id": "proxy-version",
+      "source": "D1 step 6",
+      "what": "the checksums of both proxy binaries",
+      "expected": "the v0.1.0 build whose source was read",
+      "got": "both equal",
+      "result": "pass"
+    },
+    {
+      "id": "no-other-account-reaches-all",
+      "source": "D1 step 9",
+      "what": "the grants of every account on * and on _system",
+      "expected": "only root and the shared account hold rw or ro there",
+      "got": {
+        "accounts_other_than_root": 1,
+        "other_accounts_with_such_a_grant": 0
+      },
+      "result": "pass"
+    },
+    {
+      "id": "proxy-login-pass-through",
+      "source": "D2",
+      "what": "15 reads on three sockets: no login, a login that does not exist, the user API, and the shared login",
+      "expected": "401 for no login and for a wrong login, 200 for the shared login, and both proxies refuse the user API by themselves",
+      "got": {
+        "no_login": 401,
+        "wrong_login": 401,
+        "user_api_through_the_proxies": "403 with X-Arango-Proxy: refused",
+        "shared_login": 200
+      },
+      "result": "pass"
+    },
+    {
+      "id": "user-list-opens-named-databases-only",
+      "source": "D3 step 3",
+      "what": "the staged binary's hades user list against a fake ArangoDB with four databases",
+      "expected": "_system and the one database that the clients file names",
+      "got": {
+        "databases_opened": ["_system", "zz_trace_own"],
+        "outside": [],
+        "writes": []
+      },
+      "result": "pass"
+    },
+    {
+      "id": "commit-to-deploy",
+      "source": "D0 step 1, D3 steps 1 and 2, D6 step 3",
+      "what": "the build, the staged binary and the live binary",
+      "expected": "one binary, built from the commit to deploy in a clean clone",
+      "got": "the staged binary has the checksum that the build recorded, the live binary equals the staged one, and the revision file holds the commit",
+      "result": "pass. D3 step 1 ended in a stop after the build, see the deviation new-unit-files."
+    },
+    {
+      "id": "shared-account-none",
+      "source": "D4 step 1, D10 step 1",
+      "what": "the shared account's grant on each user's database",
+      "expected": "none, on all three right after they were made, and on the laptop's at the end",
+      "got": "none each time",
+      "result": "pass"
+    },
+    {
+      "id": "user-list",
+      "source": "D4 step 5",
+      "what": "hades user list against the real ArangoDB",
+      "expected": "three users with their tiers and databases, and no difference from ArangoDB",
+      "got": {
+        "users": 3,
+        "differences": 0,
+        "unfinished_setups": 0
+      },
+      "result": "pass"
+    },
+    {
+      "id": "socket-wall",
+      "source": "D4 step 6",
+      "what": "four logins against four databases on three sockets, two rounds",
+      "expected": "each login reads its own database and is refused the other three",
+      "got": {
+        "rows": 96,
+        "failed": 0
+      },
+      "result": "pass"
+    },
+    {
+      "id": "switch-unit",
+      "source": "D3 step 9",
+      "what": "the switch script's check as a systemd unit, and a second start beside a run",
+      "expected": "the check stops at the clients file that is not staged yet, and the second start is refused",
+      "got": {
+        "check_exit": 1,
+        "second_start_exit": 1,
+        "launcher": "REFUSED: a run is going",
+        "unit_afterwards": "inactive"
+      },
+      "result": "pass"
+    },
+    {
+      "id": "switch",
+      "source": "D6 steps 2 and 3",
+      "what": "the switch: new binary, users' clients file, accounts required, one restart",
+      "expected": "RESULT with exit 0, and a daemon that loaded three accounts",
+      "got": {
+        "result_line": "RESULT: S36 ENDED: switch 20261226-030703-1455677 exit 0",
+        "accounts": 3,
+        "HADES_MCP_REQUIRE_ACCOUNTS": true
+      },
+      "result": "pass. D6 step 3 ended in a stop on the viewer alone, see the deviation viewer-off."
+    },
+    {
+      "id": "claude-code-entry",
+      "source": "D5 step 5, D8",
+      "what": "Claude Code with the headers helper, first with the old token beside the old entry, then with the new token",
+      "expected": "a connection both times, one hades entry with no stored header, and orient reports laptop_kb",
+      "got": {
+        "helper_with_old_token": "connected",
+        "helper_with_new_token": "connected",
+        "entries": 1,
+        "stored_header": false,
+        "orient_database": "laptop_kb",
+        "the set-aside database": "refused, not held for this client"
+      },
+      "result": "pass"
+    },
+    {
+      "id": "mcp-wall",
+      "source": "D7 step 1",
+      "what": "three clients over MCP, from the laptop",
+      "expected": "each reads its own database when it names none, and is refused the other two and the set-aside database",
+      "got": {
+        "s36-check-a": { "own_served": true, "all_others_refused": true },
+        "s36-check-b": { "own_served": true, "all_others_refused": true },
+        "laptop": { "own_served": true, "all_others_refused": true, "empty": true },
+        "errors": 0
+      },
+      "result": "pass"
+    },
+    {
+      "id": "rotate",
+      "source": "D7 step 1",
+      "what": "the token that hades user rotate replaced",
+      "expected": "refused, and the new one works",
+      "got": {
+        "retired_tokens_refused": [true]
+      },
+      "result": "pass"
+    },
+    {
+      "id": "proxies-in-path",
+      "source": "D7 step 2",
+      "what": "the daemon's journal lines for the three users' databases",
+      "expected": "a reader route and a writer route for each, with no fallback",
+      "got": {
+        "route_lines": 6,
+        "lines_with_fallback": 0,
+        "tool_calls_logged": 27
+      },
+      "result": "pass"
+    },
+    {
+      "id": "check-users-removed",
+      "source": "D9 steps 1 and 2",
+      "what": "hades user remove for both check users, and one restart",
+      "expected": "both accounts deleted, and a daemon that loaded the laptop alone",
+      "got": {
+        "accounts_deleted": 2,
+        "accounts_loaded": 1
+      },
+      "result": "pass"
+    },
+    {
+      "id": "check-databases-dropped",
+      "source": "D9 steps 3 and 4",
+      "what": "the guarded drop of the two check databases, after the owner's second yes",
+      "expected": "both dropped on the connection that checked the mark, and none listed afterwards",
+      "got": {
+        "zz_s36_check_a": { "dropped": true, "listed_after": false, "same_connection": true },
+        "zz_s36_check_b": { "dropped": true, "listed_after": false, "same_connection": true }
+      },
+      "result": "pass"
+    },
+    {
+      "id": "final-wall",
+      "source": "D9 step 5, D10 step 1",
+      "what": "the laptop over MCP, and the laptop's and the shared login on three sockets",
+      "expected": "the laptop reads its own empty database and is refused the set-aside one, both check tokens are dead, and each login is refused the other's database",
+      "got": {
+        "laptop": { "own_served": true, "all_others_refused": true, "empty": true },
+        "retired_tokens_refused": [true, true],
+        "socket_rows": 12,
+        "socket_rows_failed": 0
+      },
+      "result": "pass"
+    },
+    {
+      "id": "viewer",
+      "source": "D6 step 3, D10 step 3",
+      "what": "the viewer's binary and its service",
+      "expected": "the binary unchanged, and the service active with a 401 for no password",
+      "got": {
+        "binary_unchanged": true,
+        "service": "inactive"
+      },
+      "result": "pass for the binary. The service was off by the owner's choice, see the deviation viewer-off."
+    },
+    {
+      "id": "reading-chat-key",
+      "source": "D1 step 16",
+      "what": "settings that the commit to deploy could refuse",
+      "expected": "no reading chat key that the new binary refuses, and a known probe_percent",
+      "got": {
+        "reading_chat.enabled": "absent",
+        "probe_percent": 40
+      },
+      "result": "pass"
+    }
+  ],
+  "deviations": [
+    {
+      "id": "arango-username",
+      "step": "D1 step 2",
+      "what": "The block expects ARANGO_USERNAME in the daemon's environment. On this host the name comes from the YAML file.",
+      "ruling": "harmless: no other step uses that line. A rerun of the block stops there again."
+    },
+    {
+      "id": "default-database",
+      "step": "between D1 and D2",
+      "what": "The runbook says that the daemon's default database stays the set-aside one. The owner ruled that the default is an empty database and that no user works in it. An empty database was made, on which the shared account holds ro, and HADES_DATABASE names it since before the switch.",
+      "ruling": "the owner's choice on the hub. D10 step 2 compares the default with its value right before the switch, and it is unchanged since then. The set-aside database was not changed."
+    },
+    {
+      "id": "viewer-off",
+      "step": "between D1 and D2",
+      "what": "The viewer refuses to start when its reading database is not the daemon's default. The owner turned it off. D6 step 3 and D10 step 3 therefore end in a stop on that one point.",
+      "ruling": "the owner's choice on the hub. This viewer reads with the shared login, which holds none on every user's database, so it cannot show one."
+    },
+    {
+      "id": "new-unit-files",
+      "step": "D3 step 1",
+      "what": "The block stops when a unit file changed since the last deploy. It named the three new hades-backup units, which are not installed. No file of the other binaries had changed.",
+      "ruling": "accepted by the owner before the task ran"
+    },
+    {
+      "id": "build-clone",
+      "step": "D0",
+      "what": "The build ran in a fresh clone, because the old clone on the host could not fetch and held local changes. The old clone was left alone.",
+      "ruling": "accepted"
+    },
+    {
+      "id": "client-certificate-trust",
+      "step": "D8",
+      "what": "Claude Code refused the endpoint's self-signed certificate in an ordinary session. NODE_EXTRA_CA_CERTS was added to the env block of its user settings.",
+      "ruling": "the owner's choice on the hub. A session that was open before the change has to be restarted."
+    }
+  ],
+  "after": {
+    "users": 1,
+    "laptop_database": "empty, for the home map and the first ingest (g13)",
+    "way_back": "the four .pre-s36 copies, the rollback script and its launcher stay on the host until the next deploy",
+    "not_covered": "No scored search ran on the new endpoint: the two search checks begin by creating a database, which a client with an account may not do."
+  }
+}

@@ -14,11 +14,12 @@ use serde_json::Value;
 use crate::config::HadesConfig;
 #[cfg(test)]
 use crate::cursor_mock;
+use crate::db::vector_rank::Ranking;
 use crate::db::{ArangoError, ArangoPool};
 pub(crate) use handlers::{db_graph_list, kg_create, kg_layout, kg_names};
 
 /// Maximum value accepted for `limit` parameters in dispatch handlers.
-const MAX_LIMIT: u32 = 1000;
+pub const MAX_LIMIT: u32 = 1000;
 
 /// `db.query`'s figures list length when the request names none (s15/g6
 /// design section 7): enough for a picture question to find its figure in the
@@ -73,8 +74,6 @@ fn validated_query_limit(limit: Option<u32>) -> Result<u32, HandlerError> {
     Ok(limit)
 }
 
-/// Work bound for exact scanning; memory is bounded independently by pages and top-K.
-const MAX_SCANNED_EMBEDDINGS: u64 = 100_000;
 // Conservative handler accounting: full-handler pilots peaked at 31.3 MiB (one)
 // and 72.1 MiB (four). Keep headroom for allocator/input variance; see
 // docs/bounded-retrieval.md. Transport queues and database RSS are separate.
@@ -181,6 +180,28 @@ pub enum HandlerError {
         reason: &'static str,
         detail: String,
     },
+
+    /// `home::put` does not store a file, for the named reason (g13 step 2).
+    ///
+    /// One stable code, `UPLOAD_REFUSED`. The message starts with the reason:
+    /// `off`, `not_mapped`, `gone`, `not_chosen`, `not_taken`, `too_large`,
+    /// `changed`, `out_of_order`, `hash_mismatch`, `quota`, `no_space`, `busy` or
+    /// `unavailable`. The detail never names the folder on the backend.
+    #[error("{reason}: {detail}")]
+    UploadRefused {
+        reason: &'static str,
+        detail: String,
+    },
+
+    /// `home::ingest` starts no read, for the named reason (g13 step 3).
+    ///
+    /// One stable code, `READ_REFUSED`. The message starts with the reason: `off`,
+    /// `model_bound`, `busy` or `unavailable`.
+    #[error("{reason}: {detail}")]
+    ReadRefused {
+        reason: &'static str,
+        detail: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -273,6 +294,10 @@ pub struct DbFigureParams {
     /// dispatch. Its default permits nothing.
     #[serde(skip)]
     pub scope: crate::figures::AttachScope,
+    /// The caller's folder of kept copies, where the source of a home map file is.
+    /// Set by the service from the transport, like `scope` (g13 step 3).
+    #[serde(skip)]
+    pub files: Option<crate::home::files::UserFiles>,
 }
 
 /// Indexed equality lookup; keys remain storage identities (#173).
@@ -412,10 +437,12 @@ pub struct DbCreateCollectionParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DbCreateIndexParams {
-    pub collection: String,
-    pub dimension: u32,
-    #[serde(default = "default_metric")]
-    pub metric: String,
+    /// One vector collection. Every one of them when absent (s32).
+    #[serde(default)]
+    pub collection: Option<String>,
+    /// Build now, also below the bar.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Params for `graph_embed.embed`.
@@ -817,6 +844,14 @@ pub enum DaemonCommand {
     #[serde(rename = "reading.propose")]
     ReadingPropose(crate::reading::Mutation),
 
+    // ── Workspaces (g8) ─────────────────────────────────────────────
+    #[serde(rename = "workspace.read")]
+    WorkspaceRead(crate::workspace::ReadRequest),
+    #[serde(rename = "workspace.write")]
+    WorkspaceWrite(crate::workspace::WriteRequest),
+    #[serde(rename = "workspace.decide")]
+    WorkspaceDecide(crate::workspace::DecideRequest),
+
     // ── System ──────────────────────────────────────────────────────
     #[serde(rename = "orient")]
     Orient(OrientParams),
@@ -846,6 +881,10 @@ pub enum DaemonCommand {
         /// [`DEFAULT_FIGURE_LIMIT`] (s15/g6).
         #[serde(default)]
         figure_limit: Option<u32>,
+        /// How the stored vectors are ranked: through the vector index where
+        /// one is ready (`auto`, the default), or by the scan (`exact`) (s32).
+        #[serde(default)]
+        ranking: Ranking,
     },
 
     #[serde(rename = "db.aql")]
@@ -1048,6 +1087,22 @@ pub enum DaemonCommand {
     /// Apply one batch of changes to the home folder map. Provisioning tier.
     #[serde(rename = "home.apply")]
     HomeApply(crate::home::model::ApplyParams),
+    /// Set and remove choices of what is read, and list them (g13 step 2).
+    /// Provisioning tier.
+    #[serde(rename = "home.choose")]
+    HomeChoose(crate::home::model::ChooseParams),
+    /// Take one part of a chosen file, or say whether its copy is held (g13 step
+    /// 2). Provisioning tier.
+    #[serde(rename = "home.put")]
+    HomePut(crate::home::model::PutParams),
+    /// Read the chosen files whose copies are held, or count them (g13 step 3).
+    /// Provisioning tier, a dry run too.
+    #[serde(rename = "home.ingest")]
+    HomeIngest(crate::home::model::IngestParams),
+    /// Remove what was read from files that are gone or not chosen (g13 step 3).
+    /// Provisioning tier, a dry run too.
+    #[serde(rename = "home.forget")]
+    HomeForget(crate::home::model::ForgetParams),
 
     // ── Codebase ────────────────────────────────────────────────────
     #[serde(rename = "codebase.stats")]
@@ -1060,7 +1115,7 @@ pub enum DaemonCommand {
 
 /// Access tier for daemon commands.
 ///
-/// Partitions the command vocabulary into three tiers:
+/// Partitions the command vocabulary into these tiers:
 ///
 /// - **Agent**: Safe for model/AI agent use. Bounded operations with
 ///   predictable cost and no raw query injection. This is the closed
@@ -1070,6 +1125,8 @@ pub enum DaemonCommand {
 ///   destructive operations. Never exposed to model agents.
 /// - **Internal**: System bookkeeping (health, stats). Safe for any
 ///   caller but not part of the model-facing vocabulary.
+/// - **Provisioning**, **Workspace**, **Commit**: each a tier of its own, so
+///   that a transport can grant exactly it and nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccessTier {
@@ -1092,6 +1149,34 @@ pub enum AccessTier {
     /// `ProvisioningLimits` naming which database prefixes and which directories
     /// are in bounds.
     Provisioning,
+    /// Writes that land only in the four workspace collections (g8).
+    ///
+    /// Separated the way [`AccessTier::Provisioning`] is, so a transport can
+    /// grant exactly this: a scratch surface to write on, and no write to the
+    /// graph.
+    Workspace,
+    /// Deciding a proposal, and erasing a workspace (g8). In this build step it
+    /// holds only the second.
+    ///
+    /// Separated from [`AccessTier::Workspace`] because the two go to different
+    /// credentials: an agent writes a workspace, and only the credential that
+    /// owns the database decides.
+    Commit,
+}
+
+/// Where a command's writes land (g8). It holds an agent's credential to the
+/// workspace collections, whatever tier a command was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteScope {
+    /// Changes nothing in any database. A read that calls the embedder or the
+    /// extractor counts as this.
+    None,
+    /// Writes only the `hades_ws_` collections.
+    Workspace,
+    /// Anything else: the graph, the task board, a schema, a collection, a database.
+    /// Also work on the host, such as a scan of its files, by a command that
+    /// writes no database.
+    Other,
 }
 
 impl DaemonCommand {
@@ -1111,6 +1196,13 @@ impl DaemonCommand {
     /// - `task.*` (all task management)
     /// - `smell.stored_report`, `link_code_smell`
     /// - `orient`, `codebase.stats`
+    /// - `workspace.read`
+    ///
+    /// **Workspace** — writes that land only in the four workspace collections:
+    /// - `workspace.write`
+    ///
+    /// **Commit** — deciding a proposal, and erasing a workspace:
+    /// - `workspace.decide`
     ///
     /// **Admin** — raw AQL, schema mutation, filesystem scans, destructive operations:
     /// - `smell.check`, `smell.verify`, `smell.report` (local filesystem access)
@@ -1121,6 +1213,11 @@ impl DaemonCommand {
     ///
     /// **Internal** — system diagnostics, no model relevance:
     /// - `status`, `db.health`, `db.stats`, `db.collections`, `db.graph.list`
+    // A catch-all arm would give a new command a tier that nobody chose (g8).
+    #[deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::match_wildcard_for_single_variants
+    )]
     pub fn access_tier(&self) -> AccessTier {
         match self {
             Self::ReadingRead(_) | Self::ReadingCapabilities {} => AccessTier::Agent,
@@ -1130,6 +1227,11 @@ impl DaemonCommand {
             | Self::ReadingUpload(_)
             | Self::ReadingExtract { .. }
             | Self::ReadingMutate(_) => AccessTier::Admin,
+
+            // ── Workspaces (g8) ───────────────────────────────────
+            Self::WorkspaceRead(_) => AccessTier::Agent,
+            Self::WorkspaceWrite(_) => AccessTier::Workspace,
+            Self::WorkspaceDecide(_) => AccessTier::Commit,
 
             // ── Agent: bounded reads ──────────────────────────────
             Self::Orient(_) => AccessTier::Agent,
@@ -1198,6 +1300,14 @@ impl DaemonCommand {
             Self::HomeList(_) => AccessTier::Agent,
             // It writes, and only the mapper of the database's owner sends it.
             Self::HomeApply(_) => AccessTier::Provisioning,
+            // What is read is the person's to decide, and so is what is sent. An
+            // agent's entry has the tier `read` and is refused both (g13 step 2).
+            // `home.choose` with nothing to change only lists, and stays here: an
+            // agent reads the choices as rows.
+            Self::HomeChoose(_) | Self::HomePut(_) => AccessTier::Provisioning,
+            // When the files are read, and what is forgotten, is the person's too. A
+            // dry run names files and what hangs on them, for the same person only.
+            Self::HomeIngest(_) | Self::HomeForget(_) => AccessTier::Provisioning,
 
             // ── Admin: raw AQL ────────────────────────────────────
             Self::DbAql(_) => AccessTier::Admin,
@@ -1239,6 +1349,133 @@ impl DaemonCommand {
         }
     }
 
+    /// Where this command's writes land (g8).
+    ///
+    /// `None` is claimed only for a handler read down to the calls it makes.
+    /// When in doubt the answer is `Other`, which costs an agent's credential
+    /// the command and no other caller anything.
+    // A catch-all arm would let a new command through unread, as for the tier.
+    #[deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::match_wildcard_for_single_variants
+    )]
+    pub fn write_scope(&self) -> WriteScope {
+        match self {
+            // ── Workspaces (g8) ───────────────────────────────────
+            Self::WorkspaceWrite(_) | Self::WorkspaceDecide(_) => WriteScope::Workspace,
+
+            // ── Reading desk ──────────────────────────────────────
+            Self::ReadingOpen(_)
+            | Self::ReadingOpenOrResume(_)
+            | Self::ReadingUpload(_)
+            | Self::ReadingExtract { .. }
+            | Self::ReadingMutate(_)
+            | Self::ReadingPropose(_) => WriteScope::Other,
+
+            // ── Database ──────────────────────────────────────────
+            // `db.aql` refuses mutating keywords by scanning the text. That is
+            // a filter and not a guarantee, so it does not count as a read.
+            Self::DbAql(_)
+            | Self::DbInsert(_)
+            | Self::DbUpdate(_)
+            | Self::DbDelete(_)
+            | Self::DbPurge(_)
+            | Self::DbCreateCollection(_)
+            | Self::DbCreateIndex(_)
+            | Self::DbCreateDatabase(_)
+            | Self::DbSchemaInit(_)
+            | Self::DbGraphCreate(_)
+            | Self::DbGraphDrop(_)
+            | Self::DbGraphMaterialize(_) => WriteScope::Other,
+
+            // ── Authored graph and ingest ─────────────────────────
+            Self::KgCreate(_) | Self::KgAddNode(_) | Self::KgAddEdge(_) | Self::IngestStart(_) => {
+                WriteScope::Other
+            }
+
+            // ── Home map (g13 step 1) ─────────────────────────────
+            // The mapper sends it with the person's credential. An agent only
+            // reads the map (g13 design, "MCP operations").
+            Self::HomeApply(_)
+            | Self::HomeChoose(_)
+            | Self::HomePut(_)
+            | Self::HomeIngest(_)
+            | Self::HomeForget(_) => WriteScope::Other,
+
+            // ── Task board ────────────────────────────────────────
+            // `task.dep` only shows blockers when it names neither `add` nor
+            // `remove`. The scope is the command's and not the call's.
+            Self::TaskCreate(_)
+            | Self::TaskUpdate(_)
+            | Self::TaskClose(_)
+            | Self::TaskStart(_)
+            | Self::TaskReview(_)
+            | Self::TaskApprove(_)
+            | Self::TaskBlock(_)
+            | Self::TaskUnblock(_)
+            | Self::TaskHandoff(_)
+            | Self::TaskDep(_) => WriteScope::Other,
+
+            // ── Smells ────────────────────────────────────────────
+            // The three scans write no database. They run work on the host,
+            // which is no agent's either.
+            Self::LinkCodeSmell(_)
+            | Self::SmellCheck(_)
+            | Self::SmellVerify(_)
+            | Self::SmellReport(_) => WriteScope::Other,
+
+            // ── Reads ─────────────────────────────────────────────
+            Self::ReadingRead(_)
+            | Self::ReadingCapabilities {}
+            | Self::WorkspaceRead(_)
+            | Self::HomeList(_)
+            | Self::Orient(_)
+            | Self::Status(_)
+            | Self::DbQuery { .. }
+            | Self::DbGet(_)
+            | Self::DbFigure(_)
+            | Self::DbLookup(_)
+            | Self::DbList(_)
+            | Self::DbCount(_)
+            | Self::DbCollections {}
+            | Self::DbStats {}
+            | Self::DbHealth(_)
+            | Self::DbCheck(_)
+            | Self::DbRecent(_)
+            | Self::DbGraphTraverse(_)
+            | Self::DbGraphShortestPath(_)
+            | Self::DbGraphNeighbors(_)
+            | Self::DbGraphList {}
+            | Self::DbSchemaList {}
+            | Self::DbSchemaShow(_)
+            | Self::DbSchemaVersion {}
+            | Self::EmbedText { .. }
+            | Self::GraphEmbedEmbed(_)
+            | Self::GraphEmbedNeighbors(_)
+            | Self::TaskList(_)
+            | Self::TaskShow(_)
+            | Self::TaskContext(_)
+            | Self::TaskHandoffShow(_)
+            | Self::TaskLog(_)
+            | Self::TaskSessions(_)
+            | Self::TaskUsage(_)
+            | Self::TaskGraphIntegration(_)
+            | Self::SmellStoredReport(_)
+            | Self::IngestStatus(_)
+            | Self::CodebaseStats(_) => WriteScope::None,
+        }
+    }
+
+    /// The name this command has on the wire, such as `db.query`.
+    ///
+    /// Read back from serde, so it cannot differ from the name a request used.
+    pub fn wire_name(&self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|sent| sent["command"].as_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
     /// Whether this command is safe for model/AI agent invocation.
     pub fn is_agent_safe(&self) -> bool {
         self.access_tier() == AccessTier::Agent
@@ -1261,9 +1498,6 @@ fn default_task_type() -> String {
 fn default_priority() -> String {
     "medium".to_string()
 }
-fn default_metric() -> String {
-    "cosine".to_string()
-}
 
 // ---------------------------------------------------------------------------
 // Dispatch
@@ -1280,6 +1514,17 @@ pub async fn dispatch(
     cmd: DaemonCommand,
 ) -> Result<Value, DispatchError> {
     match cmd {
+        // ── Workspaces (g8) ──────────────────────────────────────────
+        DaemonCommand::WorkspaceRead(p) => {
+            crate::workspace::read(pool, p).await.map_err(Into::into)
+        }
+        DaemonCommand::WorkspaceWrite(p) => {
+            crate::workspace::write(pool, p).await.map_err(Into::into)
+        }
+        DaemonCommand::WorkspaceDecide(p) => {
+            crate::workspace::decide(pool, p).await.map_err(Into::into)
+        }
+
         DaemonCommand::ReadingRead(p) => crate::reading::read(pool, p).await.map_err(Into::into),
         DaemonCommand::ReadingCapabilities {} => crate::reading::capabilities(config)
             .await
@@ -1306,6 +1551,12 @@ pub async fn dispatch(
         // ── Home map (g13 step 1) ──────────────────────────────────────
         DaemonCommand::HomeList(p) => crate::home::list(pool, p).await.map_err(Into::into),
         DaemonCommand::HomeApply(p) => crate::home::apply(pool, p).await.map_err(Into::into),
+        DaemonCommand::HomeChoose(p) => crate::home::choose(pool, p).await.map_err(Into::into),
+        DaemonCommand::HomePut(p) => crate::home::put(pool, p).await.map_err(Into::into),
+        DaemonCommand::HomeIngest(p) => crate::home::ingest(pool, config, p)
+            .await
+            .map_err(Into::into),
+        DaemonCommand::HomeForget(p) => crate::home::forget(pool, p).await.map_err(Into::into),
 
         DaemonCommand::GraphEmbedEmbed(params) => {
             handlers::graph_embed_embed(pool, &params.node_id)
@@ -1335,11 +1586,9 @@ pub async fn dispatch(
         )
         .await
         .map_err(DispatchError::Handler),
-        DaemonCommand::DbFigure(params) => {
-            handlers::db_figure(pool, config, &params.figure_key, &params.scope)
-                .await
-                .map_err(DispatchError::Handler)
-        }
+        DaemonCommand::DbFigure(params) => handlers::db_figure(pool, config, &params)
+            .await
+            .map_err(DispatchError::Handler),
         DaemonCommand::DbCount(params) => handlers::db_count(pool, &params.collection)
             .await
             .map_err(DispatchError::Handler),
@@ -1408,7 +1657,7 @@ pub async fn dispatch(
                 .await
                 .map_err(DispatchError::Handler)
         }
-        DaemonCommand::DbPurge(params) => handlers::db_purge(pool, &params.document_id)
+        DaemonCommand::DbPurge(params) => handlers::db_purge(pool, &params.document_id, None)
             .await
             .map_err(DispatchError::Handler),
         DaemonCommand::DbCreateCollection(params) => {
@@ -1417,7 +1666,7 @@ pub async fn dispatch(
                 .map_err(DispatchError::Handler)
         }
         DaemonCommand::DbCreateIndex(params) => {
-            handlers::db_create_index(pool, &params.collection, params.dimension, &params.metric)
+            handlers::db_create_index(pool, config, params.collection.as_deref(), params.force)
                 .await
                 .map_err(DispatchError::Handler)
         }
@@ -1610,6 +1859,7 @@ pub async fn dispatch(
             rerank,
             structural,
             figure_limit,
+            ranking,
         } => {
             let limit = validated_query_limit(limit).map_err(DispatchError::Handler)?;
             handlers::db_query(
@@ -1622,6 +1872,7 @@ pub async fn dispatch(
                 rerank,
                 structural,
                 figure_limit.unwrap_or(DEFAULT_FIGURE_LIMIT),
+                ranking,
             )
             .await
             .map_err(DispatchError::Handler)
@@ -1691,15 +1942,43 @@ pub async fn dispatch(
 // Native handlers
 // ---------------------------------------------------------------------------
 
+/// The handler behind `db.purge`, for the readings of the home map (g13 step 3): one
+/// document or code file with everything that was made from it.
+pub(crate) async fn purge_document(pool: &ArangoPool, id: &str) -> Result<Value, HandlerError> {
+    handlers::db_purge(pool, id, None).await
+}
+
+/// [`purge_document`], only while `held` still holds. Whether it did: when not,
+/// nothing was removed.
+pub(crate) async fn purge_document_while(
+    pool: &ArangoPool,
+    id: &str,
+    held: &Held<'_>,
+) -> Result<bool, HandlerError> {
+    let answer = handlers::db_purge(pool, id, Some(held)).await?;
+    Ok(answer["deleted"]["same"] == true)
+}
+
+/// What a purge was decided by: the rows of `collection`, as `[_key, _rev]` in the
+/// order of the keys.
+pub(crate) struct Held<'a> {
+    pub collection: &'static str,
+    pub rows: &'a serde_json::Value,
+}
+
 mod handlers {
     use serde_json::{Value, json};
 
-    use super::{HandlerError, KgAddEdgeParams, KgAddNodeParams, MAX_SCANNED_EMBEDDINGS};
+    use super::{HandlerError, Held, KgAddEdgeParams, KgAddNodeParams};
     use crate::db::ArangoPool;
     use crate::db::collections::CollectionProfile;
     use crate::db::crud::{self, CollectionInfo, count_collection, list_collections};
     use crate::db::index;
     use crate::db::query::{self, ExecutionTarget};
+    use crate::db::vector_index::{self, VectorSource};
+    use crate::db::vector_rank::{
+        self, MAX_SCANNED_EMBEDDINGS, RankError, RankRequest, Ranked, Ranking,
+    };
 
     // ── Provisioning handlers ───────────────────────────────────────
 
@@ -1873,14 +2152,18 @@ mod handlers {
     /// [`crate::figures::fetch_document_figure`]. A refusal names its reason, the
     /// figure key and `source_rel`. The absolute path goes to the server log
     /// only: the response and the refusal reach network agents.
+    ///
+    /// The document of a home map file has no path. Its file is found through the map,
+    /// and the kept copy gets a name for this one call. That name's folder is then all
+    /// that the call may read (g13 step 3).
     pub async fn db_figure(
         pool: &ArangoPool,
         config: &crate::config::HadesConfig,
-        figure_key: &str,
-        scope: &crate::figures::AttachScope,
+        params: &super::DbFigureParams,
     ) -> Result<Value, HandlerError> {
-        use crate::figures::{FIGURE_BASE64_BUDGET, FigureRefusal, fetch_file_figure};
+        use crate::figures::{AttachScope, FIGURE_BASE64_BUDGET, FigureRefusal, fetch_file_figure};
         use base64::Engine as _;
+        let figure_key = params.figure_key.as_str();
 
         if figure_key.is_empty() || figure_key.contains('/') {
             return Err(HandlerError::InvalidParameter {
@@ -1903,7 +2186,7 @@ mod handlers {
                    LET d = DOCUMENT(CONCAT(@metadata, '/', f[@fk])) \
                    RETURN { figure_key: f._key, parent_key: f[@fk], kind: f.kind, \
                             image_sha256: f.image_sha256, page_no: f.page_no, bbox: f.bbox, \
-                            content_hash: d.content_hash, \
+                            content_hash: d.content_hash, source: d.source, \
                             source_path: d.source_path, source_rel: d.source_rel }";
         let bind = json!({
             "@figures": figures_col,
@@ -1935,13 +2218,38 @@ mod handlers {
             .ok_or_else(not_found)?;
 
         let text = |field: &str| found.get(field).and_then(Value::as_str);
-        let source_rel = safe_source_rel(&found["source_rel"]);
+        let mut source_rel = safe_source_rel(&found["source_rel"]);
+        let mut home = None;
+        if text("source") == Some(crate::home::HOME_SOURCE) {
+            let document = format!(
+                "{}/{}",
+                profile.metadata,
+                text("parent_key").unwrap_or_default()
+            );
+            let source = crate::home::place::source_of(pool, &document).await?;
+            source_rel = json!(source.as_ref().and_then(|source| source.place.as_ref()));
+            home = Some(source);
+        }
         let refuse = |refusal: FigureRefusal| {
             let place = match source_rel.as_str() {
                 Some(rel) => format!("figure '{figure_key}' (source_rel '{rel}')"),
                 None => format!("figure '{figure_key}'"),
             };
             let detail = match &refusal {
+                FigureRefusal::Missing if let Some(source) = &home => {
+                    let gone = "its file is no longer on the home map";
+                    let why = source.as_ref().map_or(gone, |source| source.why_no_copy());
+                    format!("{place}: {why}")
+                }
+                FigureRefusal::Changed if home.is_some() => format!(
+                    "{place}: the file changed since it was read, and the next home_ingest \
+                     reads it again"
+                ),
+                FigureRefusal::PictureNotYielded if home.is_some() => format!(
+                    "{place}: the file is unchanged since it was read but no longer yields \
+                     this picture, as after an extractor upgrade; a home_ingest with \
+                     older_than stores its figures again"
+                ),
                 FigureRefusal::OutsideAttachRoot => format!(
                     "{place} is not under a folder this endpoint may read pictures from \
                      (--mcp-attach-root)"
@@ -1970,9 +2278,35 @@ mod handlers {
             }
         };
 
+        // Held until the picture is made: dropping it takes the name off the disk.
+        let mut copy = None;
+        if let Some(source) = &home {
+            let Some(source) = source else {
+                return Err(refuse(FigureRefusal::Missing));
+            };
+            copy = match source.copy(pool, params.files.as_ref()).await {
+                Ok(Some(copy)) => Some(copy),
+                Ok(None) => return Err(refuse(FigureRefusal::Missing)),
+                Err(()) => {
+                    return Err(refuse(FigureRefusal::Unavailable(
+                        "this endpoint cannot open the copies of this database's home map".into(),
+                    )));
+                }
+            };
+        }
+        let (source_path, scope) = match &copy {
+            Some(copy) => {
+                let folder = copy.path().parent().map(std::path::Path::to_owned);
+                let scope = AttachScope::Roots(folder.into_iter().collect());
+                (copy.path().to_str(), scope)
+            }
+            None => (text("source_path"), params.scope.clone()),
+        };
+        let scope = &scope;
+
         let fetched = match text("kind") {
             Some("file") => {
-                let Some(source_path) = text("source_path") else {
+                let Some(source_path) = source_path else {
                     // Its document is gone, or predates `source_path` being
                     // recorded: there is no file to read.
                     return Err(refuse(FigureRefusal::Missing));
@@ -1993,7 +2327,7 @@ mod handlers {
                 .map_err(|refusal| (source_path, refusal))
             }
             Some("figure") => {
-                let Some(source_path) = text("source_path") else {
+                let Some(source_path) = source_path else {
                     return Err(refuse(FigureRefusal::Missing));
                 };
                 render_pdf_figure(config, &found, source_path, scope)
@@ -2010,7 +2344,9 @@ mod handlers {
         let fetched = match fetched {
             Ok(fetched) => fetched,
             Err((source_path, refusal)) => {
-                // The absolute path is for the operator, not the agent.
+                // The absolute path is for the operator, not the agent. The name of a
+                // copy is gone in a moment and tells nothing.
+                let source_path = home.is_none().then_some(source_path);
                 tracing::info!(
                     figure_key,
                     source_path,
@@ -2721,14 +3057,18 @@ mod handlers {
     }
 
     /// Cascade-delete a document and its related chunks/embeddings.
-    pub async fn db_purge(pool: &ArangoPool, document_id: &str) -> Result<Value, HandlerError> {
+    pub async fn db_purge(
+        pool: &ArangoPool,
+        document_id: &str,
+        held: Option<&Held<'_>>,
+    ) -> Result<Value, HandlerError> {
         let (col, key) = parse_node_id(document_id)?;
 
         // Codebase files own an extended collection set (symbols + four edge
         // collections) beyond the base metadata/chunks/embeddings triple.
         // Cascade to all of them so purge never leaves orphan symbols/edges.
         if col == crate::db::collections::CODEBASE.files {
-            return db_purge_codebase_file(pool, document_id, key).await;
+            return db_purge_codebase_file(pool, document_id, key, held).await;
         }
 
         let profile = CollectionProfile::find_by_metadata(col).ok_or_else(|| {
@@ -2797,6 +3137,7 @@ mod handlers {
 
         // One query, so the whole cascade commits or none of it does.
         let aql = format!("{} RETURN {{ {} }}", lets.join(" "), fields.join(", "));
+        let aql = only_while(aql, &mut bind, held);
         let result = query::query_single(pool, &aql, Some(&bind), ExecutionTarget::Writer)
             .await
             .map_err(|e| HandlerError::Query {
@@ -2834,6 +3175,7 @@ mod handlers {
         pool: &ArangoPool,
         document_id: &str,
         key: &str,
+        held: Option<&Held<'_>>,
     ) -> Result<Value, HandlerError> {
         use crate::db::collections::CODEBASE;
 
@@ -2858,7 +3200,7 @@ mod handlers {
                      symbols: LENGTH(syms), defines_edges: LENGTH(defs), calls_edges: LENGTH(calls), \
                      implements_edges: LENGTH(impls), imports_edges: LENGTH(imps) }";
 
-        let bind = json!({
+        let mut bind = json!({
             "@files": CODEBASE.files,
             "@chunks": CODEBASE.chunks,
             "@embs": CODEBASE.embeddings,
@@ -2871,7 +3213,8 @@ mod handlers {
             "key": key,
         });
 
-        let result = query::query_single(pool, aql, Some(&bind), ExecutionTarget::Writer)
+        let aql = only_while(aql.to_owned(), &mut bind, held);
+        let result = query::query_single(pool, &aql, Some(&bind), ExecutionTarget::Writer)
             .await
             .map_err(|e| HandlerError::Query {
                 context: format!("codebase purge AQL failed for '{document_id}'"),
@@ -2903,6 +3246,31 @@ mod handlers {
         }))
     }
 
+    /// Make each removal of a purge query depend on [`Held`], within that query.
+    ///
+    /// The empty removal from the held collection is what makes this hold: it takes
+    /// a write lock there, so a writer that locks the collection exclusively cannot
+    /// commit between the look at its rows and the end of the removals. It waits for
+    /// this one query and no longer.
+    fn only_while(aql: String, bind: &mut Value, held: Option<&Held<'_>>) -> String {
+        let Some(held) = held else {
+            return aql;
+        };
+        bind["@held"] = json!(held.collection);
+        bind["rows"] = held.rows.clone();
+        // One row more than was held is enough to see that rows came.
+        bind["most"] = json!(held.rows.as_array().map_or(0, Vec::len) + 1);
+        let aql = aql.replace(" REMOVE ", " FILTER same REMOVE ").replacen(
+            "RETURN { ",
+            "RETURN { same: same, ",
+            1,
+        );
+        format!(
+            "LET same = (FOR c IN @@held SORT c._key LIMIT @most RETURN [c._key, c._rev]) == @rows \
+             LET writer = (FOR k IN [] REMOVE k IN @@held) {aql}"
+        )
+    }
+
     /// Create a new collection.
     pub async fn db_create_collection(
         pool: &ArangoPool,
@@ -2930,49 +3298,30 @@ mod handlers {
             })
     }
 
-    /// Create a vector index on a collection.
+    /// Build, rebuild, drop or keep vector indexes by the rule (s32).
+    ///
+    /// The shape of the index comes from the stored rows, so the caller names
+    /// no dimension or metric that could disagree with them.
     pub async fn db_create_index(
         pool: &ArangoPool,
-        collection: &str,
-        dimension: u32,
-        metric: &str,
+        config: &crate::config::HadesConfig,
+        collection: Option<&str>,
+        force: bool,
     ) -> Result<Value, HandlerError> {
-        let vm = match metric {
-            "cosine" => index::VectorMetric::Cosine,
-            "l2" | "euclidean" => index::VectorMetric::L2,
-            "dotproduct" | "innerProduct" => index::VectorMetric::InnerProduct,
-            other => {
-                return Err(HandlerError::InvalidParameter {
-                    name: "metric".into(),
-                    reason: format!(
-                        "unknown metric '{other}' — expected 'cosine', 'l2', or 'dotproduct'"
-                    ),
-                });
+        let cfg = &config.vector_index;
+        let reports = match collection {
+            Some(collection) => {
+                vector_index::check_collection(collection).map_err(|reason| {
+                    HandlerError::InvalidParameter {
+                        name: "collection".into(),
+                        reason,
+                    }
+                })?;
+                vec![vector_index::ensure(pool, cfg, collection, force).await]
             }
+            None => vector_index::ensure_all(pool, cfg, force).await,
         };
-
-        let info = index::create_vector_index(
-            pool,
-            collection,
-            "embedding", // standard field name across all collection profiles
-            dimension,
-            None, // auto-calculate nLists
-            10,   // default nProbe
-            vm,
-        )
-        .await
-        .map_err(|e| HandlerError::Query {
-            context: format!("failed to create vector index on '{collection}'"),
-            source: e,
-        })?;
-
-        Ok(json!({
-            "id": info.id,
-            "collection": collection,
-            "type": info.index_type,
-            "fields": info.fields,
-            "params": info.params,
-        }))
+        Ok(json!({ "indexes": reports }))
     }
 
     // ── Graph embed handlers ──────────────────────────────────────────
@@ -5976,9 +6325,10 @@ mod handlers {
 
     /// Semantic search over a collection profile.
     ///
-    /// Two-phase vector search that needs no vector index:
     /// 1. Embed the query text (`retrieval.query` task, not `passage`).
-    /// 2. Fetch stored embedding vectors + keys (compact, no text).
+    /// 2. Take candidate rows from the vector index where one is ready, and
+    ///    every stored row where none is (s32). `ranking` and `ranking_reason`
+    ///    in the response say which ran and why.
     /// 3. Cosine-similarity in Rust, take top-K.
     /// 4. Batch-fetch chunk text + metadata for the top-K only.
     /// 5. Optional hybrid keyword rerank, then optional structural fusion.
@@ -5998,6 +6348,7 @@ mod handlers {
         rerank: bool,
         structural: bool,
         figure_limit: u32,
+        ranking: Ranking,
     ) -> Result<Value, HandlerError> {
         use crate::persephone::embedding::EmbeddingClient;
 
@@ -6082,6 +6433,8 @@ mod handlers {
                 "result_count": result.items.len(), "results": result.items,
                 "scanned": result.scanned, "embedding_profile_state": "ready",
                 "embedding_binding": result.binding,
+                // Managed databases keep the exact scan (s32).
+                "ranking": "exact", "ranking_reason": "managed_database",
                 "hybrid_applied": false,
                 "structural_applied": false, "structural_reason": "not_requested",
                 // s15/g6 design section 9: the managed path stores no figures
@@ -6128,43 +6481,26 @@ mod handlers {
             "embedded query"
         );
 
-        // Exact streaming scan: the row cap is a work budget, not a memory estimate.
+        // The index or the scan, whichever `rank` picks (s32). Its source and
+        // the task above come from the one resolved profile, so a search
+        // cannot query a collection with another collection's adapter.
         let fk = profile.foreign_key;
-        let fetch_aql = format!(
-            "FOR emb IN @@embeddings RETURN {{ chunk_key: emb.chunk_key, \
-             {fk}: emb.{fk}, model: emb.model, dimension: emb.dimension, embedding: emb.embedding }}"
-        );
-        let limits = query::FoldLimits {
-            batch_size: 4,
-            response_bytes: 256 * 1024,
-            max_rows: MAX_SCANNED_EMBEDDINGS,
-            server_memory_bytes: 32 * 1024 * 1024,
+        let request = RankRequest {
+            query: query_vec,
+            model: &embed_result.model,
+            limit,
+            ranking,
         };
-        let top = crate::retrieval::TopK::new(
-            query_vec.clone(),
-            embed_result.model.clone(),
-            fk,
-            limit as usize,
-        )
-        .map_err(|source| HandlerError::Query {
-            context: "invalid query embedding".into(),
-            source,
-        })?;
-        let top = query::query_fold(
+        let ranked = vector_rank::rank(
             pool,
-            &fetch_aql,
-            json!({"@embeddings": profile.embeddings}),
-            limits,
-            top,
-            |top, row| top.insert(row),
+            &config.vector_index,
+            &VectorSource::text(profile),
+            request,
             admission.clone(),
         )
         .await
-        .map_err(|source| HandlerError::Query {
-            context: "bounded vector search failed".into(),
-            source,
-        })?;
-        let items = top.into_items();
+        .map_err(|error| rank_failed("bounded vector search failed", error))?;
+        let items = ranked.items;
 
         let mut results: Vec<Value> = if items.is_empty() {
             Vec::new()
@@ -6181,6 +6517,7 @@ mod handlers {
                          total_chunks: chunk.total_chunks, \
                          title: meta.title, \
                          external_id: meta.external_id, \
+                         home_file: meta.home_file, \
                          score: item.score \
                      }}"
             );
@@ -6200,7 +6537,7 @@ mod handlers {
                     // One row per page leaves bounded cursor-envelope headroom.
                     batch_size: 1,
                     response_bytes: 1024 * 1024 + 64 * 1024,
-                    ..limits
+                    ..vector_rank::SCAN_LIMITS
                 },
                 (Vec::new(), 0_usize),
                 |(rows, bytes), row| {
@@ -6268,16 +6605,17 @@ mod handlers {
         let scanned = if figure_limit == 0 {
             FigureOutcome::Off
         } else {
-            match (profile.figures, profile.figure_embeddings) {
-                (Some(figures_col), Some(vectors_col)) => {
+            match (profile.figures, VectorSource::figures(profile)) {
+                (Some(figures_col), Some(source)) => {
                     let scan = FigureScan {
                         figures_col,
-                        vectors_col,
                         metadata_col: profile.metadata,
-                        query: query_vec,
-                        model: &embed_result.model,
-                        limit: figure_limit,
-                        limits,
+                        source,
+                        request: RankRequest {
+                            limit: figure_limit,
+                            ..request
+                        },
+                        index: &config.vector_index,
                     };
                     // The passages are finished. Bound the figures by what the
                     // transport's timeout leaves, so a slow scan costs the
@@ -6291,7 +6629,7 @@ mod handlers {
                             Ok(Some(figures)) => {
                                 // One budget for everything the response carries;
                                 // past it, the figures go and the passages stay.
-                                match encoded(&figures) {
+                                match encoded(&figures.items) {
                                     Ok(n) if results_bytes + n <= 1024 * 1024 => {
                                         FigureOutcome::Ok(figures)
                                     }
@@ -6313,10 +6651,14 @@ mod handlers {
                 _ => FigureOutcome::Absent,
             }
         };
-        let (figures, figures_state, figures_error) = match scanned {
+        let mut figures_ranking = None;
+        let (mut figures, figures_state, figures_error) = match scanned {
             FigureOutcome::Off => (Vec::new(), "off", None),
             FigureOutcome::Absent => (Vec::new(), "absent", None),
-            FigureOutcome::Ok(figures) => (figures, "ok", None),
+            FigureOutcome::Ok(ranked) => {
+                figures_ranking = Some((ranked.ranking, ranked.reason));
+                (ranked.items, "ok", None)
+            }
             FigureOutcome::Failed(error) => {
                 tracing::warn!(
                     database = %pool.database(),
@@ -6327,12 +6669,37 @@ mod handlers {
             }
         };
 
+        // 8. Where the files of the home map are now (g13 step 3). It never costs the
+        //    search anything but these fields, and without a hit of a home map it
+        //    reads nothing.
+        let budget = figure_budget(
+            super::REQUEST_DEADLINE.try_with(|deadline| *deadline).ok(),
+            tokio::time::Instant::now(),
+        );
+        let budget = budget.map_or(PLACES_WAIT, |left| left.min(PLACES_WAIT));
+        let hits = results.iter_mut().chain(&mut figures).collect();
+        let places = crate::home::place::add_places(pool, hits, profile.metadata);
+        let mut places_state = tokio::time::timeout(budget, places)
+            .await
+            .unwrap_or("failed");
+        // They share the one budget, and make room before anything that was found.
+        let over = (encoded(&results)? + encoded(&figures)?).saturating_sub(1024 * 1024);
+        if over > 0 {
+            let hits = results.iter_mut().chain(&mut figures).collect();
+            crate::home::place::drop_places(hits, over);
+            if places_state == "ok" {
+                places_state = "cut";
+            }
+        }
+
         let mut response = json!({
             "query": text,
             "collection": profile_name,
             "model": embed_result.model,
             "dimension": embed_result.dimension,
             "embedding_profile_state": "legacy_unverified",
+            "ranking": ranked.ranking,
+            "ranking_reason": ranked.reason,
             "result_count": results.len(),
             "results": results,
             "hybrid_applied": hybrid_applied,
@@ -6341,12 +6708,22 @@ mod handlers {
             "figure_count": figures.len(),
             "figures": figures,
             "figures_state": figures_state,
+            "places_state": places_state,
         });
+        // The figure vectors have their own index, so neither value can be
+        // read off the passages' (s32).
+        if let Some((ranking, reason)) = figures_ranking {
+            response["figures_ranking"] = json!(ranking);
+            response["figures_ranking_reason"] = json!(reason);
+        }
         if let Some(error) = figures_error {
             response["figures_error"] = json!(error);
         }
         Ok(response)
     }
+
+    /// How long a finished search waits for the places of its hits.
+    const PLACES_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// How long the figure phase may run: what is left before `deadline`, less
     /// [`super::FIGURE_DEADLINE_MARGIN`] for building the response. `None`
@@ -6392,7 +6769,8 @@ mod handlers {
     pub(super) enum FigureOutcome {
         Off,
         Absent,
-        Ok(Vec<Value>),
+        /// The figures, and how they were ranked (s32).
+        Ok(Ranked),
         Failed(String),
     }
 
@@ -6409,15 +6787,23 @@ mod handlers {
         message
     }
 
+    /// A failed ranking under the search's own context. The cause stays an
+    /// `ArangoError` in the chain, which is where the stable error codes are
+    /// read from, so the word on the index goes in the context (s32).
+    fn rank_failed(context: &str, error: RankError) -> HandlerError {
+        HandlerError::Query {
+            context: format!("{context}{}", vector_rank::index_note(error.not_indexed)),
+            source: error.source,
+        }
+    }
+
     /// What one figure scan reads and how far it may go.
     struct FigureScan<'a> {
         figures_col: &'static str,
-        vectors_col: &'static str,
         metadata_col: &'static str,
-        query: &'a [f32],
-        model: &'a str,
-        limit: u32,
-        limits: query::FoldLimits,
+        source: VectorSource,
+        request: RankRequest<'a>,
+        index: &'a crate::config::VectorIndexConfig,
     }
 
     /// Whether `name` exists, from the collection's own properties response.
@@ -6454,53 +6840,32 @@ mod handlers {
     /// to its figure row and its document's `source_rel` (s15/g6 design 7).
     ///
     /// `None` means a figure collection is absent: a database ingested before
-    /// s15 has neither, and its search lists no figures. The scan reuses `TopK` and the text
-    /// scan's fold limits and admission, so it is bounded and validated the
-    /// same way: the fetch names `figure_key` `chunk_key`, which is the row
-    /// shape `TopK::insert` checks, and a vector from another model fails the
-    /// search by name exactly as a text vector would.
+    /// s15 has neither, and its search lists no figures. The vectors go through
+    /// the same [`vector_rank::rank`] as the text ones, so they are bounded and
+    /// validated the same way, and a vector from another model fails the
+    /// search by name exactly as a text vector would. The answer's `items`
+    /// are the joined figures, beside how they were ranked and why (s32).
     async fn rank_figures(
         pool: &ArangoPool,
         scan: FigureScan<'_>,
         admission: std::sync::Arc<tokio::sync::SemaphorePermit<'static>>,
-    ) -> Result<Option<Vec<Value>>, HandlerError> {
-        if !collection_exists(pool, scan.vectors_col).await?
+    ) -> Result<Option<Ranked>, HandlerError> {
+        if !collection_exists(pool, scan.source.collection).await?
             || !collection_exists(pool, scan.figures_col).await?
         {
             return Ok(None);
         }
-        // Design section 4 names the field `parent_key` on every
-        // `figure_embeddings` row, whatever the profile's foreign key is.
-        let fetch_aql = "FOR emb IN @@embeddings RETURN { chunk_key: emb.figure_key, \
-             parent_key: emb.parent_key, model: emb.model, dimension: emb.dimension, \
-             embedding: emb.embedding }";
-        let top = crate::retrieval::TopK::new(
-            scan.query.to_vec(),
-            scan.model.to_string(),
-            "parent_key",
-            scan.limit as usize,
-        )
-        .map_err(|source| HandlerError::Query {
-            context: "invalid query embedding".into(),
-            source,
-        })?;
-        let top = query::query_fold(
+        let ranked = vector_rank::rank(
             pool,
-            fetch_aql,
-            json!({"@embeddings": scan.vectors_col}),
-            scan.limits,
-            top,
-            |top, row| top.insert(row),
+            scan.index,
+            &scan.source,
+            scan.request,
             admission.clone(),
         )
         .await
-        .map_err(|source| HandlerError::Query {
-            context: "bounded figure search failed".into(),
-            source,
-        })?;
-        let items = top.into_items();
-        if items.is_empty() {
-            return Ok(Some(Vec::new()));
+        .map_err(|error| rank_failed("bounded figure search failed", error))?;
+        if ranked.items.is_empty() {
+            return Ok(Some(ranked));
         }
         // Network agents see `source_rel`, never the absolute `source_path`
         // (design section 8). OCR text is cut to 500 characters: enough to
@@ -6531,13 +6896,13 @@ mod handlers {
             json!({
                 "figures_col": scan.figures_col,
                 "metadata_col": scan.metadata_col,
-                "items": items,
+                "items": ranked.items,
             }),
             query::FoldLimits {
-                max_rows: u64::from(scan.limit),
+                max_rows: u64::from(scan.request.limit),
                 batch_size: 1,
                 response_bytes: 1024 * 1024 + 64 * 1024,
-                ..scan.limits
+                ..vector_rank::SCAN_LIMITS
             },
             (Vec::new(), 0_usize),
             |(rows, bytes), row| {
@@ -6568,7 +6933,10 @@ mod handlers {
                 row.insert("source_rel".into(), safe);
             }
         }
-        Ok(Some(figures))
+        Ok(Some(Ranked {
+            items: figures,
+            ..ranked
+        }))
     }
 
     // ── Search scoring helpers ────────────────────────────────────────
@@ -8500,6 +8868,40 @@ mod tests {
         );
     }
 
+    /// They write, so an agent's entry, which has no provisioning, gets none of them
+    /// (g13 steps 2 and 3).
+    #[test]
+    fn the_writing_home_commands_have_their_wire_names_and_tiers() {
+        for (name, call) in [
+            (
+                "home.choose",
+                include_str!("../testdata/home/choose_call.json"),
+            ),
+            ("home.put", include_str!("../testdata/home/put_call.json")),
+            (
+                "home.ingest",
+                include_str!("../testdata/home/ingest_call.json"),
+            ),
+            (
+                "home.forget",
+                include_str!("../testdata/home/forget_call.json"),
+            ),
+        ] {
+            let params: Value = serde_json::from_str(call).unwrap();
+            let wire = serde_json::json!({"command": name, "params": params});
+            let cmd: DaemonCommand = serde_json::from_value(wire).unwrap();
+            assert!(matches!(
+                (name, &cmd),
+                ("home.choose", DaemonCommand::HomeChoose(_))
+                    | ("home.put", DaemonCommand::HomePut(_))
+                    | ("home.ingest", DaemonCommand::HomeIngest(_))
+                    | ("home.forget", DaemonCommand::HomeForget(_))
+            ));
+            assert_eq!(cmd.access_tier(), AccessTier::Provisioning);
+            assert_eq!(serde_json::to_value(&cmd).unwrap()["command"], name);
+        }
+    }
+
     #[test]
     fn test_command_roundtrip_orient_with_collection() {
         let cmd = DaemonCommand::Orient(OrientParams {
@@ -8630,6 +9032,34 @@ mod tests {
         ));
     }
 
+    /// s32: an agent may ask for the scan. No value forces the index, so a
+    /// search that cannot use it always has an answer.
+    #[test]
+    fn db_query_ranking_defaults_to_auto_and_refuses_unknown_values() {
+        let parse = |params: Value| {
+            serde_json::from_value::<DaemonCommand>(
+                serde_json::json!({"command": "db.query", "params": params}),
+            )
+        };
+        assert!(matches!(
+            parse(serde_json::json!({"text": "t"})).unwrap(),
+            DaemonCommand::DbQuery {
+                ranking: Ranking::Auto,
+                ..
+            }
+        ));
+        let exact = parse(serde_json::json!({"text": "t", "ranking": "exact"})).unwrap();
+        assert!(matches!(
+            exact,
+            DaemonCommand::DbQuery {
+                ranking: Ranking::Exact,
+                ..
+            }
+        ));
+        assert_eq!(exact.access_tier(), AccessTier::Agent);
+        assert!(parse(serde_json::json!({"text": "t", "ranking": "index"})).is_err());
+    }
+
     #[test]
     fn the_figure_budget_is_what_the_deadline_leaves_past_the_margin() {
         use std::time::Duration;
@@ -8680,10 +9110,14 @@ mod tests {
         assert!(matches!(outcome, handlers::FigureOutcome::Absent));
         // A scan that ends inside its budget is untouched.
         let outcome = handlers::within_figure_budget(Some(Duration::from_secs(5)), async {
-            handlers::FigureOutcome::Ok(Vec::new())
+            handlers::FigureOutcome::Ok(crate::db::vector_rank::Ranked {
+                items: Vec::new(),
+                ranking: "exact",
+                reason: "no_index",
+            })
         })
         .await;
-        assert!(matches!(outcome, handlers::FigureOutcome::Ok(ref v) if v.is_empty()));
+        assert!(matches!(outcome, handlers::FigureOutcome::Ok(ref r) if r.reason == "no_index"));
     }
 
     /// A stored `source_rel` reaches network agents, so only a plain
@@ -8738,6 +9172,7 @@ mod tests {
             false,
             false,
             11,
+            Ranking::Auto,
         )
         .await
         .unwrap_err();
@@ -8756,6 +9191,7 @@ mod tests {
             false,
             false,
             10,
+            Ranking::Auto,
         )
         .await
         .unwrap_err();
@@ -9330,14 +9766,37 @@ mod tests {
     fn test_command_roundtrip_db_create_index() {
         let json = serde_json::json!({
             "command": "db.create_index",
-            "params": { "collection": "embeddings", "dimension": 2048 }
+            "params": { "force": true }
         });
         let cmd: DaemonCommand = serde_json::from_value(json).unwrap();
         assert!(matches!(
             cmd,
-            DaemonCommand::DbCreateIndex(ref p)
-                if p.collection == "embeddings" && p.dimension == 2048 && p.metric == "cosine"
+            DaemonCommand::DbCreateIndex(ref p) if p.collection.is_none() && p.force
         ));
+
+        // The shape from before s32 is refused, not read as something else.
+        let old = serde_json::json!({
+            "command": "db.create_index",
+            "params": { "collection": "embeddings", "dimension": 2048 }
+        });
+        assert!(serde_json::from_value::<DaemonCommand>(old).is_err());
+    }
+
+    #[tokio::test]
+    async fn db_create_index_refuses_a_collection_no_profile_names_before_any_io() {
+        let (_dir, pool) = pinned_dead_pool();
+        let config = crate::config::HadesConfig::with_database("route_db");
+        // The rest would leave a request path, had they reached one (s37).
+        for collection in ["documents", "../../_api/version", "..", "embeddings/..", ""] {
+            let result = handlers::db_create_index(&pool, &config, Some(collection), false).await;
+            let Err(HandlerError::InvalidParameter { name, reason }) = result else {
+                panic!("expected InvalidParameter, got {result:?}");
+            };
+            assert_eq!(name, "collection");
+            for source in crate::db::vector_index::vector_sources() {
+                assert!(reason.contains(source.collection), "{reason}");
+            }
+        }
     }
 
     // -- deny_unknown_fields for write commands --------------------------------

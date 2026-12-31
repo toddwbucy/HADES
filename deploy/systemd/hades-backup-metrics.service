@@ -1,0 +1,18 @@
+[Unit]
+Description=Write the state of the HADES backups for the node exporter
+Documentation=https://github.com/toddwbucy/HADES
+# No RequiresMountsFor: a missing share is one of the things this reports.
+After=arangodb3.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/hades-backup-metrics
+StateDirectory=hades-backup-metrics
+StateDirectoryMode=0700
+UMask=0077
+TimeoutStartSec=5min
+NoNewPrivileges=true
+ProtectHome=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hades-backup-metrics

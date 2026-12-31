@@ -342,7 +342,7 @@ impl<S: LanguageServer> LspSession<S> {
         let Some(path) = uri_to_path(uri) else {
             return false;
         };
-        for (parent, range) in inactive_module_candidates(&path, &self.root) {
+        for (parent, range) in module_candidates(&path, &self.root) {
             let Ok(parent_uri) = self.open_file(&parent).await else {
                 continue;
             };
@@ -882,6 +882,10 @@ fn inactive_range(items: &[Value], range: &Value) -> bool {
 
 /// Locate external declarations, including explicit #[path] in main/lib roots.
 /// Matching a path supplies a candidate only; analyzer diagnostics prove inactivity.
+fn module_candidates(path: &Path, root: &Path) -> Vec<(PathBuf, Value)> {
+    crate::code::on_deep_stack(|| inactive_module_candidates(path, root)).unwrap_or_default()
+}
+
 fn inactive_module_candidates(path: &Path, root: &Path) -> Vec<(PathBuf, Value)> {
     use syn::spanned::Spanned;
     let mut candidates = Vec::new();
@@ -906,6 +910,9 @@ fn inactive_module_candidates(path: &Path, root: &Path) -> Vec<(PathBuf, Value)>
             let Ok(source) = std::fs::read_to_string(&parent) else {
                 continue;
             };
+            if crate::code::too_nested(&source).is_some() {
+                continue;
+            }
             let Ok(parsed) = syn::parse_file(&source) else {
                 continue;
             };

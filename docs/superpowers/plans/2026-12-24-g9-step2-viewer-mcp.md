@@ -694,6 +694,8 @@ The link is the only line on stdout: `hades-viewer is ready. Open this link once
 
 The flags that stay on `serve`: `--mcp-endpoint`, `--identity-dir` and `--bind`, with the default `127.0.0.1:8088`. These go: `--db`, `--hades-bin`, `--limit`, `--password`, `--password-file`, `--reading-socket`, `--reading-db`, and the `dump` command.
 
+Superseded by the owner's pick c-my280hyo: `--bind` has no fixed default port. The system picks a free loopback port at each start.
+
 The routes, all GET. No other `/api/` path exists.
 
 | Route | Method of `Calls` | Page gets |

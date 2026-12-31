@@ -680,16 +680,13 @@ systemctl --user is-active hades-arangodb hades-extractor hades-embedder \
   hades-daemon hades-viewer
 python3 .local-install/check-installed-services.py
 node .local-install/check-installed-reading-desk.cjs
-node .local-install/check-installed-workspace-chat.cjs
 snapshot > "$BACKUP/after.json" && cmp "$BACKUP/before.json" "$BACKUP/after.json"
 ```
 
 The hashes must match the table above. Each `readlink` must print the
 `~/.local/bin` path without `(deleted)`, and all five units must be active. `cmp`
 must print nothing, which confirms that readings, conversation identities,
-permissions and saved exchanges are unchanged. `check-installed-workspace-chat.cjs`
-chooses its conversation from `.local-install/preflight-224.json` (2026-10-19), and
-fails if that conversation has since been removed. Do not use
+permissions and saved exchanges are unchanged. Do not use
 `check-installed-reading-chat.py` for this deployment: it compares the installed
 executables with `~/Projects/HADES/target/release`, which still holds the `f930fbc`
 build. The first two commands above replace its executable check.
@@ -908,9 +905,9 @@ The step checks the build's hashes and refuses unless `~/.local/bin` holds eithe
 the old executables, `hades.yaml` and a `before.json` snapshot; the preflight, which
 must report zero active conversations; the viewer and the daemon stopped; a staged
 install; the daemon's readiness check; and the
-[post-install checks](#post-install-checks-for-52d04d4) with the new hashes, except
-`check-installed-workspace-chat.cjs`: the `09df08f` build still contains the reading
-chat, and since g9 step 2 the step no longer checks it. The step records the backup
+[post-install checks](#post-install-checks-for-52d04d4) with the new hashes.
+The `09df08f` build still contains the reading chat, and since g9 step 2 no step
+checks it. The step records the backup
 directory as the marker `install-main.backup` before stopping anything, and
 `install-main.checked` once the checks pass. A re-run after a failure finds the new
 executables and the backup marker, starts the daemon and the viewer if they are
@@ -1042,8 +1039,13 @@ run on this backup: it requires the reading-desk collections, which arrive with
 The reading desk resolves each reading graph through ArangoDB's graph API before every
 write, so the move copies the `hades_reading_*` collections, every reading graph's
 `reading_<id>_nodes` and `reading_<id>_edges` collections, and the graph definitions in
-`_graphs`. The new database stays idle until the restore is compared: the daemon
-creates reading collections lazily, so it is pointed at the new database last. The
+`_graphs`. It also copies the four collections of the workspaces, `hades_ws_workspaces`,
+`hades_ws_entries`, `hades_ws_proposals` and `hades_ws_events`, when the source has them.
+A workspace entry that points at a row of a collection that stays behind keeps its
+pointer, and finds that row only when the new database gets one with the same key.
+
+The new database stays idle until the restore is compared: the daemon
+creates reading and workspace collections lazily, so it is pointed at the new database last. The
 step runs in phases and records each as a marker, so a re-run resumes after the last
 completed one:
 
@@ -1067,14 +1069,14 @@ completed one:
 3. The final backup verified in isolation (`conveyance-kg-final-verify-result.json`);
    the verifier's staging directory under `/tmp` is removed afterwards.
 4. The restore, from a staged copy of the dump, because `arangorestore` writes a
-   progress file into its input directory: the reading collections with
+   progress file into its input directory: the reading and workspace collections with
    `--overwrite false`, so a name clash fails, then `_graphs` data-only. The step first
-   requires the new database to hold no reading collections and no graph definitions.
-   If an earlier run restored the collections, it accepts them only with counts and
+   requires the new database to hold no reading or workspace collections and no graph
+   definitions. If an earlier run restored the collections, it accepts them only with counts and
    content digests equal to the source's: with identical graph definitions it restores
    nothing, and with an
    empty `_graphs` it restores the definitions alone. Anything else is refused, with
-   the instruction to drop the reading collections and definitions from the new
+   the instruction to drop these collections and the definitions from the new
    database by hand. The staged copy is removed on exit, also after a failure. The root
    password reaches `arangorestore` from `~/.config/hades/arango-root-password` through
    an environment variable, never on the command line. Counts, content digests and

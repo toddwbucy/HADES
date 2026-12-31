@@ -1,0 +1,17 @@
+{
+  "dry_run": true,
+  "database": "alpha_kb",
+  "counts": {
+    "chosen": 9,
+    "current": 2,
+    "documents": 3,
+    "code_files": 1,
+    "code_roots": 1,
+    "needs_bytes": 1,
+    "not_taken": 0,
+    "left": 0,
+    "cannot_read": 0,
+    "unrouted": { "": 1, "zip": 1 },
+    "complete": true
+  }
+}

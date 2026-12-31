@@ -8,7 +8,9 @@
         "doc_key": "paper_a",
         "parent_key": "paper_a",
         "chunk_index": 0,
-        "total_chunks": 2
+        "total_chunks": 2,
+        "start_char": 0,
+        "end_char": 43
       },
       "edge": {
         "_id": "paper_chunk_edges/paper_a_has_chunk_0",

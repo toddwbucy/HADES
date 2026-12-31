@@ -41,6 +41,10 @@ use hades_core::db::crud;
 use hades_core::db::keys;
 use hades_core::db::query::ExecutionTarget;
 use hades_core::db::{ArangoErrorKind, ArangoPool};
+use hades_core::home::{
+    fault::{Fault, fixed_text},
+    reading,
+};
 pub(crate) use hades_core::ingest_routing::discovery::discover_by_route;
 use hades_core::ingest_routing::discovery::{SKIP_DIRS, UnhandledFile, shebang_of};
 use hades_core::persephone::embedding::EmbeddingClient;
@@ -63,11 +67,20 @@ struct FileResult {
     /// The summary keeps this diagnostic separate from database write failures.
     #[serde(skip_serializing_if = "Option::is_none")]
     embedding_error: Option<String>,
+    /// Whose fault a failure is, in a home read alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fault: Option<Fault>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skipped: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     duration_ms: u64,
+}
+
+/// Why the chunks of a file have no vectors.
+struct NotEmbedded {
+    message: String,
+    fault: Fault,
 }
 
 /// Codebase ingest command failed with partial results.
@@ -109,6 +122,93 @@ struct ImportContext {
     remapped_symbols: usize,
 }
 
+/// What the code phase runs over.
+pub enum CodeSource {
+    /// A path of this machine: discover the files, take the namespace from the path,
+    /// and use every analyzer there is.
+    Tree(PathBuf),
+    /// The named tree of a home read.
+    Home(HomeSource),
+}
+
+/// The chosen code files of one code root (g13). No discovery, no ignore files, no
+/// git, no language server and no libclang: the person chose the files, and what is
+/// in them must start nothing and open nothing on this machine.
+pub struct HomeSource {
+    /// Where the code root is in the tree. No row and no key has it.
+    pub base: PathBuf,
+    /// The key of the code root's folder.
+    pub namespace: String,
+    pub files: Vec<HomeFile>,
+    /// Files that are read already. The others are linked to them, and they are
+    /// never stored again.
+    pub context: Vec<HomeFile>,
+    /// The key of the job, for the mark on the file that is worked on.
+    pub job: String,
+}
+
+impl HomeSource {
+    /// Say on its edge that this file is worked on, and take that off the last one.
+    ///
+    /// One that cannot be written stops nothing: the read goes on, and only a file
+    /// that ends the whole process would then have no name.
+    async fn at(&self, db: &ArangoPool, last: &mut Option<String>, file: &HomeFile) {
+        let marked = reading::trying(db, last.as_deref(), &file.key, &file.hash, &self.job).await;
+        if let Err(error) = marked {
+            warn!(file = %file.key, %error, "the file that is read is not marked");
+        }
+        *last = Some(file.key.clone());
+    }
+
+    /// Say on all edges that the links between the files are made now.
+    async fn linking(&self, db: &ArangoPool) {
+        let files: Vec<(&str, &str)> = self
+            .files
+            .iter()
+            .map(|file| (file.key.as_str(), file.hash.as_str()))
+            .collect();
+        if let Err(error) = reading::linking(db, &files, &self.job).await {
+            warn!(%error, "the project whose links are made is not marked");
+        }
+    }
+}
+
+pub struct HomeFile {
+    pub path: PathBuf,
+    /// The key of the file's row in the home map.
+    pub key: String,
+    /// The hash of its bytes, as the map has it.
+    pub hash: String,
+}
+
+/// What one file is in a run.
+#[derive(Debug, Clone, Copy)]
+enum Role<'a> {
+    Tree,
+    /// A file of a home map, by the key of its row. The code row holds the key, so
+    /// that a forget removes no other file's reading.
+    Home(&'a str),
+    /// A file of [`HomeSource::context`].
+    Context,
+}
+
+/// The result of a context file that is not as it was read.
+fn left_out(rel_path: &str) -> FileResult {
+    FileResult {
+        path: rel_path.to_owned(),
+        success: true,
+        language: None,
+        num_symbols: None,
+        num_chunks: None,
+        num_embeddings: None,
+        embedding_error: None,
+        fault: None,
+        skipped: Some(true),
+        error: Some("not linked to: the stored row is not this file as it was read".into()),
+        duration_ms: 0,
+    }
+}
+
 /// One half of an ingest, as data rather than as printed output.
 ///
 /// The unified `hades ingest` runs the code phase and the document phase against
@@ -136,7 +236,7 @@ pub async fn run(
 ) -> Result<()> {
     let outcome = run_phase(
         config,
-        path,
+        CodeSource::Tree(path),
         language,
         batch,
         unparsed_ext,
@@ -165,7 +265,7 @@ pub async fn run(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_phase(
     config: &HadesConfig,
-    path: PathBuf,
+    source: CodeSource,
     language: Option<&str>,
     batch: bool,
     unparsed_ext: &[String],
@@ -179,8 +279,19 @@ pub async fn run_phase(
     let cmd_start = Instant::now();
 
     // Resolve the ingest root before anything derives from it.
-    let path = resolve_ingest_root(&path)?;
-    let source_git = provenance.resolve(&path).await?;
+    let (path, source_git) = match &source {
+        CodeSource::Tree(path) => {
+            let path = resolve_ingest_root(path)?;
+            let source_git = provenance.resolve(&path).await?;
+            (path, source_git)
+        }
+        // No git: it would run hooks and filters that the project names.
+        CodeSource::Home(home) => (home.base.clone(), None),
+    };
+    let home = match &source {
+        CodeSource::Tree(_) => None,
+        CodeSource::Home(home) => Some(home),
+    };
 
     let unparsed_set = normalize_unparsed_ext(unparsed_ext);
     let lang_override = parse_language_arg(language)?;
@@ -201,6 +312,11 @@ pub async fn run_phase(
         }
     };
 
+    // A file without vectors would look read and never be found by a search.
+    if home.is_some() && embedder.is_none() {
+        bail!("the embedding service is unavailable, and a read of chosen files needs it");
+    }
+
     // Ask the backend what it will accept, once per run. The answer is a
     // property of the load profile the embedder happens to be running, so it
     // cannot be a constant and must not be read per file.
@@ -210,9 +326,14 @@ pub async fn run_phase(
     ensure_collections(&db).await?;
 
     // Discover source files.
-    let files = discover_files(&path, lang_override, &unparsed_set)?;
-    provenance.prepare(&files).await;
-    let source_git = if files.is_empty() {
+    let files = match home {
+        Some(home) => home.files.iter().map(|file| file.path.clone()).collect(),
+        None => discover_files(&path, lang_override, &unparsed_set)?,
+    };
+    if home.is_none() {
+        provenance.prepare(&files).await;
+    }
+    let source_git = if files.is_empty() || home.is_some() {
         source_git
     } else {
         provenance.common(&files).await?
@@ -227,9 +348,15 @@ pub async fn run_phase(
     info!(file_count = files.len(), "discovered source files");
 
     // Compute base path for relative paths.
-    let base = ingest_base_path(&path);
-    let namespace = base.to_str().context("ingest root must be valid UTF-8")?;
-    preflight_file_identities(&db, &base, &files).await?;
+    let base = match home {
+        Some(home) => home.base.clone(),
+        None => ingest_base_path(&path),
+    };
+    let namespace = match home {
+        Some(home) => &home.namespace,
+        None => base.to_str().context("ingest root must be valid UTF-8")?,
+    };
+    preflight_file_identities(&db, namespace, &base, &files).await?;
 
     // ── Analyzer preflight (#164/#167) ─────────────────────────────────
     // Resolve each needed analyzer (config/env override wins over PATH) and
@@ -241,12 +368,16 @@ pub async fn run_phase(
     // request replaces them), but a replaced file node still loses the
     // analyzer's markers. `--allow-analysis-downgrade` is the explicit
     // override, matching its existing fidelity semantics.
-    let needs_rust = files
-        .iter()
-        .any(|f| is_semantic_target(f, lang_override, &unparsed_set, Language::Rust, "rs"));
-    let needs_go = files
-        .iter()
-        .any(|f| is_semantic_target(f, lang_override, &unparsed_set, Language::Go, "go"));
+    // None of them runs for a home read: they are programs that obey the project,
+    // and there the project is a user's upload (g13).
+    let needs_rust = home.is_none()
+        && files
+            .iter()
+            .any(|f| is_semantic_target(f, lang_override, &unparsed_set, Language::Rust, "rs"));
+    let needs_go = home.is_none()
+        && files
+            .iter()
+            .any(|f| is_semantic_target(f, lang_override, &unparsed_set, Language::Go, "go"));
     let rust_analyzer_cmd = if needs_rust {
         preflight_or_bail(
             "rust-analyzer",
@@ -359,6 +490,37 @@ pub async fn run_phase(
     let batch_mode = batch || files.len() > 5;
 
     let total_files = files.len();
+    // What a project is linked to comes first, so that a stop leaves it out of
+    // nothing that is stored.
+    let mut marked = None;
+    for (home, file) in home
+        .into_iter()
+        .flat_map(|home| home.context.iter().map(move |file| (home, file)))
+    {
+        home.at(&db, &mut marked, file).await;
+        let rel_path = rel_path_for(&base, &file.path);
+        let role = Role::Context;
+        let read = ingest_file(
+            &db,
+            embedder.as_ref(),
+            config,
+            &file.path,
+            &rel_path,
+            None,
+            &mut imports,
+            None,
+            force,
+            true,
+            false,
+            embedding_window,
+            namespace,
+            &None,
+            role,
+        );
+        if let Err(error) = read.await {
+            warn!(path = %rel_path, error = %format!("{error:#}"), "a file is not linked to");
+        }
+    }
     for (idx, file_path) in files.iter().enumerate() {
         if batch_mode {
             let progress = json!({
@@ -409,8 +571,18 @@ pub async fn run_phase(
                 .is_some_and(|e| unparsed_set.contains(e))
                 || (has_shebang && shebang_lang.is_none() && lang_override.is_none()));
 
+        let role = match home {
+            Some(home) => {
+                home.at(&db, &mut marked, &home.files[idx]).await;
+                Role::Home(&home.files[idx].key)
+            }
+            None => Role::Tree,
+        };
         let result = async {
-            let source_git = provenance.resolve(file_path).await?;
+            let source_git = match home {
+                Some(_) => None,
+                None => provenance.resolve(file_path).await?,
+            };
             if is_unparsed {
                 async {
                     let key = keys::scoped_file_key(namespace, &rel_path);
@@ -428,6 +600,7 @@ pub async fn run_phase(
                         allow_analysis_downgrade,
                         namespace,
                         &source_git,
+                        role,
                     )
                     .await?;
                     if result.skipped == Some(true) && result.num_symbols.is_none() {
@@ -460,6 +633,7 @@ pub async fn run_phase(
                     embedding_window,
                     namespace,
                     &source_git,
+                    role,
                 )
                 .await
             }
@@ -477,6 +651,7 @@ pub async fn run_phase(
                 }
                 results.push(FileResult {
                     duration_ms: duration,
+                    fault: r.fault.filter(|_| home.is_some()),
                     ..r
                 })
             }
@@ -490,12 +665,22 @@ pub async fn run_phase(
                     num_chunks: None,
                     num_embeddings: None,
                     embedding_error: None,
+                    fault: home.map(|_| Fault::of(&e)),
                     skipped: None,
-                    error: Some(format!("{e:#}")),
+                    // The report of a home read keeps no text that can name another file.
+                    error: Some(match home {
+                        Some(_) => fixed_text(&e),
+                        None => format!("{e:#}"),
+                    }),
                     duration_ms: duration,
                 });
             }
         }
+    }
+
+    // What follows is about all files together, so the mark is on each of them.
+    if let Some(home) = home {
+        home.linking(&db).await;
     }
 
     // Resolve Python import graph edges (file→symbol where possible, file→file fallback).
@@ -539,7 +724,11 @@ pub async fn run_phase(
 
     // This separate enrichment stage is all-or-nothing. File replacements
     // preceding it remain committed, but failures cannot masquerade as success.
-    let relationship_error = if results.iter().any(|result| !result.success) {
+    // In a home read one file that nobody can parse must not keep a whole project
+    // without links. A file that failed is in none of the maps above, and the read
+    // that takes it at last links the others to it (g13).
+    let deferred = home.is_none() && results.iter().any(|result| !result.success);
+    let relationship_error = if deferred {
         Some(
             "relationship stage deferred because file preparation failed; retry ingestion"
                 .to_owned(),
@@ -802,7 +991,7 @@ pub async fn run_phase(
         .map(|r| r.path.as_str())
         .collect();
 
-    let result_data = json!({
+    let mut result_data = json!({
         "source_git": source_git,
         "total": total,
         "completed": succeeded,
@@ -862,6 +1051,9 @@ pub async fn run_phase(
         "results": results,
         "duration_ms": duration_ms,
     });
+    if home.is_some() {
+        result_data["analyzers"] = json!("in_process");
+    }
 
     // The failure travels with the summary rather than replacing it, so the
     // caller can emit both. Enrichment loss outranks per-file failures because
@@ -912,7 +1104,7 @@ async fn prepare_embeddings(
     Vec<hades_core::chunking::TextChunk>,
     Vec<usize>,
     Vec<Value>,
-    Option<String>,
+    Option<NotEmbedded>,
     Option<hades_core::chunking::windows::WindowPlan>,
 )> {
     let Some(client) = embedder.filter(|_| !chunks.is_empty()) else {
@@ -950,7 +1142,10 @@ async fn prepare_embeddings(
             Vec::new(),
             Vec::new(),
             Vec::new(),
-            Some(e.to_string()),
+            Some(NotEmbedded {
+                message: e.to_string(),
+                fault: Fault::of(&e),
+            }),
             None,
         )),
     }
@@ -1220,8 +1415,12 @@ pub(crate) fn file_key_for(base: &Path, file_path: &Path) -> String {
 }
 
 /// Fail closed before replacing any legacy or conflicting file graph.
-async fn preflight_file_identities(db: &ArangoPool, base: &Path, files: &[PathBuf]) -> Result<()> {
-    let namespace = base.to_str().context("ingest root must be valid UTF-8")?;
+async fn preflight_file_identities(
+    db: &ArangoPool,
+    namespace: &str,
+    base: &Path,
+    files: &[PathBuf],
+) -> Result<()> {
     let legacy = hades_core::db::query::query(
         db,
         "FOR f IN @@files FILTER f.file_key_version != 2 LIMIT 1 RETURN f._key",
@@ -1409,6 +1608,7 @@ async fn ingest_file(
     embedding_window: Option<PrechunkWindow>,
     namespace: &str,
     source_git: &Option<hades_core::source_git::SourceGit>,
+    role: Role<'_>,
 ) -> Result<FileResult> {
     // Read source.
     let fkey = keys::scoped_file_key(namespace, rel_path);
@@ -1434,46 +1634,57 @@ async fn ingest_file(
     // consistently regardless of cwd. Keys and logging still use rel_path.
     let options = AnalysisOptions {
         compilation_database: compile_commands.map(Path::to_path_buf),
+        text_only: !matches!(role, Role::Tree),
     };
-    let mut analysis =
-        match code::analyze_with_fallback(&source, lang, &file_path.to_string_lossy(), &options) {
-            AnalyzerOutcome::Success(analysis) => analysis,
-            AnalyzerOutcome::Failed { analyzer, reason } => {
-                warn!(
-                    path = rel_path,
-                    analyzer,
-                    reason,
-                    "semantic and structural analysis unavailable; using raw text fallback"
-                );
-                let result = ingest_unparsed_file(
+    // An error text can repeat the path, and it goes into the row. So a home read
+    // gives the place in the project, and not the folder of the tree (g13).
+    let name = match role {
+        Role::Tree => file_path.to_string_lossy(),
+        Role::Home(_) | Role::Context => rel_path.into(),
+    };
+    let mut analysis = match code::analyze_with_fallback(&source, lang, &name, &options) {
+        AnalyzerOutcome::Success(analysis) => analysis,
+        // It has no symbols, so there is nothing to link to.
+        AnalyzerOutcome::Failed { .. } if matches!(role, Role::Context) => {
+            return Ok(left_out(rel_path));
+        }
+        AnalyzerOutcome::Failed { analyzer, reason } => {
+            warn!(
+                path = rel_path,
+                analyzer,
+                reason,
+                "semantic and structural analysis unavailable; using raw text fallback"
+            );
+            let result = ingest_unparsed_file(
+                db,
+                embedder,
+                config,
+                embedding_window,
+                file_path,
+                rel_path,
+                Some(lang.name()),
+                &reason,
+                force,
+                allow_analysis_downgrade,
+                namespace,
+                source_git,
+                role,
+            )
+            .await?;
+            if result.skipped == Some(true) && result.num_symbols.is_none() {
+                collect_preserved_targets(
                     db,
-                    embedder,
-                    config,
-                    embedding_window,
-                    file_path,
+                    &fkey,
+                    expected_revision.as_deref(),
                     rel_path,
-                    Some(lang.name()),
-                    &reason,
-                    force,
-                    allow_analysis_downgrade,
-                    namespace,
-                    source_git,
+                    Some(lang),
+                    imports,
                 )
                 .await?;
-                if result.skipped == Some(true) && result.num_symbols.is_none() {
-                    collect_preserved_targets(
-                        db,
-                        &fkey,
-                        expected_revision.as_deref(),
-                        rel_path,
-                        Some(lang),
-                        imports,
-                    )
-                    .await?;
-                }
-                return Ok(result);
             }
-        };
+            return Ok(result);
+        }
+    };
     info!(
         path = rel_path,
         analyzer = analysis.analyzer,
@@ -1545,14 +1756,20 @@ async fn ingest_file(
             num_chunks: None,
             num_embeddings: None,
             embedding_error: None,
+            fault: None,
             skipped: Some(true),
             error: Some("higher-fidelity stored analysis preserved".to_string()),
             duration_ms: 0,
         });
     }
     let content_hash = hades_core::code::compute_content_hash(&source);
-    if !force && check_unchanged(db, &fkey, &content_hash, embedder.is_some()).await? == Some(true)
-    {
+    let context = matches!(role, Role::Context);
+    let unchanged = (context || !force)
+        && check_unchanged(db, &fkey, &content_hash, embedder.is_some()).await? == Some(true);
+    if context && !unchanged {
+        return Ok(left_out(rel_path));
+    }
+    if unchanged {
         // Skipping persistence must not remove a target from relationship
         // resolution. Retain the revision observed before analysis so a
         // concurrent replacement causes the later relationship stage to fail.
@@ -1574,6 +1791,7 @@ async fn ingest_file(
             num_chunks: None,
             num_embeddings: None,
             embedding_error: None,
+            fault: None,
             skipped: Some(true),
             error: None,
             duration_ms: 0,
@@ -1716,7 +1934,8 @@ async fn ingest_file(
             num_symbols: None,
             num_chunks: None,
             num_embeddings: None,
-            embedding_error: Some(error.clone()),
+            embedding_error: Some(error.message.clone()),
+            fault: Some(error.fault),
             skipped: Some(false),
             error: Some("embedding preparation failed; committed file graph retained".into()),
             duration_ms: 0,
@@ -1758,6 +1977,7 @@ async fn ingest_file(
         tier: analysis.analysis_tier,
         analyzer: &analysis.analyzer,
         fallback_reason: analysis.fallback_reason.as_deref(),
+        role,
     });
 
     file_doc["embedding_window_plan"] = json!(window_plan);
@@ -1801,7 +2021,8 @@ async fn ingest_file(
         num_symbols: Some(num_sym),
         num_chunks: Some(num_chk),
         num_embeddings: Some(num_embeddings_written),
-        embedding_error,
+        embedding_error: None,
+        fault: None,
         skipped: None,
         error: None,
         duration_ms: 0,
@@ -1826,6 +2047,7 @@ struct FileRow<'a> {
     tier: AnalysisTier,
     analyzer: &'a str,
     fallback_reason: Option<&'a str>,
+    role: Role<'a>,
 }
 
 fn file_document(row: FileRow<'_>) -> Value {
@@ -1855,6 +2077,9 @@ fn file_document(row: FileRow<'_>) -> Value {
     });
     if let Some(metrics) = row.metrics {
         document["metrics"] = json!(metrics);
+    }
+    if let Role::Home(file) = row.role {
+        document["home_file"] = json!(file);
     }
     document
 }
@@ -2092,6 +2317,7 @@ async fn ingest_unparsed_file(
     allow_analysis_downgrade: bool,
     namespace: &str,
     source_git: &Option<hades_core::source_git::SourceGit>,
+    role: Role<'_>,
 ) -> Result<FileResult> {
     let fkey = keys::scoped_file_key(namespace, rel_path);
     let expected_revision = super::codebase_persist::revision(db.writer(), &fkey).await?;
@@ -2121,6 +2347,7 @@ async fn ingest_unparsed_file(
             num_chunks: None,
             num_embeddings: None,
             embedding_error: None,
+            fault: None,
             skipped: Some(true),
             error: Some("higher-fidelity stored analysis preserved".to_string()),
             duration_ms: 0,
@@ -2138,6 +2365,7 @@ async fn ingest_unparsed_file(
             num_chunks: None,
             num_embeddings: None,
             embedding_error: None,
+            fault: None,
             skipped: Some(true),
             error: None,
             duration_ms: 0,
@@ -2188,7 +2416,8 @@ async fn ingest_unparsed_file(
             num_symbols: None,
             num_chunks: None,
             num_embeddings: None,
-            embedding_error: Some(error.clone()),
+            embedding_error: Some(error.message.clone()),
+            fault: Some(error.fault),
             skipped: Some(false),
             error: Some("embedding preparation failed; committed file graph retained".into()),
             duration_ms: 0,
@@ -2217,6 +2446,7 @@ async fn ingest_unparsed_file(
         tier: AnalysisTier::Text,
         analyzer: "raw-text",
         fallback_reason: Some(fallback_reason),
+        role,
     });
     fields["embedding_window_plan"] = json!(window_plan);
     super::codebase_persist::Replacement {
@@ -2250,7 +2480,8 @@ async fn ingest_unparsed_file(
         num_symbols: Some(0),
         num_chunks: Some(num_chk),
         num_embeddings: Some(num_embeddings_written),
-        embedding_error,
+        embedding_error: None,
+        fault: None,
         skipped: None,
         error: None,
         duration_ms: 0,
@@ -3862,7 +4093,7 @@ mod tests {
             pool.writer().post(&format!("document/{}",CODEBASE.symbols), &json!({"_key":old,"file_key":file})).await.unwrap();
             let endpoint=format!("{}/{}",CODEBASE.symbols,old);
             pool.writer().post(&format!("document/{}",CODEBASE.calls_edges), &json!({"_key":"prior","_from":endpoint,"_to":endpoint,"resolution":"semantic"})).await.unwrap();
-            let result=ingest_unparsed_file(&pool,None,&HadesConfig::default(),None,&source,"main.rs",Some("rust"),"controlled parser failure",true,true,namespace,&None).await.unwrap();
+            let result=ingest_unparsed_file(&pool,None,&HadesConfig::default(),None,&source,"main.rs",Some("rust"),"controlled parser failure",true,true,namespace,&None,Role::Tree).await.unwrap();
             assert!(result.success);
             assert!(pool.writer().get(&format!("document/{}/prior",CODEBASE.calls_edges)).await.is_ok(),"raw replacement purged semantic edge");
             super::super::codebase_persist::prune_semantic_orphans(&pool,vec![endpoint]).await.unwrap();
@@ -3917,6 +4148,124 @@ mod tests {
             );
             peer.abort();
             let _ = peer.await;
+        }
+    }
+
+    /// The key of a chosen code file is the same wherever the tree is, and a move of
+    /// its project changes no row (g13).
+    #[test]
+    fn a_home_source_takes_its_namespace_and_not_its_path() {
+        let key = |base: &str| {
+            let home = HomeSource {
+                job: "j".into(),
+                base: PathBuf::from(base),
+                namespace: "4f".repeat(16),
+                files: vec![HomeFile {
+                    path: Path::new(base).join("src/lib.rs"),
+                    key: "0a".repeat(16),
+                    hash: "0b".repeat(32),
+                }],
+                context: Vec::new(),
+            };
+            let place = rel_path_for(&home.base, &home.files[0].path);
+            keys::scoped_file_key(&home.namespace, &place)
+        };
+        assert_eq!(key("/one/tree"), key("/another"));
+        assert_eq!(
+            key("/one/tree"),
+            keys::scoped_file_key(&"4f".repeat(16), "src/lib.rs")
+        );
+    }
+
+    /// Its row is what another read stored, and this one only links to it. So with
+    /// `force`, and with a row of other bytes, nothing is written for it (g13).
+    #[tokio::test]
+    async fn a_context_file_is_never_stored() {
+        use axum::http::{Method, StatusCode};
+        use axum::{Json, Router};
+        let text = "def one():\n    return 1\n";
+        let hash = hades_core::code::compute_content_hash(text);
+        let row = |hash: &str, pending: bool| {
+            json!({"_rev": "r1", "analysis_tier": "semantic", "content_hash": hash,
+                   "relationships_pending": pending, "chunk_count": 0})
+        };
+        for (stored, linked) in [
+            (Some(row(&hash, false)), true),
+            (Some(row(&hash, true)), false),
+            (Some(row("other", false)), false),
+            (None, false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("a.py");
+            std::fs::write(&path, text).unwrap();
+            let socket = root.path().join("db.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let served = stored.clone();
+            let app = Router::new().fallback(move |request: axum::extract::Request| {
+                let served = served.clone();
+                async move {
+                    let place = request.uri().path().to_owned();
+                    if request.method() == Method::GET && place.contains("/document/") {
+                        return match served {
+                            Some(row) => (StatusCode::OK, Json(row)),
+                            None => (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"error": true, "errorNum": 1202, "code": 404})),
+                            ),
+                        };
+                    }
+                    let body = axum::body::to_bytes(request.into_body(), 65_536)
+                        .await
+                        .unwrap();
+                    let body = String::from_utf8_lossy(&body).into_owned();
+                    assert!(
+                        place.ends_with("/cursor") && body.contains("RETURN f == null"),
+                        "a context file asks for more than its row: {place} {body}"
+                    );
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({"result": [true], "hasMore": false})),
+                    )
+                }
+            });
+            let peer = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let config: HadesConfig = serde_json::from_value(json!({"database": {
+                "name": "fixture", "sockets": {"readonly": socket, "readwrite": socket}}}))
+            .unwrap();
+            let pool = ArangoPool::from_config(&config).unwrap();
+            let mut imports = ImportContext::default();
+            let namespace = "4f".repeat(16);
+            let result = ingest_file(
+                &pool,
+                None,
+                &config,
+                &path,
+                "a.py",
+                None,
+                &mut imports,
+                None,
+                true,
+                true,
+                false,
+                None,
+                &namespace,
+                &None,
+                Role::Context,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.skipped, Some(true), "{stored:?}");
+            assert_eq!(
+                imports.committed_revisions.len(),
+                usize::from(linked),
+                "{stored:?}"
+            );
+            assert_eq!(
+                imports.python_file_symbols.len(),
+                usize::from(linked),
+                "{stored:?}"
+            );
+            peer.abort();
         }
     }
 
@@ -4069,6 +4418,7 @@ mod tests {
                         None,
                         "",
                         &None,
+                        Role::Tree,
                     )
                     .await
                     .expect("ingest")
@@ -4573,6 +4923,7 @@ mod tests {
                 None,
                 "",
                 &None,
+                Role::Tree,
             )
             .await
             .unwrap();
@@ -4593,6 +4944,7 @@ mod tests {
                 false,
                 "",
                 &None,
+                Role::Tree,
             )
             .await;
             assert!(
@@ -4616,6 +4968,7 @@ mod tests {
                     true,
                     "",
                     &None,
+                    Role::Tree,
                 )
                 .await
                 .is_err()
@@ -4641,6 +4994,7 @@ mod tests {
                 true,
                 "",
                 &None,
+                Role::Tree,
             )
             .await
             .unwrap();
@@ -4667,6 +5021,7 @@ mod tests {
                 true,
                 "",
                 &None,
+                Role::Tree,
             )
             .await
             .unwrap();
@@ -4789,6 +5144,7 @@ mod tests {
                 None,
                 "",
                 &None,
+                Role::Tree,
             )
             .await
             .expect("first ingest failed");
@@ -4835,6 +5191,7 @@ mod tests {
                 None,
                 "",
                 &None,
+                Role::Tree,
             )
             .await
             .expect("re-ingest with gopls scheduled failed");
@@ -4879,6 +5236,7 @@ mod tests {
                 None,
                 "",
                 &None,
+                Role::Tree,
             )
             .await
             .expect("re-ingest without gopls failed");
@@ -4980,6 +5338,7 @@ mod tests {
                     None,
                     "",
                     &None,
+                    Role::Tree,
                 )
                 .await
                 .unwrap_or_else(|e| panic!("first ingest failed for .{ext}: {e}"));
@@ -5012,6 +5371,7 @@ mod tests {
                     None,
                     "",
                     &None,
+                    Role::Tree,
                 )
                 .await
                 .unwrap_or_else(|e| panic!("second ingest failed for .{ext}: {e}"));

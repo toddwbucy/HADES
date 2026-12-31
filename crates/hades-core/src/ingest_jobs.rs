@@ -67,6 +67,19 @@ const MAX_CONCURRENT: usize = 2;
 static ADMISSION: LazyLock<Arc<Admission>> =
     LazyLock::new(|| Arc::new(Admission::new(MAX_CONCURRENT)));
 
+/// Why a job is not admitted.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum NotAdmitted {
+    #[error("ingest admission unavailable")]
+    Unavailable,
+    #[error("ingest service is shutting down")]
+    Closing,
+    #[error("an ingest already owns this tree or an overlapping tree")]
+    Overlap,
+    #[error("{0} ingest jobs are already admitted across this service; wait for one to finish")]
+    Full(usize),
+}
+
 struct Admission {
     limit: usize,
     // Keyed by reservation, not by path: a finishing owner and the next job over
@@ -96,13 +109,10 @@ impl Admission {
         }
     }
 
-    fn reserve(self: &Arc<Self>, canonical_path: &Path) -> Result<Reservation, String> {
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| "ingest admission unavailable")?;
+    fn reserve(self: &Arc<Self>, canonical_path: &Path) -> Result<Reservation, NotAdmitted> {
+        let mut entries = self.entries.lock().map_err(|_| NotAdmitted::Unavailable)?;
         if self.shutdown.is_cancelled() {
-            return Err("ingest service is shutting down".into());
+            return Err(NotAdmitted::Closing);
         }
         let active: Vec<_> = entries.values().filter(|entry| !entry.finishing).collect();
         // Ancestors and descendants also overlap. Database selection does not
@@ -110,13 +120,10 @@ impl Admission {
         if active.iter().any(|entry| {
             entry.path.starts_with(canonical_path) || canonical_path.starts_with(&entry.path)
         }) {
-            return Err("an ingest already owns this tree or an overlapping tree".into());
+            return Err(NotAdmitted::Overlap);
         }
         if active.len() >= self.limit {
-            return Err(format!(
-                "{} ingest jobs are already admitted across this service; wait for one to finish",
-                self.limit
-            ));
+            return Err(NotAdmitted::Full(self.limit));
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         entries.insert(
@@ -218,7 +225,7 @@ impl Drop for Reservation {
     }
 }
 
-pub(crate) fn reserve(canonical_path: &Path) -> Result<Reservation, String> {
+pub(crate) fn reserve(canonical_path: &Path) -> Result<Reservation, NotAdmitted> {
     ADMISSION.reserve(canonical_path)
 }
 

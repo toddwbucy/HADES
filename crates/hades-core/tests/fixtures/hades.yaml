@@ -35,9 +35,8 @@ gpu:
   enabled: true
 
 vector_index:
-  default_n_probe: 10
-  metric: cosine
-  auto_n_lists: true
+  min_vectors: 2000
+  probe_percent: 25
 
 search:
   limit: 10

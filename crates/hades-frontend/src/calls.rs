@@ -15,9 +15,6 @@
 //! A reply that lacks what the page needs is an error with the code
 //! `BAD_REPLY`. It is never a shorter list.
 
-// used from the next task on (g9 step 2)
-#![allow(dead_code)]
-
 use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::time::Instant;
@@ -28,8 +25,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use crate::contract::{ChunkText, Edge, GraphDelta, INTERNAL_FIELDS, Node, label_for};
+use crate::contract::{Edge, GraphDelta, INTERNAL_FIELDS, Node, label_for};
 use crate::mcp_client::{McpClient, ToolError};
+use crate::passages::{Passage, Text, join};
 
 /// Calls in flight at once. The endpoint shares one budget between all its
 /// clients, and a page that asks faster than this gets a refusal, not a queue.
@@ -57,6 +55,11 @@ const VECTOR_MIN_LEN: usize = 32;
 const INVALID_PARAMS: &str = "INVALID_PARAMS";
 const VIEWER_BUSY: &str = "VIEWER_BUSY";
 const BAD_REPLY: &str = "BAD_REPLY";
+
+const NO_LOOKUP_INDEX: &str = "no persistent leading-field index";
+const NO_PASSAGES: &str = "This database has no index for finding the passages of a document or \
+     file. The backend's operator adds it by applying a schema file to the database: \
+     config/schemas/codebase.yaml, or config/schemas/home.yaml for a database that holds a home map.";
 
 /// What [`Calls`] needs of the MCP client. The tests hold an endpoint in memory
 /// in its place.
@@ -202,14 +205,6 @@ pub struct Hit {
     pub text: String,
 }
 
-/// The text of a document or file, by chunk.
-#[derive(Debug, Serialize)]
-pub struct Text {
-    pub chunks: Vec<ChunkText>,
-    /// False when chunks may be missing. Which ones is then unknown.
-    pub whole: bool,
-}
-
 /// Why the page gets no data. It never holds the token: [`ToolError`] holds
 /// none, and the texts of this file name no input.
 #[derive(Debug)]
@@ -231,17 +226,23 @@ impl CallError {
         Self {
             status: status_of(code),
             code: code.into(),
-            message: message
-                .chars()
-                .filter(|c| !is_unseen(*c))
-                .take(MAX_MESSAGE_CHARS)
-                .collect(),
+            message: seen_text(message),
         }
     }
 
-    fn invalid(message: String) -> Self {
+    pub(crate) fn invalid(message: String) -> Self {
         Self::new(INVALID_PARAMS, &message)
     }
+}
+
+/// A text from the endpoint as a person may be shown it: short, and with none of
+/// the characters of [`is_unseen`].
+pub(crate) fn seen_text(message: &str) -> String {
+    message
+        .chars()
+        .filter(|c| !is_unseen(*c))
+        .take(MAX_MESSAGE_CHARS)
+        .collect()
 }
 
 /// Control characters, line separators and the marks that set the direction of
@@ -264,7 +265,12 @@ fn status_of(code: &str) -> StatusCode {
         "REFUSED" => StatusCode::FORBIDDEN,
         "NOT_FOUND" => StatusCode::NOT_FOUND,
         "MCP_RESPONSE_TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,
-        VIEWER_BUSY | "MCP_BUSY" | "DATABASE_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
+        // Each says something about this moment, so the page says "try again".
+        VIEWER_BUSY
+        | "MCP_BUSY"
+        | "MCP_SHUTTING_DOWN"
+        | "SEARCH_OVERLOADED"
+        | "DATABASE_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_GATEWAY,
     }
 }
@@ -344,6 +350,23 @@ struct ChunkId {
 struct ChunkRow {
     chunk_index: ChunkIndex,
     text: String,
+    /// Any value is taken: a row whose offsets are of no use is still shown.
+    #[serde(default)]
+    start_char: Value,
+    #[serde(default)]
+    end_char: Value,
+}
+
+impl From<ChunkRow> for Passage {
+    fn from(row: ChunkRow) -> Self {
+        let offset = |value: Value| value.as_u64().and_then(|n| usize::try_from(n).ok());
+        Self {
+            index: row.chunk_index.0,
+            text: row.text,
+            start: offset(row.start_char),
+            end: offset(row.end_char),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -589,7 +612,7 @@ impl<E: Endpoint> Calls<E> {
     ) -> Result<Option<String>, CallError> {
         check_key(parent)?;
         let _slot = self.slot()?;
-        let rows: Vec<ChunkId> = self.lookup(corpus, parent, ["_id", "chunk_index"]).await?;
+        let rows: Vec<ChunkId> = self.lookup(corpus, parent, &["_id", "chunk_index"]).await?;
         let found = rows
             .into_iter()
             .find(|row| row.chunk_index == Some(ChunkIndex(index)));
@@ -633,6 +656,7 @@ impl<E: Endpoint> Calls<E> {
         let mut delta = GraphDelta {
             nodes: Vec::new(),
             edges: Vec::new(),
+            rows: reply.results.len(),
         };
         let mut held = BTreeSet::new();
         for row in reply.results {
@@ -650,17 +674,11 @@ impl<E: Endpoint> Calls<E> {
     pub async fn text(&self, corpus: Corpus, parent: &str) -> Result<Text, CallError> {
         check_key(parent)?;
         let _slot = self.slot()?;
-        let rows: Vec<ChunkRow> = self.lookup(corpus, parent, ["chunk_index", "text"]).await?;
+        let fields = ["chunk_index", "text", "start_char", "end_char"];
+        let rows: Vec<ChunkRow> = self.lookup(corpus, parent, &fields).await?;
         let whole = rows.len() < LOOKUP_ROWS;
-        let mut chunks: Vec<ChunkText> = rows
-            .into_iter()
-            .map(|row| ChunkText {
-                chunk_index: row.chunk_index.0,
-                text: row.text,
-            })
-            .collect();
-        chunks.sort_by_key(|chunk| chunk.chunk_index);
-        Ok(Text { chunks, whole })
+        let rows = rows.into_iter().map(Passage::from).collect();
+        Ok(join(rows, corpus == Corpus::Codebase, whole))
     }
 
     /// The chunks of one document or file, in no order.
@@ -668,7 +686,7 @@ impl<E: Endpoint> Calls<E> {
         &self,
         corpus: Corpus,
         parent: &str,
-        fields: [&'static str; 2],
+        fields: &[&str],
     ) -> Result<Vec<R>, CallError> {
         let arguments = json!({
             "collection": corpus.chunks(),
@@ -677,7 +695,16 @@ impl<E: Endpoint> Calls<E> {
             "limit": LOOKUP_ROWS,
             "fields": fields,
         });
-        let reply: LookupReply<R> = self.ask("db_lookup", arguments).await?;
+        let reply: Result<LookupReply<R>, _> = self.ask("db_lookup", arguments).await;
+        let reply = reply.map_err(|error| {
+            // The endpoint has one code for every bad argument. These words of
+            // `db_lookup` in hades-core/src/dispatch.rs name this one, and
+            // `viewer_replies` there holds them.
+            if error.code == INVALID_PARAMS && error.message.contains(NO_LOOKUP_INDEX) {
+                return CallError::new("NO_PASSAGE_INDEX", NO_PASSAGES);
+            }
+            error
+        })?;
         Ok(reply.documents)
     }
 
@@ -718,7 +745,7 @@ impl<E: Endpoint> Calls<E> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::Write;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -746,7 +773,7 @@ mod tests {
     type Answer = dyn Fn(&str, &Value) -> Result<Value, ToolError> + Send + Sync;
 
     /// An endpoint that records each call and answers it from a function.
-    struct Fake {
+    pub(crate) struct Fake {
         seen: Arc<Mutex<Vec<(&'static str, Value)>>>,
         /// Each call takes one permit for good before it is answered.
         gate: Arc<Semaphore>,
@@ -767,7 +794,7 @@ mod tests {
     }
 
     impl Calls<Fake> {
-        fn seen(&self) -> Vec<(&'static str, Value)> {
+        pub(crate) fn seen(&self) -> Vec<(&'static str, Value)> {
             self.endpoint.seen.lock().unwrap().clone()
         }
 
@@ -785,7 +812,7 @@ mod tests {
         }
     }
 
-    fn fake(
+    pub(crate) fn fake(
         permits: usize,
         answer: impl Fn(&str, &Value) -> Result<Value, ToolError> + Send + Sync + 'static,
     ) -> Arc<Calls<Fake>> {
@@ -797,7 +824,7 @@ mod tests {
     }
 
     /// Answers each tool with the content of its reply file.
-    fn from_files(tool: &str, _: &Value) -> Result<Value, ToolError> {
+    pub(crate) fn from_files(tool: &str, _: &Value) -> Result<Value, ToolError> {
         Ok(match tool {
             "graph_list" => reply_file!("graph_list.json"),
             "db_collections" => reply_file!("db_collections.json"),
@@ -810,7 +837,7 @@ mod tests {
         })
     }
 
-    fn healthy() -> Arc<Calls<Fake>> {
+    pub(crate) fn healthy() -> Arc<Calls<Fake>> {
         fake(Semaphore::MAX_PERMITS, from_files)
     }
 
@@ -819,7 +846,7 @@ mod tests {
         fake(Semaphore::MAX_PERMITS, move |_, _| Ok(data.clone()))
     }
 
-    fn fails(code: &str, message: &str) -> Arc<Calls<Fake>> {
+    pub(crate) fn fails(code: &str, message: &str) -> Arc<Calls<Fake>> {
         let (code, message) = (code.to_string(), message.to_string());
         fake(Semaphore::MAX_PERMITS, move |_, _| {
             Err(ToolError {
@@ -1074,7 +1101,7 @@ mod tests {
                             {"corpus": "default", "parent": "paper_a",
                              "parent_id": "documents/paper_a", "index": 1,
                              "title": "Pooling after the window",
-                             "text": "Each passage is then pooled from its own tokens."}
+                             "text": "window first. Each passage is then pooled."}
                         ])
                     );
                 }
@@ -1082,12 +1109,9 @@ mod tests {
                     let text = calls.text(Corpus::Default, "paper_a").await.unwrap();
                     assert_eq!(
                         json!(text),
-                        json!({"chunks": [
-                            {"chunk_index": 0,
-                             "text": "Late chunking reads the whole window first."},
-                            {"chunk_index": 1,
-                             "text": "Each passage is then pooled from its own tokens."}
-                        ], "whole": true})
+                        json!({"text": "Late chunking reads the whole window first. \
+                                        Each passage is then pooled.",
+                            "whole": true, "overlap": false, "gap": false, "spacing": false})
                     );
                 }
                 "db_get.json" => {
@@ -1115,12 +1139,14 @@ mod tests {
                             "nodes": [{"id": "chunks/paper_a_chunk_0", "collection": "chunks",
                                 "label": "paper_a_chunk_0", "degree": 0,
                                 "attrs": {"doc_key": "paper_a", "parent_key": "paper_a",
-                                    "chunk_index": 0, "total_chunks": 2}}],
+                                    "chunk_index": 0, "total_chunks": 2,
+                                    "start_char": 0, "end_char": 43}}],
                             "edges": [{"id": "paper_chunk_edges/paper_a_has_chunk_0",
                                 "source": "documents/paper_a",
                                 "target": "chunks/paper_a_chunk_0",
                                 "collection": "paper_chunk_edges",
-                                "attrs": {"relation": "has_chunk"}}]
+                                "attrs": {"relation": "has_chunk"}}],
+                            "rows": 1
                         })
                     );
                 }
@@ -1157,7 +1183,8 @@ mod tests {
             let found = calls.passage(Corpus::Default, "a", 7).await.unwrap();
             assert_eq!(found.as_deref(), Some("chunks/a"), "{index}");
             let text = calls.text(Corpus::Default, "a").await.unwrap();
-            assert_eq!(text.chunks[0].chunk_index, 7, "{index}");
+            // Its place counts: six passages before it did not come.
+            assert_eq!(text.text, "[…]\n\nwords", "{index}");
         }
         for index in [
             json!("seven"),
@@ -1217,6 +1244,8 @@ mod tests {
         let edges: Vec<_> = delta.edges.iter().map(|e| &e.id).collect();
         assert_eq!(nodes, ["chunks/x"]);
         assert_eq!(edges, ["has/1", "cites/3"]);
+        // The lost one still counts towards the endpoint's limit.
+        assert_eq!(delta.rows, 3);
     }
 
     #[tokio::test]
@@ -1265,23 +1294,41 @@ mod tests {
         );
     }
 
+    /// Without this index a document cannot be read, and only the operator can
+    /// add it. The endpoint's own words name a field and not what to do.
+    #[tokio::test]
+    async fn a_missing_index_says_what_is_missing_and_who_adds_it() {
+        let words = "invalid parameter 'field': collection 'chunks' has no persistent \
+                     leading-field index for 'parent_key'; indexed fields available: []";
+        let calls = fails("INVALID_PARAMS", words);
+        for error in [
+            calls.text(Corpus::Default, "a").await.err(),
+            calls.passage(Corpus::Default, "a", 0).await.err(),
+        ] {
+            let error = error.unwrap();
+            assert_eq!(error.code, "NO_PASSAGE_INDEX");
+            assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+            assert!(error.message.contains("config/schemas/codebase.yaml"));
+        }
+        let other = fails("INVALID_PARAMS", "another reason");
+        let error = other.text(Corpus::Default, "a").await.err().unwrap();
+        assert_eq!(error.code, "INVALID_PARAMS");
+    }
+
     #[tokio::test]
     async fn a_thousand_chunks_are_not_whole() {
         for (rows, whole) in [(1000, false), (999, true)] {
             // 7 divides neither count, so this is every index once, mixed.
             let documents: Vec<_> = (0..rows)
                 .map(|i| i * 7 % rows)
-                .map(|i| json!({"chunk_index": i, "text": format!("part {i}")}))
+                .map(|i| json!({"chunk_index": i, "text": format!("part {i}\n")}))
                 .collect();
             assert_ne!(documents[1]["chunk_index"], 1);
             let calls = answers(json!({"documents": documents}));
             let text = calls.text(Corpus::Codebase, "src_search_rs").await.unwrap();
             assert_eq!(text.whole, whole, "{rows}");
-            assert_eq!(text.chunks.len(), rows);
-            for (i, chunk) in text.chunks.iter().enumerate() {
-                assert_eq!(chunk.chunk_index as usize, i);
-                assert_eq!(chunk.text, format!("part {i}"));
-            }
+            let parts: String = (0..rows).map(|i| format!("part {i}\n")).collect();
+            assert_eq!(text.text, parts);
         }
     }
 
@@ -1467,6 +1514,8 @@ mod tests {
             ("MCP_RESPONSE_TOO_LARGE", 413),
             ("VIEWER_BUSY", 503),
             ("MCP_BUSY", 503),
+            ("MCP_SHUTTING_DOWN", 503),
+            ("SEARCH_OVERLOADED", 503),
             ("DATABASE_UNAVAILABLE", 503),
             ("TRANSPORT", 502),
             ("RPC_ERROR", 502),

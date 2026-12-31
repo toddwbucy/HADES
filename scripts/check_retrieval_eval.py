@@ -18,6 +18,10 @@ its document, plus its page when it sits inside a PDF: the figure index in
 could shift, while the document and page cannot move. One figure question
 outside the top FIGURE_TOP fails the run. With --ingest it creates
 the database, seeds it, and ingests a folder the server may read.
+
+An endpoint that requires client certificates also needs --client-cert-file and
+--client-key-file. A client with its own database account can score its own
+database, without --ingest: the endpoint creates no database for it.
 """
 import argparse
 import importlib.util
@@ -193,7 +197,9 @@ def score(client, database, questions):
 
 def ingest(client, database, path, timeout, report):
     """Create and seed the database, ingest the folder, and wait for the job."""
-    created = client.call('create_database', {'name': database})
+    created = mcp_check.create_database(client, database, (
+        'Leave --ingest out, and give --database a database that holds the corpus and that '
+        'this client may read.'))
     if created.get('created') is not True:
         raise RuntimeError('endpoint did not confirm creation of ' + database)
     client.call('db_schema_init', {'db': database, 'seed': 'empty'})
@@ -220,6 +226,10 @@ def main():
     parser.add_argument('--url', required=True)
     parser.add_argument('--token-file', required=True, type=Path, help="this client's bearer token")
     parser.add_argument('--ca-file', type=Path, help='certificate to trust, for a self-signed endpoint')
+    parser.add_argument('--client-cert-file', type=Path,
+                        help="this client's certificate, in PEM form. Needs --client-key-file")
+    parser.add_argument('--client-key-file', type=Path,
+                        help='the key of that certificate. Group and others must not read it')
     parser.add_argument('--database', required=True)
     parser.add_argument('--questions', type=Path, default=DEFAULT_QUESTIONS)
     parser.add_argument('--ingest', metavar='SERVER_PATH', help='create the database and ingest this server-side folder first')
@@ -235,7 +245,9 @@ def main():
                   if line.strip() and not line.lstrip().startswith('#')]
         if not tokens:
             raise ValueError('token file contains no tokens')
-        client = mcp_check.McpClient(args.url, tokens[0], timeout=300, cafile=args.ca_file)
+        client = mcp_check.McpClient(
+            args.url, tokens[0], timeout=300, cafile=args.ca_file,
+            identity=mcp_check.certificate_pair(args.client_cert_file, args.client_key_file))
         client.connect()
         if args.ingest:
             ingest(client, args.database, args.ingest, args.timeout, report)
