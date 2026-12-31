@@ -70,18 +70,29 @@ function failure(message, code) {
 /// Every request of the page goes through here. It names the database the page
 /// was opened on, so a page that outlived a change gets a refusal and no rows.
 /// An error holds a text that can be shown as it is, and the viewer's code.
-async function api(path, params = {}) {
-  const headers = {};
+function api(path, params = {}) {
+  const query = new URLSearchParams(params).toString();
+  return ask(query ? `${path}?${query}` : path);
+}
+
+/// A write. The viewer takes one only with its own header and origin, and
+/// answers it with no body.
+function post(path, sent, more = {}) {
+  return ask(path, { method: "POST", body: JSON.stringify(sent), ...more },
+    { "x-hades-workspace": "1", "content-type": "application/json" });
+}
+
+async function ask(url, options = {}, headers = {}) {
   // Without a key the viewer answers 401, and the person reads what to do.
   try { headers["x-hades-page-key"] = localStorage.getItem(PAGE_KEY) || ""; } catch (_) { /* 401 */ }
   if (state.db) headers["x-hades-database"] = state.db;
-  const query = new URLSearchParams(params).toString();
   let response;
   try {
-    response = await fetch(query ? `${path}?${query}` : path, { headers });
+    response = await fetch(url, { ...options, headers });
   } catch (_) {
     throw failure("hades-viewer does not answer. If it has stopped, start it again and open the link it prints.", "VIEWER_GONE");
   }
+  if (response.status === 204) return null;
   let body = null;
   try { body = await response.json(); } catch (_) { /* a refusal can be plain text */ }
   if (response.ok && body) return body;
@@ -123,6 +134,8 @@ function currentLink(nodeId, edgeId) {
 /// Keep the address bar in sync with the current view (no page reload).
 function syncUrl(nodeId, edgeId) {
   history.replaceState(null, "", currentLink(nodeId, edgeId));
+  // Every change of what is open comes through here.
+  window.hadesPairing?.viewChanged();
 }
 
 // ---------- data loading ----------
@@ -150,6 +163,7 @@ async function start() {
   render();
   reportStats();
   window.workspace?.started(data);
+  window.hadesPairing?.viewChanged();
   await followLink();
 }
 
@@ -198,6 +212,32 @@ function frame(id) {
 function focusNode(id) {
   frame(id);
   selectNode(id);
+}
+
+/// Ask again for what is open, because an agent may have changed it. The view
+/// does not move, and nothing is opened that was not.
+async function refreshSelected() {
+  const id = state.selected;
+  if (!id || !graph.hasNode(id)) return;
+  try {
+    const node = await api("/api/node", { id });
+    if (!graph.hasNode(id)) return;
+    graph.setNodeAttribute(id, "label", node.label);
+    graph.setNodeAttribute(id, "attrs", node.attrs);
+    full.add(id);
+    if (grown.has(id)) {
+      const params = { id };
+      if (state.graphName) params.graph = state.graphName;
+      const delta = await api("/api/neighbors", params);
+      if (!graph.hasNode(id)) return;
+      mergeDelta(delta, { x: graph.getNodeAttribute(id, "x"), y: graph.getNodeAttribute(id, "y") });
+    }
+    changed();
+    // The person may have gone on to something else meanwhile.
+    if (state.selected === id && !state.selectedEdge) selectNode(id, true);
+  } catch (error) {
+    window.workspace?.notice(error.message);
+  }
 }
 
 // ---------- attribute helpers ----------

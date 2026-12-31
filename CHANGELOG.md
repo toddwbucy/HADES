@@ -26,6 +26,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   keeps a backup, and `--undo` takes them out again.
 - `hades-viewer serve` listens for those hooks on a socket in the runtime directory, and
   takes the open view and the person's picks from its page (g9 step 3).
+- The viewer's page lists the Claude Code sessions, lets you pick the ones that are told
+  what is open, and shows the last text each was sent (g9 step 3).
 
 - The three MCP check scripts present a client certificate (g9 step 4, s46):
   `check_mcp_workflow.py`, `check_retrieval_eval.py` and `check_mcp_account_wall.py`

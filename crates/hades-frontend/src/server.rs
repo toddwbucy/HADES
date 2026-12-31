@@ -65,6 +65,7 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     ("/", HTML, include_bytes!("../web/index.html")),
     ("/viewer.js", JS, include_bytes!("../web/viewer.js")),
     ("/workspace.js", JS, include_bytes!("../web/workspace.js")),
+    ("/pairing.js", JS, include_bytes!("../web/pairing.js")),
     (
         "/workspace-model.js",
         JS,

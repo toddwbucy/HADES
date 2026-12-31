@@ -98,6 +98,7 @@ jobs:
           node crates/hades-frontend/web/tests/reading-poll.test.cjs
           node crates/hades-frontend/web/tests/reading-desk.test.cjs
           node crates/hades-frontend/web/tests/open.test.cjs
+          node crates/hades-frontend/web/tests/pairing.test.cjs
 
       - name: cargo build
         run: cargo build --workspace --verbose
