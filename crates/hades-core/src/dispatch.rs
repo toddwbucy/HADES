@@ -124,6 +124,13 @@ pub enum HandlerError {
     #[error("invalid structural embedding for {node_id}: {reason}")]
     InvalidEmbedding { node_id: String, reason: String },
 
+    /// A `conversation.put` of a conversation that the person forgot (g16).
+    #[error(
+        "this conversation was forgotten and is not stored. `hades-viewer conversations \
+         --again <id>` asks for it again"
+    )]
+    ConversationForgotten,
+
     /// A `limit` parameter is out of bounds.
     #[error("limit must be 1..={max}, got {limit}")]
     InvalidLimit { limit: u32, max: u32 },

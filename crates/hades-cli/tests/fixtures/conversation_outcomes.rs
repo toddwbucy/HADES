@@ -331,6 +331,23 @@ mod conversation_outcomes {
             ] {
                 assert_eq!(rows[name], json!([]), "{name}");
             }
+            // One row is left, which holds the id and nothing else.
+            let held = rows["conversation_forgotten"].as_array().unwrap();
+            assert_eq!(held.len(), 1, "{held:?}");
+            assert_eq!(held[0]["_key"], conversation);
+            assert_eq!(held[0].as_object().unwrap().len(), 3, "{held:?}");
+
+            // 10. Without the record on the computer the run learns the mark and sends
+            // nothing. `--again` lifts it and sends.
+            std::fs::remove_file(laptop.at("id/conversations.json")).unwrap();
+            let lost = laptop.run(&["conversations"]).await;
+            assert_eq!(lost["forgotten"], 1, "{lost}");
+            assert_eq!(lost["sent"]["parts"], 0, "{lost}");
+            assert!(all_of(&pools[0], &folder).await.0 == rows);
+            let back = laptop.run(&["conversations", "--again", SESSION]).await;
+            assert_eq!(back["sent"]["parts"], 2, "{back}");
+            let (rows, _) = all_of(&pools[0], &folder).await;
+            assert_eq!(rows["conversation_forgotten"], json!([]));
 
             assert_wall_kept_its_secrets(&fx, &wall.log, &seen);
         })

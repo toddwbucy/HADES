@@ -1938,6 +1938,10 @@ struct ConversationForgetArgs {
     parts: Option<Vec<String>>,
     #[schemars(description = "True counts what would go and removes nothing. Default false.")]
     dry_run: Option<bool>,
+    #[schemars(
+        description = "Only without `parts`. `keep`: the person forgets it, and its key stays as a mark that refuses it. `lift`: removes the mark and no part. Omitted: the marks stay as they are."
+    )]
+    mark: Option<hades_core::conversations::model::ForgetMark>,
 }
 
 // A field that is dropped without a word would start a read, or a removal, that was
@@ -2868,7 +2872,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Store one part of a conversation that a person had with an agent. The front end sends it, after it took secrets and private paths out on the person's own machine. Without `body`, the reply says whether a part with this hash is held. With it, the part replaces the one of the same name, and its passages are embedded for `db_query`. A part holds at most 512 KiB of JSON. Its links run to files of the home map by row key and to pull requests, and a file that is not in the map gets no link and is counted in `not_on_map`. Requires provisioning, and writes only into the client's own database."
+        description = "Store one part of a conversation that a person had with an agent. The front end sends it, after it took secrets and private paths out on the person's own machine. Without `body`, the reply says whether a part with this hash is held. With it, the part replaces the one of the same name, and its passages are embedded for `db_query`. A conversation that was forgotten is refused with `CONVERSATION_FORGOTTEN`. A part holds at most 512 KiB of JSON. Its links run to files of the home map by row key and to pull requests, and a file that is not in the map gets no link and is counted in `not_on_map`. Requires provisioning, and writes only into the client's own database."
     )]
     async fn conversation_put(
         &self,
@@ -2890,7 +2894,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Remove a conversation from the database, or some of its parts: the text, the passages, the vectors and the links that were stored with them. `dry_run: true` changes nothing. The reply names the parts, and counts in `links`, by collection, the authored links that end at them. Those links are never removed, and point at nothing once their part is gone. The removal is final: the text comes back only when the front end sends it again. Requires provisioning, and writes only into the client's own database."
+        description = "Remove a conversation from the database, or some of its parts: the text, the passages, the vectors and the links that were stored with them. `dry_run: true` changes nothing. The reply names the parts, and counts in `links`, by collection, the authored links that end at them. Those links are never removed, and point at nothing once their part is gone. `mark: keep` leaves one row with the key of the conversation, and `conversation_put` refuses it until `mark: lift`. The removal is final: the text comes back only when the front end sends it again. Requires provisioning, and writes only into the client's own database."
     )]
     async fn conversation_forget(
         &self,
@@ -2905,6 +2909,7 @@ impl HadesMcpServer {
                 conversation: a.conversation,
                 parts: a.parts,
                 dry_run: a.dry_run.unwrap_or(false),
+                mark: a.mark,
             }),
         )
         .await

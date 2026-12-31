@@ -1544,13 +1544,15 @@ edge_definitions:
 
     #[test]
     fn home_schema_holds_the_conversation_collections() {
-        use crate::conversations::{CONVERSATIONS, PART_FILES, PART_PULLS, PARTS, PULLS};
+        use crate::conversations::{
+            CONVERSATIONS, FORGOTTEN, PART_FILES, PART_PULLS, PARTS, PULLS,
+        };
         let home = parse(HOME_YAML).unwrap();
         let held = |name: &str| {
             let found = home.collections.iter().find(|c| c.name == name);
             found.unwrap_or_else(|| panic!("home.yaml lacks '{name}'"))
         };
-        for name in [CONVERSATIONS, PULLS] {
+        for name in [CONVERSATIONS, PULLS, FORGOTTEN] {
             assert_eq!(held(name).collection_type, CollectionType::Document);
         }
         let map = home.named_graphs.iter().find(|g| g.name == "home_map");

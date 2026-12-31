@@ -4,7 +4,8 @@
 //! the secrets that it recognizes out of it, cuts the talk into parts, and sends them.
 //! [`put()`] stores one part: a row in `documents` with chunks and vectors, the row of
 //! its conversation, and its links to mapped files and pull requests. [`forget()`]
-//! removes a conversation, or named parts of it. The collections come from
+//! removes a conversation, or named parts of it, and can keep a mark that the
+//! conversation was forgotten. The collections come from
 //! `config/schemas/home.yaml`, and the JSON in `testdata/conversations/` is the wire
 //! contract that this module and the front end test against.
 
@@ -32,6 +33,9 @@ pub const PARTS: &str = "conversation_part_edges";
 pub const PART_FILES: &str = "conversation_file_edges";
 /// The edge from a part to a pull request that it names.
 pub const PART_PULLS: &str = "conversation_pull_edges";
+/// One row for each conversation that the person forgot: its key, and nothing else
+/// (g16, the owner's ruling). [`put()`] refuses a conversation that has one.
+pub const FORGOTTEN: &str = "conversation_forgotten";
 /// Where every conversation comes from today. The field is there for later ones.
 pub const SOURCE: &str = "claude_code";
 /// The `kind` of a part's row in `documents`.
@@ -63,6 +67,26 @@ pub(crate) async fn cut_file_links(db: &ArangoPool, files: &[&str]) -> Result<()
     );
     statement(db, &aql, json!({"files": files})).await?;
     Ok(())
+}
+
+/// Whether the conversation is marked as forgotten.
+async fn is_marked(db: &ArangoPool, conversation: &str) -> Result<bool, ArangoError> {
+    let aql =
+        format!("RETURN LENGTH(FOR m IN {FORGOTTEN} FILTER m._key == @key LIMIT 1 RETURN 1) > 0");
+    Ok(statement(db, &aql, json!({"key": conversation})).await? == true)
+}
+
+/// The same outside a transaction, and `None` in a database that has no collection for
+/// the marks, which one made before them has not.
+async fn marked(db: &ArangoPool, conversation: &str) -> Result<Option<bool>, HandlerError> {
+    match is_marked(db, conversation).await {
+        Ok(marked) => Ok(Some(marked)),
+        Err(error) if has_no_collection(&error) => Ok(None),
+        Err(error) => Err(database_error(
+            error,
+            "looking for the mark of a conversation",
+        )),
+    }
 }
 
 /// Whether an error says that a collection is not there.
