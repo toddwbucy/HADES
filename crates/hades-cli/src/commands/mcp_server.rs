@@ -596,6 +596,15 @@ impl PoolCache {
             Some(_) => Self::held_name(target)?,
             None => self.served_name(target)?,
         };
+        // A name that only matches a provisionable prefix is chosen by the
+        // caller, so a pool kept for it would let the cache grow without end.
+        // Such a pool serves this one call. Building it does no I/O.
+        let keep = account.is_some()
+            || self.allowed.contains(name)
+            || target.client_default.as_deref() == Some(name);
+        if !keep {
+            return self.open(name, None);
+        }
         let key: PoolKey = (account.map(|a| a.user.clone()), name.to_string());
         if let Some(entry) = self.pools.read().await.get(&key) {
             return Ok(entry.clone());
@@ -606,12 +615,16 @@ impl PoolCache {
         if let Some(entry) = pools.get(&key) {
             return Ok(entry.clone());
         }
+        let entry = self.open(name, account)?;
+        pools.insert(key, entry.clone());
+        Ok(entry)
+    }
+
+    fn open(&self, name: &str, account: Option<&Account>) -> Result<DbEntry, String> {
         let config = config_for(&self.base_config, name, account);
         let pool = ArangoPool::from_config(&config)
             .map_err(|e| format!("failed to open database '{name}': {e}"))?;
-        let entry = (Arc::new(config), Arc::new(pool));
-        pools.insert(key, entry.clone());
-        Ok(entry)
+        Ok((Arc::new(config), Arc::new(pool)))
     }
 
     /// The context `db.create_database` runs in on the shared login. Its
@@ -4880,6 +4893,36 @@ mod tests {
         }
         assert!(Arc::ptr_eq(&entries[0].1, &entries[1].1));
         assert_eq!(pools.pools.read().await.len(), 1);
+    }
+
+    /// A name that only matches a provisionable prefix is chosen by the
+    /// caller, so keeping its pool would let one client grow the cache without
+    /// end. Names the operator listed, client defaults and accounts are kept.
+    #[tokio::test]
+    async fn a_name_that_only_matches_a_prefix_leaves_no_cached_pool() {
+        let cache = PoolCache::new(
+            test_config(),
+            &["mcp_listed".to_string()],
+            vec!["mcp_".into()],
+        )
+        .unwrap();
+        for i in 0..50 {
+            let name = format!("mcp_{i}");
+            let (config, _) = cache.entry_for(&t(Some(&name), None)).await.unwrap();
+            assert_eq!(config.database.name.as_deref(), Some(name.as_str()));
+        }
+        assert!(cache.pools.read().await.is_empty());
+
+        for target in [
+            t(Some("mcp_listed"), None),
+            t(None, None),
+            t(None, Some("mcp_own")),
+        ] {
+            let first = cache.entry_for(&target).await.unwrap();
+            let second = cache.entry_for(&target).await.unwrap();
+            assert!(Arc::ptr_eq(&first.1, &second.1));
+        }
+        assert_eq!(cache.pools.read().await.len(), 3);
     }
 
     // --- database names ----------------------------------------------------
