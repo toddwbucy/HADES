@@ -262,8 +262,8 @@ fn shown(
     );
     anyhow::ensure!(
         !built.is_shorter(&key),
-        "its file no longer holds messages that are in the database. What is stored stays as it \
-         is, and nothing of it is sent"
+        "its file no longer holds messages that the database holds or can hold. What is stored \
+         stays as it is, and nothing of it is sent"
     );
     let talk = built
         .talks

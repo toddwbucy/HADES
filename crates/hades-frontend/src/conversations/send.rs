@@ -570,7 +570,7 @@ impl<B: TalkBackend> Run<'_, B> {
         self.summary.refused += built.shorter.len() as u64;
         for id in &built.shorter {
             (self.tell)(&format!(
-                "Not read: {id}: its file no longer holds messages that are in the database. What \
+                "Not read: {id}: its file no longer holds messages that the database holds or can hold. What \
                  is stored stays as it is"
             ));
         }
@@ -815,7 +815,14 @@ impl<B: TalkBackend> Run<'_, B> {
             }
             self.state.known(&key).session.clone_from(&session.id);
             self.tell_of_unknown(&key, names);
-            self.state.known(&key).looked = whole;
+            let known = self.state.known(&key);
+            known.looked = whole;
+            // The database is not asked again whose a shared message is. A record with
+            // links is no new one: there a message counts as known when it is sent.
+            if whole && known.files.is_empty() {
+                let uuids = parts.iter().flat_map(|part| &part.uuids);
+                known.uuids.extend(uuids.cloned());
+            }
         }
         // No part is made of these: the file is gone or is shorter.
         for (key, names) in stored {
@@ -1076,6 +1083,10 @@ impl<B: TalkBackend> Run<'_, B> {
                 }
                 known.files.insert(path.clone(), changes);
             }
+            // Each part can be stored from here on without an answer that says so, and no
+            // other conversation may take its messages then.
+            let uuids = new.iter().flat_map(|part| &part.uuids);
+            known.uuids.extend(uuids.cloned());
             self.save()?;
             let mut sent = 0;
             let mut went_through = false;
@@ -1116,7 +1127,6 @@ impl<B: TalkBackend> Run<'_, B> {
                     self.summary.held_parts += 1;
                 }
                 let known = self.state.conversations.entry(key.clone()).or_default();
-                known.uuids.extend(part.uuids.iter().cloned());
                 let now = KnownPart {
                     sha256: part.sha256.clone(),
                     folders: part.folders.clone(),
@@ -1330,7 +1340,7 @@ async fn that_stay<'a, B: TalkBackend>(
     let last = last_of(session);
     let is_stored = async |key: &str| match state.conversations.get(key) {
         Some(known) if !known.parts.is_empty() => Ok(true),
-        Some(known) if known.looked => Ok(false),
+        // Also one that was looked at: it can hold parts that are not known here.
         _ => Ok(!names_in(&held(backend, key).await?).is_empty()),
     };
     let mut stay = Vec::new();
@@ -2142,6 +2152,94 @@ mod tests {
         }
     }
 
+    /// The part is stored, and no answer said so. The copy is in a private folder.
+    #[tokio::test(start_paused = true)]
+    async fn a_part_without_an_answer_keeps_its_messages() {
+        let mut home = Home::new();
+        let said = [(1, "user", "demo", "Hello")];
+        home.session(TWO, &said);
+        *home.backend.lose_answers.borrow_mut() = 1;
+        let mut asked = 0;
+        home.backend.fails(move |tool, call| {
+            asked += i32::from(tool == "put" && call["body"].is_null());
+            (asked > 1).then(|| error(TRANSPORT))
+        });
+        let (told, ..) = home.run_as(Asked::default(), Settings::default()).await;
+        told.unwrap_err();
+        assert_eq!(home.backend.parts(TWO), 1);
+        *home.backend.on.borrow_mut() = None;
+        home.session(ONE, &[said[0], (2, "user", "Secret", "Hide me")]);
+        home.make_private("Secret");
+        assert_eq!(home.run().await.removed_parts, 0);
+        assert!(home.backend.text(TWO, "t0001").contains("Hello"));
+    }
+
+    /// A put that never went through leaves the message to its own conversation.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_that_failed_is_sent_later_by_its_own_conversation() {
+        let home = Home::new();
+        let said = [(1, "user", "demo", "Hello"), (2, "user", "demo", "More")];
+        home.session(TWO, &said[..1]);
+        home.backend
+            .fails(|_, call| call["body"].is_object().then(|| error("SERVICE_ERROR")));
+        let (told, ..) = home.run_as(Asked::default(), Settings::default()).await;
+        told.unwrap_err();
+        *home.backend.on.borrow_mut() = None;
+        home.session(ONE, &said);
+        home.run().await;
+        assert!(home.backend.text(TWO, "t0001").contains("Hello"));
+        assert!(!home.backend.text(ONE, "t0001").contains("Hello"));
+        // And the copy goes with it, as one that goes on from it.
+        take_out(&home, TWO).await.unwrap();
+        home.run().await;
+        assert_eq!((home.backend.parts(ONE), home.backend.parts(TWO)), (0, 0));
+    }
+
+    /// This computer looked at it, and cannot name what is there.
+    #[tokio::test]
+    async fn a_forget_asks_what_is_stored_of_the_others() {
+        let home = Home::new();
+        let said = [(1, "user", "demo", "Hello"), (2, "user", "demo", "More")];
+        home.session(TWO, &said);
+        home.run().await;
+        let mut state = home.state();
+        let known = state.known(&conversation_key(TWO));
+        known.parts.clear();
+        known.uuids.clear();
+        assert!(known.looked);
+        let file = StateFile::lock(home.identity.path()).unwrap();
+        file.write(&state).unwrap();
+        drop(file);
+        home.session(ONE, &said);
+        take_out(&home, ONE).await.unwrap();
+        assert_eq!(home.run().await.removed_parts, 0);
+        assert!(home.backend.text(TWO, "t0001").contains("Hello"));
+    }
+
+    /// The questions are answered, and the run ends before the first conversation.
+    #[tokio::test]
+    async fn a_run_that_is_cut_off_after_a_lost_state_keeps_whose_a_message_is() {
+        let home = Home::new();
+        let both = [(1, "user", "demo", "Hello"), (2, "user", "demo", "More")];
+        home.session(TWO, &both[..1]);
+        home.run().await;
+        home.session(ONE, &both);
+        home.run().await;
+        let before = home.backend.held.borrow().clone();
+        home.lose_the_state();
+        let mut asked = 0;
+        home.backend.fails(move |tool, _| {
+            asked += i32::from(tool == "put");
+            (asked > 2).then(|| error("ACCESS_DENIED"))
+        });
+        let (told, ..) = home.run_as(Asked::default(), Settings::default()).await;
+        assert!(told.unwrap_err().to_string().contains("ACCESS_DENIED"));
+        assert!(home.state().known(&conversation_key(TWO)).looked);
+        *home.backend.on.borrow_mut() = None;
+        home.run().await;
+        assert_eq!(*home.backend.held.borrow(), before);
+    }
+
     /// The copy got the message that both hold, because a run came to it first.
     #[tokio::test]
     async fn a_conversation_that_was_there_first_is_no_continuation() {
@@ -2354,10 +2452,7 @@ mod tests {
         let old = [(1, "user", "demo", "Hello")];
         home.session(ONE, &old);
         home.run().await;
-        home.session(
-            ONE,
-            &[old[0], (2, "assistant", "demo", "See ~/Papers/a.md")],
-        );
+        home.session(ONE, &[(1, "user", "demo", "See ~/Papers/a.md")]);
         *home.backend.lose_answers.borrow_mut() = 1;
         home.backend.fails(|tool, call| {
             (tool == "put" && call["body"].is_null()).then(|| error(TRANSPORT))
