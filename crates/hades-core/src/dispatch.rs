@@ -1986,6 +1986,7 @@ mod handlers {
     use crate::db::crud::{self, CollectionInfo, count_collection, list_collections};
     use crate::db::index;
     use crate::db::query::{self, ExecutionTarget};
+    use crate::db::transaction;
     use crate::db::vector_index::{self, VectorSource};
     use crate::db::vector_rank::{
         self, MAX_SCANNED_EMBEDDINGS, RankError, RankRequest, Ranked, Ranking,
@@ -4334,14 +4335,57 @@ mod handlers {
     }
 
     /// Insert a keyed edge after confirming both graph endpoints exist.
+    ///
+    /// The ends are looked at once more inside the transaction that inserts.
+    /// A workspace retract locks the graph's edges too, so it cannot remove an
+    /// end between that look and the insert (g8).
     pub async fn kg_add_edge(
         pool: &ArangoPool,
         params: &KgAddEdgeParams,
     ) -> Result<Value, HandlerError> {
         kg_key(&params.key)?;
         let (nodes, edges) = kg_layout(pool, &params.graph).await?;
-        for (field, id) in [("from", &params.from), ("to", &params.to)] {
+        let ends = [("from", params.from.clone()), ("to", params.to.clone())];
+        for (field, id) in &ends {
             kg_endpoint(&params.graph, &nodes, field, id)?;
+        }
+        // Before the transaction too: it cannot declare a collection that the
+        // database does not hold, and that end is refused by its id.
+        kg_ends_exist(pool, &ends).await?;
+        let row = kg_edge_row(
+            &params.key,
+            &params.from,
+            &params.to,
+            &params.data,
+            json!({"basis": "authored"}),
+        )?;
+        let mut read: Vec<String> = Vec::new();
+        for (_, id) in &ends {
+            if let Some((collection, _)) = id.split_once('/')
+                && !read.iter().any(|name| name == collection)
+            {
+                read.push(collection.to_owned());
+            }
+        }
+        let written = vec![edges.clone()];
+        // A refusal is the value of the transaction, which has written nothing.
+        transaction::run_with_reads(pool, written, read, move |client| async move {
+            let pool = ArangoPool::new(client.clone(), client);
+            if let Err(refused) = kg_ends_exist(&pool, &ends).await {
+                return Ok(Err(refused));
+            }
+            Ok(db_insert(&pool, &edges, &row).await)
+        })
+        .await
+        .map_err(|source| HandlerError::Query {
+            context: "insert edge".into(),
+            source,
+        })?
+    }
+
+    /// Refuse the first end whose row the database does not hold.
+    async fn kg_ends_exist(pool: &ArangoPool, ends: &[(&str, String)]) -> Result<(), HandlerError> {
+        for (field, id) in ends {
             let exists = query::query_single(
                 pool,
                 "RETURN DOCUMENT(@id) != null",
@@ -4357,14 +4401,7 @@ mod handlers {
                 return Err(HandlerError::NodeNotFound(id.clone()));
             }
         }
-        let row = kg_edge_row(
-            &params.key,
-            &params.from,
-            &params.to,
-            &params.data,
-            json!({"basis": "authored"}),
-        )?;
-        db_insert(pool, &edges, &row).await
+        Ok(())
     }
 
     /// Drop a named graph via the Gharial API.
