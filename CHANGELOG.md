@@ -19,6 +19,14 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- The three MCP check scripts present a client certificate (g9 step 4, s46):
+  `check_mcp_workflow.py`, `check_retrieval_eval.py` and `check_mcp_account_wall.py`
+  take `--client-cert-file` and `--client-key-file`. The account check takes one pair
+  for each client, as `NAME=FILE`, and tries a retired token with each of them. A key
+  file that group or others can read is refused. A refusal about the certificate is a
+  plain message. For a client with its own database account, the workflow check and
+  `check_retrieval_eval.py --ingest` stop at their first step and say why.
+
 - Reading the chosen files of a home map into the user's own database (g13 step 3).
   One detached job reads the documents and the code of the kept copies, under keys of
   the home map, so a file that is moved or renamed is not embedded again. Each file has
