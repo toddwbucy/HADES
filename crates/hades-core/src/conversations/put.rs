@@ -108,7 +108,8 @@ async fn store(
     let embedder = EmbeddingClient::connect_at(&config.embedding.service.socket)
         .await
         .map_err(not_embedded)?;
-    let profile = CollectionProfile::default_profile();
+    // Not the environment's profile: the held check and the links name `documents`.
+    let profile = CollectionProfile::documents();
     let settings = PipelineConfig {
         prechunk: config.chunking.prechunk.clone(),
         late_chunking: config.chunking.document_late_chunking,
