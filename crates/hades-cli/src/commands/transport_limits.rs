@@ -1,17 +1,28 @@
-//! Admission shared by the Unix daemon and MCP socket transports.
+//! Admission for the Unix daemon and MCP socket transports.
 use std::sync::{Arc, LazyLock};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub(super) const MAX_CONNECTIONS: usize = 64;
+/// The MCP endpoint and the local socket count apart. An MCP connection takes
+/// its slot before TLS and before any token, so with one shared count a peer on
+/// the network could fill it and shut the local operator out.
 static CONNECTIONS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONNECTIONS)));
+static LOCAL_CONNECTIONS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONNECTIONS)));
 
-/// Keep the permit for the connection's entire lifetime, including response I/O.
+/// A slot for an MCP connection. Keep the permit for the connection's entire
+/// lifetime, including response I/O.
 pub(super) fn try_connection() -> Option<OwnedSemaphorePermit> {
     CONNECTIONS.clone().try_acquire_owned().ok()
 }
 
-/// Bounds how long one admitted connection can hold one of the 64 slots. The MCP
+/// A slot for a connection to the local socket, kept the same way.
+pub(super) fn try_local_connection() -> Option<OwnedSemaphorePermit> {
+    LOCAL_CONNECTIONS.clone().try_acquire_owned().ok()
+}
+
+/// Bounds how long one admitted connection can hold one of the 64 MCP slots. The MCP
 /// endpoint is stateless, so a client that is cut off loses nothing but the
 /// request in flight and simply reconnects, while a peer that never closes would
 /// otherwise keep its slot forever.
@@ -139,16 +150,24 @@ mod tests {
         }
     }
 
+    /// One test, because both counts belong to the process.
     #[test]
-    fn configured_connection_cap_refuses_then_readmits() {
-        let mut permits: Vec<_> = (0..MAX_CONNECTIONS)
-            .map(|_| try_connection().expect("connection slot"))
-            .collect();
-        assert!(try_connection().is_none());
-        drop(permits.pop());
-        let replacement = try_connection().expect("released connection slot");
-        assert!(try_connection().is_none());
-        drop((permits, replacement));
+    fn configured_connection_caps_are_separate_and_readmit() {
+        type Take = fn() -> Option<OwnedSemaphorePermit>;
+        let mcp: (Take, Take) = (try_connection, try_local_connection);
+        let local: (Take, Take) = (try_local_connection, try_connection);
+        for (take, other) in [mcp, local] {
+            let mut permits: Vec<_> = (0..MAX_CONNECTIONS)
+                .map(|_| take().expect("connection slot"))
+                .collect();
+            assert!(take().is_none());
+            assert!(other().is_some(), "the other transport was starved");
+            drop(permits.pop());
+            let replacement = take().expect("released connection slot");
+            assert!(take().is_none());
+            drop((permits, replacement));
+        }
         assert_eq!(CONNECTIONS.available_permits(), MAX_CONNECTIONS);
+        assert_eq!(LOCAL_CONNECTIONS.available_permits(), MAX_CONNECTIONS);
     }
 }
