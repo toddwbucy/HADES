@@ -1395,8 +1395,8 @@ install -d -o root -g root -m 0700 /var/lib/hades-identities
 hades user agent add reader --of laptop --identity-dir /var/lib/hades-identities/reader
 ```
 
-Restart the daemon. Then set up Claude Code with the `reader` folder (step 5) and make
-one tool call. The entry is new, so nothing that works today depends on it. This also
+Restart the daemon. Carry the `reader` folder to the laptop as step 3 says, set up Claude
+Code with it (step 5) and make one tool call. The entry is new, so nothing that works today depends on it. This also
 shows that Claude Code presents its certificate to this endpoint.
 
 Then make your own folder. It gives your entry a new token too, so whatever uses the
@@ -1408,13 +1408,16 @@ hades user rotate laptop --identity-dir /var/lib/hades-identities/laptop
 
 Restart the daemon again. From now on your entry is refused without its certificate.
 Read [Turn it on without a lockout](../../docs/mcp-deployment.md#turn-it-on-without-a-lockout)
-for what each restart should show and the way back.
+for what each restart should show and the way back. Then carry the `laptop` folder over.
 
 ### 3. Carry the folders to the laptop
 
+This is done twice: the `reader` folder before the test in step 2, and the `laptop`
+folder after your entry got its new token.
+
 Use a connection that nobody else can read. Keep the two folders apart. Give each to
 your own user, with mode `0700`. `client.crt`, `client.key` and `client.token` have
-mode `0600`. Then delete both folders on the backend host.
+mode `0600`. Delete a folder on the backend host once its client was seen to work.
 
 ### 4. Start the viewer
 
