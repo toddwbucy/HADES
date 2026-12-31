@@ -24,6 +24,7 @@ anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 rand.workspace = true
+base64.workspace = true
 # The MCP client (g13 step 1). It speaks rustls with a configuration of its own,
 # never the native-tls backend that reqwest's default features also build.
 reqwest = { workspace = true, features = ["rustls-tls-manual-roots-no-provider"] }
@@ -34,9 +35,12 @@ rustls-pki-types.workspace = true
 ignore.workspace = true
 chrono.workspace = true
 serde_yaml.workspace = true
+# The upload (g13 step 2): opening a file name by name without a link, and its hash.
+rustix.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
-# A paused clock, for the deadline of a route.
+# A paused clock, for the deadline of a route and the waits of an upload.
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 tempfile.workspace = true

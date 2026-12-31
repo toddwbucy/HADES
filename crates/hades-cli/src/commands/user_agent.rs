@@ -460,11 +460,12 @@ mod tests {
         let clients = ClientSet::load(&fx.clients_file()).unwrap();
         let accounts = AccountSet::load(&clients, Some(&fx.users_dir()), true).unwrap();
         assert_eq!(accounts.for_client("reader").unwrap().user, "laptop");
-        let policy = policy_for(&ConnectionPolicy::agent_only(), &clients.clients()[1]).unwrap();
+        let policy =
+            policy_for(&ConnectionPolicy::agent_only(), &clients.clients()[1], None).unwrap();
         assert_eq!(policy.role, CallerRole::Agent);
         assert_eq!(policy.acts_for.as_deref(), Some("laptop"));
         let endpoint = ConnectionPolicy::agent_only();
-        let daemon = ClientPolicies::new(clients, &accounts, &endpoint).unwrap();
+        let daemon = ClientPolicies::new(clients, &accounts, &endpoint, None).unwrap();
         let token = std::fs::read_to_string(dir.join(TOKEN_FILE)).unwrap();
         // `assert!`: a failure must not print the token.
         assert!(daemon.authorize(token.trim_end(), Some(&cert)).is_ok());
@@ -933,7 +934,7 @@ mod tests {
         assert_eq!(of("reader").default_db, None);
         assert_eq!(of("other").default_db.as_deref(), Some("laptop_kb"));
         // It holds no database, and its login gets into none.
-        let policy = policy_for(&ConnectionPolicy::agent_only(), of("reader")).unwrap();
+        let policy = policy_for(&ConnectionPolicy::agent_only(), of("reader"), None).unwrap();
         let none = hades_core::service::DatabaseScope::Own(None);
         assert_eq!(policy.database_scope, none);
         let grant = fx.arango.grant("laptop", "laptop_kb");

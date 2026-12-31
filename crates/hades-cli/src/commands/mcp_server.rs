@@ -58,13 +58,13 @@ use hades_core::dispatch::{
     OrientParams, SmellReportParams, TaskCreateParams, TaskListParams, TaskShowParams,
     TaskUpdateParams,
 };
+use hades_core::home::files::UserFiles;
 use hades_core::service::{self, ConnectionPolicy};
 #[cfg(test)]
 use hades_core::service::{DatabaseScope, WorkspaceGrant};
-#[cfg(test)]
-use hades_core::workspace::CallerRole;
 use hades_core::workspace::{
-    DecideOp, DecideRequest, EntryKind, NewEntry, ReadOp, ReadRequest, WriteOp, WriteRequest,
+    CallerRole, DecideOp, DecideRequest, EntryKind, NewEntry, ReadOp, ReadRequest, WriteOp,
+    WriteRequest,
 };
 
 use super::mcp_accounts::{Account, AccountSet};
@@ -72,9 +72,10 @@ use super::mcp_client_certs::{CertFingerprint, PeerCertificate};
 #[cfg(test)]
 use super::mcp_clients::ClientTier;
 use super::mcp_clients::{ClientSet, policy_for};
+use super::mcp_user_files::UserFilesRoot;
 
 /// Per-request execution timeout — matches the Unix daemon transport.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum request body size (16 MiB, matching the daemon protocol limit).
 const MAX_BODY: usize = 16 * 1024 * 1024;
 /// Largest serialized tool result the endpoint will send (2 MiB). It covers
@@ -134,11 +135,13 @@ pub struct ClientPolicies {
 
 impl ClientPolicies {
     /// Resolve every client in `clients` against the endpoint's policy and its
-    /// login in `accounts`.
+    /// login in `accounts`. `files` holds the users' kept copies, when the
+    /// endpoint keeps any (g13 step 2).
     pub fn new(
         clients: ClientSet,
         accounts: &AccountSet,
         endpoint: &ConnectionPolicy,
+        files: Option<&UserFilesRoot>,
     ) -> Result<Self> {
         let owned = account_databases(&clients);
         let authorities = clients
@@ -183,7 +186,7 @@ impl ClientPolicies {
                     }
                     (None, None) => None,
                 };
-                let mut policy = policy_for(endpoint, client)?;
+                let mut policy = policy_for(endpoint, client, files)?;
                 // An account client and its agents are held to its own name by
                 // their scope. Every other client is told which names are
                 // taken, so it cannot create a user's database on the shared
@@ -199,10 +202,14 @@ impl ClientPolicies {
                 Ok((client.name.clone(), authority))
             })
             .collect::<Result<_>>()?;
+        let mut endpoint = endpoint.clone();
+        if let Some(files) = files {
+            endpoint.closed_dir = Some(files.dir().to_owned());
+        }
         Ok(Self {
             clients,
             authorities,
-            endpoint: endpoint.clone(),
+            endpoint,
         })
     }
 
@@ -284,11 +291,62 @@ impl ClientPolicies {
         account_databases(&self.clients)
     }
 
+    /// Each client that has a folder for uploaded files, with that folder, in
+    /// file order (g13 step 2). An agent sees its user's folder, which is named
+    /// once, with the user.
+    pub fn user_files(&self) -> Vec<(String, UserFiles)> {
+        self.names()
+            .into_iter()
+            .filter_map(|name| {
+                let policy = &self.authorities.get(name)?.policy;
+                if policy.role == CallerRole::Agent {
+                    return None;
+                }
+                Some((name.to_owned(), policy.user_files.clone()?))
+            })
+            .collect()
+    }
+
+    /// Each folder of [`user_files`](Self::user_files) with a pool on its user's
+    /// database, under that user's own login (g13 step 2). Which rows belong to
+    /// which folder comes from one entry, as it does for a call.
+    ///
+    /// An entry whose pool cannot be built is left out, and the log names it.
+    pub fn user_pools(&self, config: &HadesConfig) -> Vec<(ArangoPool, UserFiles)> {
+        let pool = |(client, files): (String, UserFiles)| {
+            let authority = self.authorities.get(&client)?;
+            let account = authority.account.as_deref()?;
+            let config = config_for(config, authority.default_db.as_deref()?, Some(account));
+            match ArangoPool::from_config(&config) {
+                Ok(pool) => Some((pool, files)),
+                Err(error) => {
+                    tracing::warn!(
+                        %client, %error,
+                        "the client's kept copies are not compared with its home map"
+                    );
+                    None
+                }
+            }
+        };
+        self.user_files().into_iter().filter_map(pool).collect()
+    }
+
     /// The endpoint policy the clients were resolved against, which also
     /// scopes the databases the endpoint serves.
     pub fn endpoint(&self) -> &ConnectionPolicy {
         &self.endpoint
     }
+}
+
+/// `base` for the database `name`, under the login of `account` when there is one.
+fn config_for(base: &HadesConfig, name: &str, account: Option<&Account>) -> HadesConfig {
+    let mut config = base.clone();
+    config.apply_cli_overrides(Some(name), None);
+    if let Some(account) = account {
+        config.database.username = account.user.clone();
+        config.database.password = Some(account.password.clone());
+    }
+    config
 }
 
 /// The `default_db` of every client that has an account: the databases that are
@@ -548,12 +606,7 @@ impl PoolCache {
         if let Some(entry) = pools.get(&key) {
             return Ok(entry.clone());
         }
-        let mut config = self.base_config.clone();
-        config.apply_cli_overrides(Some(name), None);
-        if let Some(account) = account {
-            config.database.username = account.user.clone();
-            config.database.password = Some(account.password.clone());
-        }
+        let config = config_for(&self.base_config, name, account);
         let pool = ArangoPool::from_config(&config)
             .map_err(|e| format!("failed to open database '{name}': {e}"))?;
         let entry = (Arc::new(config), Arc::new(pool));
@@ -1697,6 +1750,10 @@ struct HomeListArgs {
     to: Option<String>,
     #[schemars(description = "Whether each row carries its `path`. Default true.")]
     paths: Option<bool>,
+    #[schemars(
+        description = "True gives only the present files that a choice covers, each with `upload`. Default false."
+    )]
+    chosen: Option<bool>,
     #[schemars(description = "Maximum rows in the page, 1 to 2000 (default 1000)")]
     limit: Option<u32>,
     #[schemars(description = "The `next` value of the page before")]
@@ -1717,6 +1774,110 @@ struct HomeApplyArgs {
         description = "The changes, in order. Each is an object with `op`, a `key`, and for add, change and back a `node` that holds the row's kind and metadata."
     )]
     ops: Vec<serde_json::Value>,
+}
+
+// No type of the choices drops a field that it does not know (g13 step 2). A
+// `pattern` for `patterns`, dropped without a word, would choose a whole folder.
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HomeChooseArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(
+        description = "Choices to set. One replaces the choice that its node holds with the same rule. At most 100 in `set` and `remove` together."
+    )]
+    set: Option<Vec<HomeChoiceArg>>,
+    #[schemars(description = "Choices to remove. One that is not held changes nothing.")]
+    remove: Option<Vec<HomeUnchooseArg>>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+struct HomeChoiceArg {
+    #[schemars(
+        description = "Row key of a folder or a file in the home map, `root` for the home folder"
+    )]
+    node: String,
+    #[schemars(description = "What the choice says about what it covers: `include` or `exclude`")]
+    rule: HomeRuleArg,
+    #[schemars(
+        description = "File name patterns with `*` and `?`, letter case ignored: at most 16, each of at most 64 bytes. Omitted: every name."
+    )]
+    patterns: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+struct HomeUnchooseArg {
+    #[schemars(description = "Row key of the folder or file, `root` for the home folder")]
+    node: String,
+    #[schemars(description = "Rule of the choice to remove. Omitted: both.")]
+    rule: Option<HomeRuleArg>,
+}
+
+#[derive(Clone, Copy, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+enum HomeRuleArg {
+    Include,
+    Exclude,
+}
+
+impl From<HomeRuleArg> for hades_core::home::choice::Rule {
+    fn from(rule: HomeRuleArg) -> Self {
+        match rule {
+            HomeRuleArg::Include => Self::Include,
+            HomeRuleArg::Exclude => Self::Exclude,
+        }
+    }
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HomePutFields {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = "Row key of the file in the home map")]
+    key: String,
+    #[schemars(description = "SHA-256 of the whole file, 64 lowercase hex characters")]
+    sha256: String,
+    #[schemars(description = "Size of the whole file in bytes, as the map holds it")]
+    size: u64,
+    #[schemars(description = "Modification time of the file, as the map holds it")]
+    mtime: String,
+    #[schemars(description = "Byte of the file at which `data` starts (default 0)")]
+    offset: Option<u64>,
+    #[schemars(
+        description = "One part of the file in base64 with padding. Omitted: the call asks whether the copy is held."
+    )]
+    data: Option<String>,
+}
+
+/// The arguments of `home_put`, with a parse of their own (g13 step 2).
+///
+/// rmcp parses the arguments before any code of this endpoint runs and answers
+/// with the error of that parse, and serde's errors repeat what was sent. Here that can be the content of a file, so every error is
+/// [`PUT_SHAPE`](hades_core::home::model::PUT_SHAPE).
+struct HomePutArgs(HomePutFields);
+
+impl<'de> serde::Deserialize<'de> for HomePutArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        HomePutFields::deserialize(from)
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom(hades_core::home::model::PUT_SHAPE))
+    }
+}
+
+impl schemars::JsonSchema for HomePutArgs {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        HomePutFields::schema_name()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        HomePutFields::json_schema(generator)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1828,7 +1989,11 @@ impl HadesMcpServer {
         };
         // Chosen by the command itself, so no other tool can end up in the
         // context that skips the served-database check (s34).
-        let dispatch = if matches!(cmd, DaemonCommand::DbCreateDatabase(_)) {
+        let creates = matches!(cmd, DaemonCommand::DbCreateDatabase(_));
+        // The payload holds it all. A part of an upload is 10.7 MiB, and this
+        // would keep a second one until the dispatch ends (g13 step 2).
+        drop(cmd);
+        let dispatch = if creates {
             self.dispatcher.dispatch_creation(target, policy, payload)
         } else {
             self.dispatcher.dispatch(target, policy, payload)
@@ -2437,7 +2602,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "The stored map of the home folder of the client that owns this database: one row for each mapped folder and file, with its name, the key of its folder, its path below the home folder, size, times, route (code, document or unrouted) and state (mapped, current, drifted, gone). The map holds no file content. A path is made when a page is read and is not a stored field, so `db_get`, `db_lookup` and the graph tools return rows without one. Without a folder the whole map is paged. With `folder` (a row key) or `path`, the rows directly inside that folder, or everything below it with `below`. A `path` that names a file gives that file's one row. A page below a folder walks every row below it, so its cost follows the size of that folder. At most two such walks run at once, for all clients together, and one more is refused with CONFLICT. `paths: false` leaves the path out of the rows. Filters: part of a name, extension, state, kind, and a date range on first_seen, mtime or gone_at. A closed folder is one row with the reason. No present row is below it, but a gone row from an earlier run can still be listed there. Limit defaults to 1000, capped at 2000, and a page also ends at 1 MiB. `next` holds the cursor of the following page. `revision` changes whenever the map changes. Held only for a client with its own database account, and for an agent of one."
+        description = "The stored map of the home folder of the client that owns this database: one row for each mapped folder and file, with its name, the key of its folder, its path below the home folder, size, times, route (code, document or unrouted) and state (mapped, current, drifted, gone). The map holds no file content. A path is made when a page is read and is not a stored field, so `db_get`, `db_lookup` and the graph tools return rows without one. Without a folder the whole map is paged. With `folder` (a row key) or `path`, the rows directly inside that folder, or everything below it with `below`. A `path` that names a file gives that file's one row. A page below a folder walks every row below it, so its cost follows the size of that folder. At most two such walks run at once, for all clients together, and one more is refused with CONFLICT. `paths: false` leaves the path out of the rows. `chosen: true` gives only the present files that a choice covers, each with `upload`: kept, wanted, or not_taken with the reason in `why`. Such a page can be empty while `next` is set. Filters: part of a name, extension, state, kind, and a date range on first_seen, mtime or gone_at. A closed folder is one row with the reason. No present row is below it, but a gone row from an earlier run can still be listed there. Limit defaults to 1000, capped at 2000, and a page also ends at 1 MiB. `next` holds the cursor of the following page. `revision` changes whenever the map changes. Held only for a client with its own database account, and for an agent of one."
     )]
     async fn home_list(
         &self,
@@ -2460,8 +2625,11 @@ impl HadesMcpServer {
                 from: a.from,
                 to: a.to,
                 paths: a.paths,
+                chosen: a.chosen,
                 limit: a.limit,
                 cursor: a.cursor,
+                // The service sets it.
+                max_file: None,
             }),
         )
         .await
@@ -2482,8 +2650,68 @@ impl HadesMcpServer {
             DaemonCommand::HomeApply(hades_core::home::model::ApplyParams {
                 revision: a.revision,
                 ops: a.ops,
-                // The service sets it from the credential (g13 step 1).
+                // The service sets both from the credential (g13).
                 caller: None,
+                files: None,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Set and remove the choices of the home map, and list the choices held. A choice names a folder or a file by its row key, with the rule `include` or `exclude`. A file follows the nearest choice at or above it, and a file with none is not chosen. A choice on a folder may hold patterns such as `*.pdf`, matched against file names. With patterns, `include` covers only the names that match, and `exclude` takes out only the names that match. A choice follows its folder when the folder is renamed. The reply lists every choice with its path, at most 500 in one map. A call with neither `set` nor `remove` changes no choice. The backend's copy of a file that is no longer chosen is removed later, and what was read from it stays. Requires provisioning, and writes only into the client's own database."
+    )]
+    async fn home_choose(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<HomeChooseArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        use hades_core::home::{choice::Choice, model};
+        let set = a.set.unwrap_or_default().into_iter().map(|choice| Choice {
+            node: choice.node,
+            rule: choice.rule.into(),
+            patterns: choice.patterns.unwrap_or_default(),
+        });
+        let remove = a.remove.unwrap_or_default().into_iter();
+        let remove = remove.map(|choice| model::Unchoose {
+            node: choice.node,
+            rule: choice.rule.map(Into::into),
+        });
+        self.run(
+            "home_choose",
+            &parts,
+            a.db,
+            DaemonCommand::HomeChoose(model::ChooseParams {
+                set: set.collect(),
+                remove: remove.collect(),
+                // The service sets it from the credential (g13).
+                caller: None,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Store the backend's copy of one chosen file of the home folder. The front end sends it. A call names the file by its row key, with its SHA-256, size and modification time, and never by a path. Without `data`, the reply says whether the copy is held, and bytes this user already holds under that hash are taken with nothing sent. `data` is one part of the file in base64, at most 8 MiB before encoding, and `offset` is where the part starts. The copy is in place only when the whole file has arrived and its hash is the one named. One copy is held for each file, and a later upload replaces it. A refusal comes back as UPLOAD_REFUSED with a reason first: off, not_mapped, gone, not_chosen, not_taken, too_large, changed, out_of_order, hash_mismatch, quota, no_space, busy or unavailable. Requires provisioning, and writes only into the client's own folder."
+    )]
+    async fn home_put(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(HomePutArgs(a)): Parameters<HomePutArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "home_put",
+            &parts,
+            a.db,
+            DaemonCommand::HomePut(hades_core::home::model::PutParams {
+                key: a.key,
+                sha256: a.sha256,
+                size: a.size,
+                mtime: a.mtime,
+                offset: a.offset,
+                data: a.data,
+                // The service sets it from the credential (g13).
+                files: None,
             }),
         )
         .await
@@ -2814,8 +3042,10 @@ impl ServerHandler for HadesMcpServer {
              `graph_neighbors` and `graph_traverse` on the graph `home_map` read the stored \
              rows, which hold a folder key and a name and no path. A traversal with no graph \
              named is refused while the database holds two graphs. The map holds names, sizes \
-             and times, never file content. An agent of that client reads the same map. `home_apply` writes it and needs \
-             provisioning.\n\n\
+             and times, never file content. An agent of that client reads the same map. \
+             `home_apply` writes it. `home_choose` holds which folders and files are chosen \
+             for reading, and `home_put` takes the front end's copy of a chosen file. All \
+             three need provisioning.\n\n\
              Ownership: `ingest_start` rewrites rows and edges its files own. \
              `kg_add_node` and `kg_add_edge` write into separate authored \
              collections, so re-ingest does not replace those rows. An authored \
@@ -2865,8 +3095,46 @@ async fn enforce_body_limit_with_timeout(
             return (StatusCode::REQUEST_TIMEOUT, "MCP request body timed out").into_response();
         }
     };
+    if let Some(answer) = answered_before_rmcp(&bytes) {
+        return answer;
+    }
     next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
         .await
+}
+
+/// Answer the calls that rmcp must not see, because it could repeat or log what
+/// they carry, and in a `home_put` that can be a part of a file (g13 step 2).
+///
+/// - Arguments that are not an object: rmcp answers with the value itself.
+/// - A `tools/call` without an `id`, which is a notification: JSON-RPC gives it no
+///   reply, and nothing is run for it. rmcp drops one too, but how it logs what it
+///   drops is its own matter. This is the transport's answer to any notification.
+///
+/// Every other call goes on as it is, one that cannot be read here too.
+fn answered_before_rmcp(body: &[u8]) -> Option<Response> {
+    use serde_json::value::RawValue;
+    // Of a field that is given twice the last one counts, as for rmcp.
+    type Fields<'a> = std::collections::HashMap<String, &'a RawValue>;
+
+    let message: Fields = serde_json::from_slice(body).ok()?;
+    let is_call = message
+        .get("method")
+        .and_then(|method| serde_json::from_str::<String>(method.get()).ok())
+        .is_some_and(|method| method == "tools/call");
+    let Some(id) = message.get("id") else {
+        return is_call.then(|| StatusCode::ACCEPTED.into_response());
+    };
+    let params: Fields = serde_json::from_str(message.get("params")?.get()).ok()?;
+    let arguments = params.get("arguments")?.get();
+    if arguments.starts_with('{') || arguments == "null" {
+        return None;
+    }
+    let refusal = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": -32602, "message": "the arguments of a call are a JSON object"},
+    });
+    Some(axum::Json(refusal).into_response())
 }
 
 /// Refuse any `/mcp` request that is not HTTP/1.0 or HTTP/1.1 with 505.
@@ -3865,7 +4133,7 @@ mod tests {
             database_prefixes: vec!["mcp_".into()],
             ingest_roots: vec![],
         });
-        let policies = ClientPolicies::new(clients, &accounts, &endpoint).unwrap();
+        let policies = ClientPolicies::new(clients, &accounts, &endpoint, None).unwrap();
 
         // Pinned to two sockets of this test, so nothing here can reach a real
         // ArangoDB. Nothing listens on the read one.
@@ -3953,7 +4221,7 @@ mod tests {
         .with_default_db("alpha", "alpha_kb");
         let accounts = AccountSet::from_entries(&[("alpha", "alpha-login", "pw-alpha")]);
         let policies =
-            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None).unwrap();
 
         let alpha = policies.authorize("tok-a", None).unwrap();
         assert_eq!(
@@ -3983,7 +4251,8 @@ mod tests {
             .with_cert("alpha", a)
             .with_cert("beta", b);
         let endpoint = ConnectionPolicy::agent_only();
-        let policies = ClientPolicies::new(clients, &AccountSet::default(), &endpoint).unwrap();
+        let policies =
+            ClientPolicies::new(clients, &AccountSet::default(), &endpoint, None).unwrap();
         (policies, a, b)
     }
 
@@ -4091,7 +4360,7 @@ mod tests {
         let accounts =
             AccountSet::from_entries(&[("alpha", "alpha", "pw-a"), ("gamma", "gamma", "pw-g")]);
         let policies =
-            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None).unwrap();
         let mut reserved = policies
             .authorize("tok-b", None)
             .unwrap()
@@ -4129,7 +4398,7 @@ mod tests {
             database_prefixes: vec!["alpha_".into()],
             ingest_roots: vec![],
         });
-        let policies = ClientPolicies::new(clients, &accounts, &endpoint).unwrap();
+        let policies = ClientPolicies::new(clients, &accounts, &endpoint, None).unwrap();
         let beta = policies.authorize("tok-b", None).unwrap().policy;
         assert!(!beta.permits_database("alpha_kb"));
         // The prefix is in effect, so only the reserved name was refused.
@@ -4143,13 +4412,52 @@ mod tests {
                 .with_account("alpha", "alpha")
                 .with_default_db("alpha", "alpha_kb");
         let endpoint = ConnectionPolicy::agent_only();
-        let error = ClientPolicies::new(clients.clone(), &AccountSet::default(), &endpoint)
+        let error = ClientPolicies::new(clients.clone(), &AccountSet::default(), &endpoint, None)
             .err()
             .expect("a missing login must stop startup");
         assert!(format!("{error:#}").contains("'alpha'"), "{error:#}");
         // A login for a different account is no better than none.
         let wrong = AccountSet::from_entries(&[("alpha", "someone-else", "pw")]);
-        assert!(ClientPolicies::new(clients, &wrong, &endpoint).is_err());
+        assert!(ClientPolicies::new(clients, &wrong, &endpoint, None).is_err());
+    }
+
+    /// g13 step 2: no policy of the endpoint, its own included, leaves the user
+    /// files open, and only an account client that holds a database has a folder.
+    #[test]
+    fn the_user_files_are_closed_on_every_policy_of_the_endpoint() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let limits = super::super::mcp_user_files::limits(1, 1, 0).unwrap();
+        let files = UserFilesRoot::load(tmp.path(), limits, &[]).unwrap();
+        let clients = ClientSet::from_entries(vec![
+            ("plain".into(), ClientTier::Read, "tok-p".into()),
+            // Before its user, whose folder it sees (g8).
+            ("reader".into(), ClientTier::Read, "tok-r".into()),
+            ("alpha".into(), ClientTier::Read, "tok-a".into()),
+        ])
+        .with_account("alpha", "alpha")
+        .with_default_db("alpha", "alpha_kb")
+        .with_agent("reader", "alpha");
+        let accounts =
+            AccountSet::from_entries(&[("alpha", "alpha", "pw"), ("reader", "alpha", "pw")]);
+        let endpoint = ConnectionPolicy::agent_only();
+        let policies = ClientPolicies::new(clients, &accounts, &endpoint, Some(&files)).unwrap();
+
+        let closed = Some(files.dir());
+        assert_eq!(policies.endpoint().closed_dir.as_deref(), closed);
+        for token in ["tok-p", "tok-r", "tok-a"] {
+            let policy = policies.authorize(token, None).unwrap().policy;
+            assert_eq!(policy.closed_dir.as_deref(), closed, "{token}");
+        }
+        assert_eq!(
+            policies.user_files(),
+            [("alpha".to_string(), files.for_database("alpha_kb").unwrap())]
+        );
+        let pools = policies.user_pools(&test_config());
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].0.database(), "alpha_kb");
+        assert_eq!(pools[0].1, files.for_database("alpha_kb").unwrap());
     }
 
     #[test]
@@ -4166,7 +4474,7 @@ mod tests {
         let accounts =
             AccountSet::from_entries(&[("alpha", "alpha", "pw-a"), ("gamma", "gamma", "pw-g")]);
         let policies =
-            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None).unwrap();
         assert_eq!(policies.owned_databases(), vec!["alpha_kb".to_string()]);
     }
 
@@ -4195,7 +4503,8 @@ mod tests {
             database_prefixes: vec!["mcp_".into()],
             ingest_roots: vec!["/srv/hades-ingest".into()],
         });
-        let policies = ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint).unwrap();
+        let policies =
+            ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint, None).unwrap();
         let reader = policies.authorize("tok-r", None).unwrap();
         assert_eq!(reader.default_db.as_deref(), Some("alpha_kb"));
         assert_eq!(
@@ -4269,7 +4578,8 @@ mod tests {
             // Two accounts, whatever number of clients logs in to them.
             assert_eq!(accounts.len(), 2);
             let policies =
-                ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+                ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None)
+                    .unwrap();
 
             use CallerRole::{Agent, Person};
             use WorkspaceGrant::{Decide, Write};
@@ -4323,6 +4633,7 @@ mod tests {
                 a_user_and_its_agent(),
                 &AccountSet::from_entries(&entries),
                 &ConnectionPolicy::agent_only(),
+                None,
             )
             .err()
             .expect("a missing login must stop startup");
@@ -4345,7 +4656,7 @@ mod tests {
             ("reader", "alpha-login", "pw-alpha"),
         ]);
         let resolve = |clients: ClientSet| {
-            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only()).unwrap()
+            ClientPolicies::new(clients, &accounts, &ConnectionPolicy::agent_only(), None).unwrap()
         };
         let policies = resolve(
             a_user_and_its_agent()
@@ -4424,7 +4735,8 @@ mod tests {
             database_prefixes: vec!["mcp_".into()],
             ingest_roots: vec![],
         });
-        let policies = ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint).unwrap();
+        let policies =
+            ClientPolicies::new(a_user_and_its_agent(), &accounts, &endpoint, None).unwrap();
         // Pinned to sockets nothing listens on, so no call can connect.
         let dir = tempfile::tempdir().unwrap();
         let socket = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
@@ -4668,7 +4980,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 38);
+        assert_eq!(listed.len(), 40);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -4708,7 +5020,9 @@ mod tests {
                 "graph_neighbors",
                 "graph_traverse",
                 "home_apply",
+                "home_choose",
                 "home_list",
+                "home_put",
                 "ingest_start",
                 "ingest_status",
                 "kg_add_edge",
@@ -5062,7 +5376,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 38);
+        assert_eq!(tools.len(), 40);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);
@@ -5098,4 +5412,4 @@ mod memory_benchmark;
 
 #[cfg(test)]
 #[path = "mcp_protocol_tests.rs"]
-mod protocol_tests;
+pub(super) mod protocol_tests;

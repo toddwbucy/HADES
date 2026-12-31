@@ -19,6 +19,52 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- Choosing what is read from the home folder, and taking the chosen files (g13 step
+  2). The daemon command `home.choose` sets, removes and lists choices on folders and
+  files, with file name patterns. `home.put` takes a chosen file in parts of at most
+  8 MiB, checks its SHA-256 and keeps one copy of it. A file that is not chosen is
+  refused before anything is written, with the new code `UPLOAD_REFUSED` and a
+  reason. Both are Provisioning tier, and are held only for a client with its own
+  database account, in its own database and folder. `home.list` with `chosen` pages
+  the chosen files and says of each whether its copy is held. A `gone` op of
+  `home.apply` also removes the file's copy, unless the row is kept and a choice
+  still covers it. The MCP tools `home_choose` and `home_put` send the two commands,
+  and `home_list` takes `chosen`. A malformed upload is answered without repeating
+  what was sent, and so is a call whose `arguments` are no object. A `tools/call`
+  without an `id` gets 202 and goes no further. A daemon request
+  that is a JSON list is refused. See `docs/daemon-protocol.md`.
+- `hades-viewer map choose` (g13 step 2): choose folders and files of the home folder
+  by their paths, with `--pattern`, `--exclude` and `--remove`, or list the choices.
+  A path is turned into the key of its row on the user's machine and is never sent, and
+  what the settings make private cannot be chosen. The options of `hades-viewer map`
+  stand before or after `choose`. See `docs/frontend-workspace.md`.
+- `hades-viewer map upload` (g13 step 2): bring the map in step and send the chosen
+  files that the backend does not hold, in parts, with a dry run. The settings file is
+  read again before each file and each part, so what became private since is not sent,
+  and settings in doubt stop the run, as does a settings file that goes away after the
+  run read it. A file is opened only when the run's own walk found it, without following a link, and is not sent when it changed since. Taking a
+  file off the map also removes what is there of an unfinished upload of it. The upload
+  waits for a busy backend, goes on after a file that the backend cannot take and names
+  it at the end, and stops only for what concerns every file. A file over the limit in
+  `limits.max_file` of `home_list` is not read.
+- The daemon compares each user's kept copies with the home map after each start, in
+  the background (g13 step 2). A copy or an unfinished upload that no choice covers is
+  removed, and a row whose copy is not there is no longer marked as kept, so the file is sent again. The same
+  runs after a removal that failed. The reply of `home.apply` then has `copies_left`,
+  and `hades-viewer map` says so. When two uploads of one user wait already, the next
+  one is refused as `busy` at once. `docs/mcp-deployment.md` has the steps for a
+  restored database and for a changed folder.
+- A folder for the files that users upload (g13 step 2). `--mcp-user-files-dir`
+  (`HADES_MCP_USER_FILES_DIR`) names it, and each client with its own database
+  account has its own part of it, in which `db_figure` shows it the pictures.
+  `--mcp-user-file-max-mib` (256, at most 512), `--mcp-user-files-max-mib` (20480)
+  and `--mcp-user-files-reserve-mib` (10240) limit one file, one user and what stays
+  free on the disk. The daemon refuses to start when the folder does not belong to
+  its Unix user, has another mode than 0700, or overlaps an `--mcp-ingest-root` or
+  an `--mcp-attach-root`. No ingest by path on the endpoint reads it, and no client
+  sees another user's pictures, also when a shared folder is turned into a link that
+  leads there. The system unit makes `/var/lib/hades/user-files` for it. See
+  `docs/mcp-deployment.md`.
 - Workspaces and agent entries (g8): a workspace is scratch space in a user's own
   database, with items, pins and notes, a request id on every write and a
   hash-chained history. Nothing in one is in the graph. The daemon gains

@@ -35,6 +35,7 @@ context for the whole session, so the surface has to earn its size.
 | `workspace_restore` | brings a discarded workspace back |
 | `workspace_delete` | erases a discarded workspace, its entries and its history. Refused to an agent entry |
 | `home_list` / `home_apply` | page and change the stored map of a client's home folder, only for a [client with its own account](#the-home-map). An agent entry reads it and does not change it |
+| `home_choose` / `home_put` | choose what is read from the home folder, and take the front end's copy of a chosen file, for the same clients. Both are refused to an agent entry |
 
 The eleven workspace tools are listed for every client. The three that read are
 open to every client. The others write scratch space in the caller's own database,
@@ -54,7 +55,8 @@ may connect authored nodes to existing `documents` or `codebase_files` rows.
 `ingest_start` still rewrites the rows and edges its source files own; it does
 not replace authored rows. An authored edge can become dangling if an ingested
 endpoint is later deleted. `home_apply` writes only the three collections of the
-home map. The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
+home map, and `home_choose` only its choices. `home_put` writes a kept copy and
+marks its row. The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
 section describes the remaining source and adapter ownership boundaries.
 A client whose entry is an [agent entry](#agent-entries) can change only
 workspaces, and none of the above.
@@ -355,7 +357,7 @@ An agent that calls a tool it does not hold gets `ACCESS_DENIED`:
 - `workspace_delete`: `workspace delete is held for the credential that owns database 'laptop_kb'. This credential is an agent of 'laptop'.`
 - `task_create` and `task_update`: `an agent credential writes only the workspace collections of database 'laptop_kb'. 'task.create' writes outside them.`
   with the name of the command.
-- the eight provisioning tools: `Agent session cannot invoke Provisioning-tier command on this endpoint`.
+- the ten provisioning tools: `Agent session cannot invoke Provisioning-tier command on this endpoint`.
   With `--mcp-guided-reading`, all of them but `reading_propose` get
   `guided reading permits proposals, not direct graph or ingestion writes`.
 
@@ -491,8 +493,9 @@ gets the same two refusals, about its user's database.
 One that holds none gets `this client holds no database`, and a `tier: read`
 client that holds one is stopped by its tier first.
 
-The seven provisioning writes (`db_schema_init`, `ingest_start`, `kg_create`,
-`kg_add_node`, `kg_add_edge`, `reading_propose` and `home_apply`) need
+The nine provisioning writes (`db_schema_init`, `ingest_start`, `kg_create`,
+`kg_add_node`, `kg_add_edge`, `reading_propose`, `home_apply`, `home_choose` and
+`home_put`) need
 `tier: provision` and land only in the client's own database. A call that names another database gets
 the "not held" refusal above. The service layer checks again and would refuse
 with `'{command}' runs only in this client's own database '{own}'; '{name}' is not it`.
@@ -509,10 +512,12 @@ one row for each folder and file, with names, sizes and times and no file
 content. The map is in the client's own database.
 
 - `home_list` works for either tier, and for an [agent](#agent-entries) of the client.
-- `home_apply` needs `tier: provision` on the client's entry, and an endpoint
+- `home_apply`, `home_choose` and `home_put` need `tier: provision` on the
+  client's entry, and an endpoint
   started with provisioning on (`--mcp-db-prefix` and `--mcp-ingest-root`). A
   `tier: read` client is stopped by its tier, with an account or without one, and so is
-  an agent: the map is written with its user's credential.
+  an agent: the map is written, and files are chosen and sent, with its user's
+  credential.
 - A client without an account that gets past its tier is refused with
   `ACCESS_DENIED` and `the home map is held only for a client with its own database account, and this connection has none`.
 
@@ -546,6 +551,118 @@ schema applied before is one of them.
 
 The two map relations are not in the file's `relation_order`, so a graph load
 and training do not see the map.
+
+#### Each user's own folder
+
+The endpoint can keep a copy of each file that a user chose and uploaded, with
+`home_choose` and `home_put`
+([Choose and upload](frontend-workspace.md#choose-and-upload)). Each client with an account and a `default_db` has its own folder for them:
+
+```text
+<user files dir>/      the operator makes it: the daemon's Unix user, mode 0700
+  <default_db>/        the daemon makes the rest, folders 0700 and files 0600
+    lock
+    home/
+      <key>            one kept copy, under the key of its row in the home map
+      <key>.part       an upload under way
+```
+
+Four settings, each with its flag and its environment variable. The first needs
+`--mcp-bind`, and the other three need the first:
+
+| Flag | Environment | Default | Meaning |
+| --- | --- | --- | --- |
+| `--mcp-user-files-dir` | `HADES_MCP_USER_FILES_DIR` | none | the folder, an absolute path. Without it no file is kept |
+| `--mcp-user-file-max-mib` | `HADES_MCP_USER_FILE_MAX_MIB` | 256 | the largest file, 1 to 512 MiB |
+| `--mcp-user-files-max-mib` | `HADES_MCP_USER_FILES_MAX_MIB` | 20480 | the most that one user's files hold together, 1 MiB or more |
+| `--mcp-user-files-reserve-mib` | `HADES_MCP_USER_FILES_RESERVE_MIB` | 10240 | what stays free on that disk, 0 turns it off |
+
+A system unit uses `/var/lib/hades/user-files`, and a user unit
+`~/.local/share/hades/user-files`. [deploy/systemd/README.md](../deploy/systemd/README.md#the-mcp-endpoint-is-off-by-default)
+says how each is made. The daemon checks the folder at startup and refuses to start
+when:
+
+- the path is not absolute, or is not a folder
+- the folder belongs to another Unix user than the daemon's
+- its mode is not exactly 0700
+- it overlaps an `--mcp-ingest-root` or an `--mcp-attach-root`: one inside the other
+  or the same folder, with links resolved. A root that the other settings leave
+  unused counts too
+- one of those roots cannot be resolved, for example because its links run in a loop
+  or the daemon's user may not enter a folder on the way. A root that does not exist
+  yet is no such case
+
+Startup also removes the unfinished uploads of each account client, once the endpoint
+holds its address and before it serves a request. A second daemon that is started on
+the same address or the same Unix socket fails before that.
+
+An upload past a limit is refused with `UPLOAD_REFUSED` and a reason: `too_large` for
+the file, `quota` for the user, `no_space` for the reserve. Toward the user's limit a
+file counts at least 4 KiB, and one user holds at most 250,000 files.
+
+**Who can read the files.** On the host, the daemon's Unix user and `root`. The
+extractor of the shipped units runs as the same Unix user as the daemon. Over MCP,
+`db_figure` shows a client the pictures in its own folder, and in no other user's. An
+[agent](#agent-entries) of a user sees that user's pictures, as it reads that user's
+database.
+No ingest by path reads the folder. `ingest_start` refuses a path that is in the user
+files dir, that is the dir itself or that is around it, also through a shared folder
+that was turned into a link after startup. `db_figure` checks such links as well. When
+the user files dir itself is gone, both refuse every path until it is back. None of
+this limits the daemon's Unix socket or the `hades` CLI, whose caller is on the host.
+
+**What is kept and what is not.** The copies are in no database, so a backup of the
+databases does not hold them. HADES does not remove a user's folder when the user's
+database is dropped. The operator then removes `<user files dir>/<database>`.
+
+**After each start** the daemon compares each user's rows with that user's folder, in
+the background. A copy that no choice covers is removed. A row whose copy is not there
+is no longer marked as kept, and the next `hades-viewer map upload` sends the file
+again. The daemon does nothing when the database or the folder cannot be read, or when
+the database holds no map yet, and tries a failure again for about seven hours. The log
+gives numbers and no names:
+
+```text
+files were marked as kept, and their copies are not in the folder of the users' files ... cleared=412
+```
+
+When you did not expect that line, look whether the disk of the folder is mounted.
+Mount it and restart the daemon. Copies that are there again are found by the next
+upload without being sent.
+
+**After a database is restored.** The rows are then older than the copies.
+
+1. Stop the daemon before the database goes, and start it only when the restore is
+   complete: `systemctl stop hades-daemon`. A daemon that starts on half a map removes
+   the copies of the rows that are not back yet. Those files are then sent again.
+2. When the database comes back under another name, the user's folder has another name
+   too. Before the start, rename `<user files dir>/<old name>` to the new `default_db`.
+   Without that every file is sent again, and the old folder stays until you remove it.
+3. Start the daemon. It removes the copies of files that the restored map does not
+   hold.
+4. Each user runs `hades-viewer map` and then `hades-viewer map upload`.
+
+**When `--mcp-user-files-dir` is to name another folder.**
+
+1. Stop the daemon.
+2. Make the new folder as the first one was made: the daemon's user, mode 0700.
+3. For the system unit, let the daemon write there. Its `ProtectSystem=strict` leaves
+   every folder that the unit does not name read-only. Run
+   `systemctl edit hades-daemon` and add the new folder, which must exist by now. The
+   line adds to the folders of the unit and takes none away:
+
+   ```ini
+   [Service]
+   ReadWritePaths=/srv/hades-user-files
+   ```
+
+   Then run `systemctl daemon-reload`. The user unit has no such protection and needs
+   no override.
+4. Move each user's folder into it, for example with `cp -a`, which keeps owner and
+   mode. Or leave them, and each user sends all files again.
+5. Change the setting and start the daemon.
+6. Remove the old folder. It still holds the users' files, and nothing cleans it any
+   more.
 
 #### A database a client owns is closed to the others
 
@@ -775,7 +892,9 @@ the `none` grants. [Check the grants](#check-the-grants) covers those.
 **One limit.** The ingest folders are set for the whole endpoint, so two
 `provision` users can each ingest the same folder. The picture folders
 (`--mcp-attach-root`) are set for the whole endpoint in the same way. An account
-keeps one user's database from another, not the files under either.
+keeps one user's database from another, not the files under either. The copies a user
+uploads are not in a shared folder, and no ingest by path reads them
+([Each user's own folder](#each-users-own-folder)).
 
 ### Client certificates
 
@@ -868,8 +987,9 @@ own, for example `reader`. Then the daemon's log tells them apart, and one can b
 taken away without the other.
 
 `hades-viewer serve` only reads, and shows the one database that the entry holds. It
-needs no provisioning. `hades-viewer map` writes the map of the home folder and needs
-the tier `provision`. Both use one identity folder.
+needs no provisioning. `hades-viewer map`, with `choose` and `upload`, writes the map of
+the home folder and sends the chosen files. It needs the tier `provision`. Both use one
+identity folder.
 
 The page in the browser sees neither the token nor the key. It talks to `hades-viewer`
 on loopback, which talks to this endpoint. See
@@ -877,7 +997,8 @@ on loopback, which talks to this endpoint. See
 
 #### A user for `hades-viewer map`
 
-The mapper presents the certificate in its identity folder. So its user is made as any
+The mapper presents the certificate in its identity folder, for `map choose` and
+`map upload` too. So its user is made as any
 other user with a certificate is:
 
 1. On the backend host, with the variables of
@@ -1404,6 +1525,7 @@ long.
 - SSE resume is gone. A dropped response loses the request; resend it under a new
   id. For `ingest_start` that can start a second job over the same tree, and the
   client does not learn the first job id.
+- A `tools/call` without an `id` is a notification: it gets 202, and no tool runs.
 - `notifications/cancelled` stops nothing. Started work runs to its end.
 - An unsupported protocol version gets 400 with -32022 and the supported list; a
   modern request with a missing or mismatched `Mcp-Method`, `Mcp-Name` or
@@ -1433,11 +1555,11 @@ hades daemon \
   --mcp-ingest-root <allowed-source-root>
 ```
 
-Eight tools are Provisioning tier: `create_database`, `db_schema_init`,
+Ten tools are Provisioning tier: `create_database`, `db_schema_init`,
 `ingest_start`, `kg_create`, `kg_add_node`, `kg_add_edge`, `reading_propose`,
-and `home_apply` (`DaemonCommand::access_tier`,
+`home_apply`, `home_choose` and `home_put` (`DaemonCommand::access_tier`,
 `crates/hades-core/src/dispatch.rs`).
-`ingest_status` is Agent tier, so any client may poll a job. All eight are
+`ingest_status` is Agent tier, so any client may poll a job. All ten are
 advertised on every endpoint and authorized on none by default, so a client
 without provisioning gets `ACCESS_DENIED` naming the tier the tool needs
 rather than concluding the capability does not exist. An [agent entry](#agent-entries)
@@ -1448,8 +1570,8 @@ never holds any of them.
 The rest of this section describes clients on the shared login. A client with
 its own database account is held to that database instead
 ([Client accounts](#client-accounts-one-database-for-each-client)), and so are its
-agents, which provision nothing. `home_apply` is only for such a client: on the shared
-login it is refused whatever the prefix.
+agents, which provision nothing. The three `home_*` tools among the ten are only for
+such a client: on the shared login they are refused whatever the prefix.
 
 `--mcp-db-prefix` bounds every database a provisioning command may write:
 the one `create_database` creates, the one `db_schema_init` seeds or
@@ -1464,7 +1586,7 @@ server is reachable too, so choose a prefix nothing else uses.
 
 **Databases exposed for reading cannot be provisioned.** The prefix is enforced in the
 service layer (`crates/hades-core/src/service.rs`, the provisioning-limits
-check) for the seven commands other than `home.apply`, against the database each
+check) for the seven commands that are not of the home map, against the database each
 one would actually write, including the default a call without `db` gets (for
 `reading_propose` that is never the endpoint's own). An `--mcp-dbs`
 entry or default that matches no prefix is never seeded or ingested into
@@ -1497,6 +1619,10 @@ environment.
 - It defaults to the `--mcp-ingest-root` list. A picture an agent could ingest
   is a picture it may see.
 - The default applies whether or not provisioning is on.
+- A client with its own folder for uploaded files also sees the pictures in that
+  folder, with or without these flags
+  ([Each user's own folder](#each-users-own-folder)). What follows is about every
+  other file.
 - With neither flag, the endpoint serves no picture. Every file read is
   refused with `outside_attach_root`. A call can be answered before the read:
   an unknown figure key answers `NOT_FOUND`, a `kind: figure` row or a row
@@ -1525,8 +1651,8 @@ operator can find the file.
 
 **What this does not change.** The tier ceiling stays at Agent, so raw AQL,
 `db.purge`, `db.insert` and `db.graph.drop` remain unavailable to the endpoint.
-Provisioning grants eight commands, `home.apply` among them only for a client with
-its own database account, and not a promotion.
+Provisioning grants ten commands, `home.apply`, `home.choose` and `home.put` among
+them only for a client with its own database account, and not a promotion.
 
 **What it assumes.** That ArangoDB is enforcing its own access control. If the
 instance runs with `authentication = false`, the daemon can reach every database

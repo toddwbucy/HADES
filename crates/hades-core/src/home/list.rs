@@ -14,12 +14,14 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use serde_json::{Map as Fields, Value, json};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use super::choice::Choices;
+use super::covered::keep_chosen;
 use super::model::ListParams;
 use super::rules::{child_path, entry_of, valid_key};
 use super::{
     CONTAINS, FILES, FOLDERS, KEY_BYTES, LIST_DEFAULT_LIMIT, LIST_HELD_BYTES, LIST_MAX_LIMIT,
     LIST_PAGE_BYTES, MAX_BATCH_OPS, MAX_DEPTH, MAX_NAME_BYTES, MAX_PATH_BYTES, ROOT_KEY, STATES,
-    TIME_BYTES, database_error,
+    TIME_BYTES, choices, database_error,
 };
 use crate::db::query::{self, FoldLimits};
 use crate::db::{ArangoError, ArangoPool};
@@ -37,16 +39,16 @@ const RESPONSE_BYTES: usize = MIB;
 /// 4 KiB of JSON, with a name in which every byte is written as `\u0001`.
 const ROWS_AT_ONCE: u32 = 100;
 /// How many folders are climbed from together.
-const CLIMBS_AT_ONCE: usize = 256;
+pub(super) const CLIMBS_AT_ONCE: usize = 256;
 /// How many folders up one query climbs. Most home folders are less deep.
-const CLIMB_STEP: usize = 16;
+pub(super) const CLIMB_STEP: usize = 16;
 /// Climbs in one response: 32 climbs of 16 names, each at most 1,530 bytes as
 /// JSON, are 0.75 MiB.
 const CLIMBS_IN_RESPONSE: u32 = 32;
 /// How often a climb, or a page, starts again when the map changes under it.
 const TRIES: usize = 3;
 /// What the server may hold for a query, the walk below a folder aside.
-const SERVER_BYTES: u64 = 64 * MIB as u64;
+pub(super) const SERVER_BYTES: u64 = 64 * MIB as u64;
 /// What the server may hold for the walk below a folder: the `memory-limit` that
 /// docs/installation-thinkpad-services.md:130 sets for any one query. The line
 /// after it sets 1 GiB for all queries together, so the walks that
@@ -70,10 +72,10 @@ const MAX_EXT_BYTES: usize = (MAX_NAME_BYTES - 2) * 3 / 2;
 /// map of 22 fields is at worst three leaves of 632 bytes and an inner node of
 /// 728, and the allocator adds up to 48 bytes for the name and the text of each
 /// field: 3.7 KB.
-const PARSED_ROW: usize = 4_096;
+pub(super) const PARSED_ROW: usize = 4_096;
 /// The most that is kept for one folder in a climb beside its path: its key at
 /// most four times, and its places in the sets and maps.
-const CLIMB_KEYS: usize = 512;
+pub(super) const CLIMB_KEYS: usize = 512;
 /// The text that is held while the paths of a page are made: the rows of the
 /// page, the rows that still wait for a path, and the paths of one group.
 const HELD_TEXT: usize = LIST_PAGE_BYTES + LIST_PAGE_BYTES + CLIMBS_AT_ONCE * MAX_PATH_BYTES;
@@ -100,14 +102,12 @@ const HELD_TEXT: usize = LIST_PAGE_BYTES + LIST_PAGE_BYTES + CLIMBS_AT_ONCE * MA
 // admin can store one, or someone who holds the password of the database
 // account, and no MCP client can: `home_apply` takes typed ops only, and refuses
 // a field it does not know.
-const _: () = assert!(
-    HELD_TEXT
-        + LIST_MAX_LIMIT as usize * PARSED_ROW
-        + 2 * RESPONSE_BYTES
-        + ROWS_AT_ONCE as usize * PARSED_ROW
-        + CLIMBS_AT_ONCE * CLIMB_KEYS
-        <= LIST_HELD_BYTES
-);
+pub(super) const PAGE_HELD_BYTES: usize = HELD_TEXT
+    + LIST_MAX_LIMIT as usize * PARSED_ROW
+    + 2 * RESPONSE_BYTES
+    + ROWS_AT_ONCE as usize * PARSED_ROW
+    + CLIMBS_AT_ONCE * CLIMB_KEYS;
+const _: () = assert!(PAGE_HELD_BYTES <= LIST_HELD_BYTES);
 
 /// One page of the map, filtered, with the revision it was read at.
 pub async fn list(pool: &ArangoPool, params: ListParams) -> Result<Value, HandlerError> {
@@ -146,10 +146,18 @@ async fn list_within(
     below_bytes: u64,
 ) -> Result<Value, HandlerError> {
     let limit = check(&params)?;
-    // A page takes several queries: the way to `path`, the rows, and their paths.
-    // A batch between two of them would mix two states of the map in one reply.
+    // Before the page: a choice that cannot be read stops the call, and what it
+    // takes to read them is gone when the rows come.
+    let chosen = match params.chosen {
+        Some(true) => Some(choices(pool).await?),
+        _ => None,
+    };
+    let chosen = chosen.as_ref();
+    // A page takes several queries: the way to `path`, the rows, the folders above
+    // them, and their paths. A batch between two of them would mix two states of
+    // the map in one reply.
     for _ in 0..TRIES {
-        if let Some(reply) = try_list(pool, &params, limit, below_bytes).await? {
+        if let Some(reply) = try_list(pool, &params, chosen, limit, below_bytes).await? {
             return Ok(reply);
         }
     }
@@ -162,6 +170,7 @@ async fn list_within(
 async fn try_list(
     pool: &ArangoPool,
     params: &ListParams,
+    chosen: Option<&Choices>,
     limit: usize,
     below_bytes: u64,
 ) -> Result<Option<Value>, HandlerError> {
@@ -177,7 +186,7 @@ async fn try_list(
             Place::File(file) => {
                 let mut page = Page::new(limit, LIST_PAGE_BYTES);
                 page.push(row(FILE, file, None));
-                return reply(pool, params, limit, found_at.unwrap_or(0), page).await;
+                return reply(pool, params, chosen, limit, found_at.unwrap_or(0), page).await;
             }
         }
     }
@@ -217,7 +226,8 @@ async fn try_list(
     {
         return Err(unknown(key));
     }
-    reply(pool, params, limit, fetched.revision, fetched.page).await
+    let (revision, page) = (fetched.revision, fetched.page);
+    reply(pool, params, chosen, limit, revision, page).await
 }
 
 /// The path below the home folder of each folder key given, made on read.
@@ -277,19 +287,20 @@ async fn climb(
     .await
 }
 
-/// The path of each folder that was asked for.
-type Climbed = HashMap<String, Option<String>>;
+/// What was gathered for each folder that was asked for, its path by default.
+pub(super) type Climbed<W = String> = HashMap<String, Option<W>>;
 
 /// [`climb`] without the database: `fetch` takes the folders to climb from and
 /// gives the climbs back with an answer for each.
-async fn climb_with<F, Fut>(
+pub(super) async fn climb_with<W, F, Fut>(
     wanted: &BTreeSet<String>,
     at: Option<u64>,
     mut fetch: F,
-) -> Result<Option<Climbed>, HandlerError>
+) -> Result<Option<Climbed<W>>, HandlerError>
 where
-    F: FnMut(BTreeSet<String>, Climbs) -> Fut,
-    Fut: Future<Output = Result<Climbs, HandlerError>>,
+    W: Way,
+    F: FnMut(BTreeSet<String>, Climbs<W>) -> Fut,
+    Fut: Future<Output = Result<Climbs<W>, HandlerError>>,
 {
     // A path made from two moments may be one that never was, so a climb that
     // needs more than one query starts again when the map changed in between. A
@@ -324,8 +335,19 @@ where
 /// gives an empty name, and `null` stands for a folder or a name that is none.
 /// `LENGTH` counts characters, and the bytes are counted in [`Climbs::step`].
 fn climb_query() -> String {
+    climb_aql("names", |d| {
+        format!(
+            "({d}._key == \"{ROOT_KEY}\" ? \"\" : (IS_STRING({d}.name) \
+             AND LENGTH({d}.name) > 0 AND LENGTH({d}.name) <= @max_name ? {d}.name : null))"
+        )
+    })
+}
+
+/// The query of a climb, which gives in `field` what `of_folder` makes of each
+/// folder on the way.
+pub(super) fn climb_aql(field: &str, of_folder: impl Fn(&str) -> String) -> String {
     let mut steps = String::new();
-    let mut names = Vec::new();
+    let mut folders = Vec::new();
     let mut above = "k".to_owned();
     for n in 0..CLIMB_STEP {
         // "-" is the key of no row. It keeps a missing parent from making an id
@@ -333,33 +355,54 @@ fn climb_query() -> String {
         steps.push_str(&format!(
             " LET d{n} = DOCUMENT(CONCAT(\"{FOLDERS}/\", NOT_NULL({above}, \"-\")))"
         ));
-        names.push(format!(
-            "(d{n}._key == \"{ROOT_KEY}\" ? \"\" : (IS_STRING(d{n}.name) \
-             AND LENGTH(d{n}.name) > 0 AND LENGTH(d{n}.name) <= @max_name ? d{n}.name : null))"
-        ));
+        folders.push(of_folder(&format!("d{n}")));
         above = format!("d{n}.parent");
     }
-    let names = names.join(", ");
+    let folders = folders.join(", ");
     let revision = revision_aql();
     format!(
         "LET revision = {revision} FOR k IN @keys{steps} \
-         RETURN {{key: k, names: [{names}], \
+         RETURN {{key: k, {field}: [{folders}], \
            next: (IS_STRING({above}) AND LENGTH({above}) <= 32 ? {above} : null), revision}}"
     )
 }
 
+/// What a climb gathers of the folders it passes: their path here, and what the
+/// choices need of them in `covered.rs` (g13 step 2).
+pub(super) trait Way: Default + Send + 'static {
+    /// This, below what was gathered further up. `None` when that is more than a
+    /// path of [`MAX_PATH_BYTES`] can hold, which ends a ring as well.
+    fn under(self, above: &Self) -> Option<Self>;
+}
+
+impl Way for String {
+    fn under(self, above: &Self) -> Option<Self> {
+        let path = if self.is_empty() {
+            above.clone()
+        } else if above.is_empty() {
+            self
+        } else {
+            // As `child_path` does it, but `join` allocates the exact size and
+            // `format!` may take twice that.
+            [above.as_str(), self.as_str()].join("/")
+        };
+        // Each folder adds two bytes at least, so a ring gets here too.
+        (path.len() <= MAX_PATH_BYTES).then_some(path)
+    }
+}
+
 /// The way up from one folder, as far as it was followed.
-struct Climb {
+struct Climb<W> {
     wanted: String,
     /// The next folder to read, `None` at the end.
     head: Option<String>,
-    /// The path from below `head` down to `wanted`, `None` when there is none.
-    path: Option<String>,
+    /// What lies from below `head` down to `wanted`, `None` when there is no way.
+    way: Option<W>,
 }
 
 /// The climbs of one group, which share the folders above them.
-struct Climbs {
-    climbs: Vec<Climb>,
+pub(super) struct Climbs<W = String> {
+    climbs: Vec<Climb<W>>,
     /// The revision that every query must read: the given one, or else that of the
     /// first query.
     revision: Option<u64>,
@@ -368,13 +411,13 @@ struct Climbs {
     answered: usize,
 }
 
-impl Climbs {
+impl<W: Way> Climbs<W> {
     fn new(wanted: BTreeSet<String>) -> Self {
         let climbs = wanted
             .into_iter()
             .map(|wanted| Climb {
                 head: valid_key(&wanted).then(|| wanted.clone()),
-                path: is_folder_key(&wanted).then(String::new),
+                way: is_folder_key(&wanted).then(W::default),
                 wanted,
             })
             .collect();
@@ -394,15 +437,59 @@ impl Climbs {
     }
 
     /// Take the answer for one head: go on with every climb that waits there.
-    fn step(&mut self, answer: Value) -> Result<(), ArangoError> {
+    ///
+    /// `above` is what the answer gives of the folders from the head up. They end
+    /// at the home folder with `at_home`, and at what is no folder with `broken`.
+    pub(super) fn take(
+        &mut self,
+        answer: &Value,
+        above: &W,
+        at_home: bool,
+        broken: bool,
+    ) -> Result<(), ArangoError> {
         self.answered += 1;
-        let revision = revision_in(&answer);
+        let revision = revision_in(answer);
         self.moved |= *self.revision.get_or_insert(revision) != revision;
-        let malformed = || ArangoError::Request("a home map climb returned no names".into());
-        let head = answer["key"].as_str().ok_or_else(malformed)?;
+        let head = answer["key"]
+            .as_str()
+            .ok_or_else(|| ArangoError::Request("a home map climb returned no key".into()))?;
+        let next = answer["next"].as_str().filter(|key| is_folder_key(key));
+        let ends = at_home || next.is_some();
+        for climb in &mut self.climbs {
+            if climb.head.as_deref() != Some(head) {
+                continue;
+            }
+            let way = climb.way.take().filter(|_| !broken && ends);
+            climb.way = way.and_then(|way| way.under(above));
+            climb.head = next
+                .filter(|key| climb.way.is_some() && !at_home && *key != ROOT_KEY)
+                .map(String::from);
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> HashMap<String, Option<W>> {
+        self.climbs
+            .into_iter()
+            .map(|climb| (climb.wanted, climb.way))
+            .collect()
+    }
+
+    /// What is held of every way, for the tests that count it.
+    #[cfg(test)]
+    pub(super) fn ways(&self) -> impl Iterator<Item = &W> {
+        self.climbs.iter().filter_map(|climb| climb.way.as_ref())
+    }
+}
+
+impl Climbs {
+    fn step(&mut self, answer: Value) -> Result<(), ArangoError> {
         let mut upward = Vec::new();
         let (mut at_home, mut broken) = (false, false);
-        for name in answer["names"].as_array().ok_or_else(malformed)? {
+        for name in answer["names"]
+            .as_array()
+            .ok_or_else(|| ArangoError::Request("a home map climb returned no names".into()))?
+        {
             match name.as_str() {
                 Some("") => at_home = true,
                 Some(name) => {
@@ -413,36 +500,18 @@ impl Climbs {
             }
             break;
         }
-        let above = path_of_chain(&upward);
-        let next = answer["next"].as_str().filter(|key| is_folder_key(key));
-        for climb in &mut self.climbs {
-            if climb.head.as_deref() != Some(head) {
-                continue;
-            }
-            let path = match climb.path.take() {
-                Some(path) if path.is_empty() => above.clone(),
-                Some(path) if above.is_empty() => path,
-                // As `child_path` does it, but `join` allocates the exact size
-                // and `format!` may take twice that.
-                Some(path) => [above.as_str(), path.as_str()].join("/"),
-                None => String::new(),
-            };
-            // Each folder adds two bytes at least, so this ends a ring as well.
-            let refused = broken || path.len() > MAX_PATH_BYTES || (!at_home && next.is_none());
-            climb.path = (!refused).then_some(path);
-            climb.head = next
-                .filter(|key| !refused && !at_home && *key != ROOT_KEY)
-                .map(String::from);
-        }
-        Ok(())
+        self.take(&answer, &path_of_chain(&upward), at_home, broken)
     }
+}
 
-    fn finish(self) -> HashMap<String, Option<String>> {
-        self.climbs
-            .into_iter()
-            .map(|climb| (climb.wanted, climb.path))
-            .collect()
+/// The limits that a client has to know. `max_file` is there only for a client whose
+/// chosen files are kept, so that it need not hash a file that is then refused.
+pub(super) fn limits(max_file: Option<u64>) -> Value {
+    let mut limits = json!({"batch_ops": MAX_BATCH_OPS, "list_limit": LIST_MAX_LIMIT});
+    if let Some(max_file) = max_file {
+        limits["max_file"] = json!(max_file);
     }
+    limits
 }
 
 /// The revision that an answer was read at, 0 before the first batch.
@@ -492,17 +561,17 @@ pub(crate) fn path_of_chain(names_upward: &[String]) -> String {
 ///
 /// `budget` is the size of the page's rows as one JSON array. The first row is
 /// always kept: a page without one would give no cursor to go on from.
-struct Page {
-    rows: Vec<Value>,
+pub(super) struct Page {
+    pub(super) rows: Vec<Value>,
     limit: usize,
     budget: usize,
     used: usize,
     /// Whether a row was left out. Every later one is left out too.
-    more: bool,
+    pub(super) more: bool,
 }
 
 impl Page {
-    fn new(limit: usize, budget: usize) -> Self {
+    pub(super) fn new(limit: usize, budget: usize) -> Self {
         Self {
             rows: Vec::new(),
             limit,
@@ -512,7 +581,7 @@ impl Page {
         }
     }
 
-    fn push(&mut self, row: Value) {
+    pub(super) fn push(&mut self, row: Value) {
         if self.more {
             return;
         }
@@ -524,6 +593,14 @@ impl Page {
         }
         self.used = used;
         self.rows.push(row);
+    }
+
+    /// The cursor after the last row, when a row after it was left out.
+    fn next(&self) -> Option<String> {
+        self.rows
+            .last()
+            .filter(|_| self.more)
+            .and_then(cursor_after)
     }
 }
 
@@ -586,13 +663,7 @@ impl Paging {
 
     /// The folders of the next rows, `None` when no row waits.
     fn wants(&self) -> Option<BTreeSet<String>> {
-        let mut wanted = BTreeSet::new();
-        for row in &self.waiting {
-            if wanted.len() == CLIMBS_AT_ONCE {
-                break;
-            }
-            wanted.insert(parent_of(row).to_owned());
-        }
+        let wanted = folders_of(&self.waiting);
         (!wanted.is_empty()).then_some(wanted)
     }
 
@@ -620,7 +691,19 @@ impl Paging {
     }
 }
 
-fn parent_of(row: &Value) -> &str {
+/// The folders of the first of `rows`, as many as are climbed from together.
+pub(super) fn folders_of(rows: &VecDeque<Value>) -> BTreeSet<String> {
+    let mut folders = BTreeSet::new();
+    for row in rows {
+        if folders.len() == CLIMBS_AT_ONCE {
+            break;
+        }
+        folders.insert(parent_of(row).to_owned());
+    }
+    folders
+}
+
+pub(super) fn parent_of(row: &Value) -> &str {
     row["parent"].as_str().unwrap_or_default()
 }
 
@@ -643,7 +726,7 @@ fn is_folder_key(key: &str) -> bool {
     key == ROOT_KEY || valid_key(key)
 }
 
-fn read_error(source: ArangoError) -> HandlerError {
+pub(super) fn read_error(source: ArangoError) -> HandlerError {
     database_error(source, "reading the home map")
 }
 
@@ -731,6 +814,9 @@ fn check(params: &ListParams) -> Result<usize, HandlerError> {
             );
         }
     }
+    if params.chosen == Some(true) && params.kind.as_deref() == Some(FOLDER) {
+        return invalid("chosen", "chosen is about files".into());
+    }
     if let Some(cursor) = &params.cursor
         && parse_cursor(cursor).is_none()
     {
@@ -760,7 +846,9 @@ fn revision_aql() -> String {
 /// added together with the text that names it.
 fn page_query(params: &ListParams, folder: Option<&str>, limit: usize) -> (String, Value) {
     let cursor = params.cursor.as_deref().and_then(parse_cursor);
-    let files_only = params.ext.is_some()
+    let chosen = params.chosen == Some(true);
+    let files_only = chosen
+        || params.ext.is_some()
         || params.state.is_some()
         || params.date_field.as_deref() == Some("mtime");
     let read_folders = params.kind.as_deref() != Some(FILE)
@@ -823,6 +911,9 @@ fn page_query(params: &ListParams, folder: Option<&str>, limit: usize) -> (Strin
         }
     }
     if read_files {
+        if chosen {
+            file_filters.push_str(" FILTER d.present == true");
+        }
         if let Some(ext) = &params.ext {
             // Stored in lowercase, see `rules::ext_of`.
             file_filters.push_str(" FILTER d.ext == @ext");
@@ -957,16 +1048,30 @@ async fn find_path(pool: &ArangoPool, path: &str) -> Result<Option<Found>, Handl
 
 /// Make the reply from stored rows that were read together with `revision`.
 ///
-/// The paths come from later queries. `None` when one of them read another
-/// revision: a folder moved in between would show its new path beside the older
-/// revision. The mapper asks for no paths.
+/// The paths, and the folders above a chosen file, come from later queries. `None`
+/// when one of them read another revision: a folder moved in between would show its
+/// new path beside the older revision. The mapper asks for no paths.
+///
+/// With the choices in `chosen`, only the rows they cover stay (g13 step 2). The
+/// next page begins after the last row that was read, so a page may show no row
+/// and still have a next one. When what is added to the rows cuts the page once
+/// more, it begins after the last row shown.
 async fn reply(
     pool: &ArangoPool,
     params: &ListParams,
+    chosen: Option<&Choices>,
     limit: usize,
     revision: u64,
     mut page: Page,
 ) -> Result<Option<Value>, HandlerError> {
+    let mut next = page.next();
+    if let Some(choices) = chosen {
+        let Some(kept) = keep_chosen(pool, page.rows, limit, choices, revision).await? else {
+            return Ok(None);
+        };
+        page = kept;
+        next = page.next().or(next);
+    }
     if params.paths != Some(false) {
         let mut paging = Paging::new(page.rows, limit, LIST_PAGE_BYTES);
         while let Some(wanted) = paging.wants() {
@@ -975,18 +1080,13 @@ async fn reply(
             };
             paging.fill(&paths);
         }
-        paging.page.more |= page.more;
         page = paging.page;
+        next = page.next().or(next);
     }
-    let next = page
-        .rows
-        .last()
-        .filter(|_| page.more)
-        .and_then(cursor_after);
     let mut reply = json!({
         "revision": revision,
         "next": next,
-        "limits": {"batch_ops": MAX_BATCH_OPS, "list_limit": LIST_MAX_LIMIT},
+        "limits": limits(params.max_file),
     });
     // Moved in. `json!` would copy the rows, and hold the page twice.
     reply["rows"] = Value::Array(page.rows);
@@ -1098,7 +1198,7 @@ mod tests {
             for head in heads {
                 climbs.step(answer(store, &head)).unwrap();
             }
-            let paths = climbs.climbs.iter().filter_map(|climb| climb.path.as_ref());
+            let paths = climbs.ways();
             // What is allocated, and not only what is used of it.
             held = held.max(paths.map(String::capacity).sum());
         }
@@ -1657,6 +1757,7 @@ mod tests {
         let mut calls = vec![json!({})];
         for choices in [
             options("below", &[json!(true)]),
+            options("chosen", &[json!(true)]),
             options("kind", &[json!(FOLDER), json!(FILE)]),
             options("name", &[json!(""), json!("@a%_\\\"")]),
             options("ext", &[json!("MD")]),
@@ -1729,10 +1830,17 @@ mod tests {
             json!({"kind": "file"}),
             json!({"ext": ""}),
             json!({"state": "gone"}),
+            json!({"chosen": true}),
             json!({"date_field": "mtime"}),
             json!({"cursor": format!("files:{KEY}")}),
         ] {
             assert_eq!(reads(files_only, None), (false, true, false));
+        }
+        // A chosen file is one that is there.
+        for (chosen, present) in [(json!(true), true), (json!(false), false)] {
+            let params = serde_json::from_value(json!({"chosen": chosen})).unwrap();
+            let (aql, _) = page_query(&params, None, 10);
+            assert_eq!(aql.contains(" FILTER d.present == true"), present, "{aql}");
         }
         let below = json!({"below": true});
         assert_eq!(reads(below.clone(), Some(KEY)), (true, true, true));

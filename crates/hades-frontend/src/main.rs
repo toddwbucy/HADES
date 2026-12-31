@@ -22,9 +22,9 @@ mod server;
 mod shutdown;
 mod transport_limits;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 
 /// Where `serve` binds with no `--bind`: loopback, on a port that the system
@@ -53,22 +53,51 @@ enum Command {
     /// Serve the viewer on this machine, and print the link that opens it.
     Serve(ServeArgs),
     /// Map the home folder into the user's own database over MCP. It sends
-    /// names, sizes and times, and no file content.
+    /// names, sizes and times, and no file content. `map choose` names what is
+    /// to be read, and `map upload` sends the files of it.
     Map(map::MapArgs),
 }
 
 /// How this machine reaches the endpoint, the same for `serve` and for `map`.
 /// Neither takes a token or a key.
+///
+/// The two are global, so that they stand before or after a task of `map` (g13
+/// step 2). Clap takes no option that is global and required, so
+/// [`named`](Self::named) asks for them.
 #[derive(Args)]
 struct EndpointArgs {
     /// Address of the MCP endpoint, its path included.
     // Its value is not shown in the help: a credential can be pasted into it.
-    #[arg(long, env = "HADES_MCP_ENDPOINT", hide_env_values = true)]
-    mcp_endpoint: String,
+    #[arg(
+        long,
+        global = true,
+        env = "HADES_MCP_ENDPOINT",
+        hide_env_values = true
+    )]
+    mcp_endpoint: Option<String>,
     /// Folder that holds client.token and endpoint.crt, and client.crt with
     /// client.key when the backend's entry lists a certificate.
-    #[arg(long, env = "HADES_IDENTITY_DIR", hide_env_values = true)]
-    identity_dir: PathBuf,
+    #[arg(
+        long,
+        global = true,
+        env = "HADES_IDENTITY_DIR",
+        hide_env_values = true
+    )]
+    identity_dir: Option<PathBuf>,
+}
+
+impl EndpointArgs {
+    /// The endpoint's address and the identity folder, or what is missing.
+    fn named(&self) -> Result<(&str, &Path)> {
+        let endpoint = self
+            .mcp_endpoint
+            .as_deref()
+            .context("the endpoint is not named. Give --mcp-endpoint or set HADES_MCP_ENDPOINT")?;
+        let folder = self.identity_dir.as_deref().context(
+            "the identity folder is not named. Give --identity-dir or set HADES_IDENTITY_DIR",
+        )?;
+        Ok((endpoint, folder))
+    }
 }
 
 #[derive(Args)]
@@ -120,13 +149,63 @@ async fn main() -> Result<()> {
 
     match Cli::parse().command {
         Command::Serve(args) => {
+            let (endpoint, identity_dir) = args.endpoint.named()?;
             shutdown::install_shutdown_signals()?;
-            let to = args.endpoint;
-            server::serve(&to.mcp_endpoint, &to.identity_dir, &args.bind).await
+            server::serve(endpoint, identity_dir, &args.bind).await
         }
         // With no signal handler: a run is ended by the signal itself, and the
         // next run sends what is left.
         Command::Map(args) => map::command(args, std::env::var_os("HOME").as_deref()).await,
+    }
+}
+
+#[cfg(test)]
+mod map_tests {
+    use super::Cli;
+    use clap::error::ErrorKind;
+    use clap::{CommandFactory, Parser};
+
+    fn parse(line: &str) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(line.split(' '))
+    }
+
+    #[test]
+    fn the_map_flags_work_before_and_after_a_subcommand() {
+        Cli::command().debug_assert();
+        const FLAGS: &str = "--mcp-endpoint https://e/mcp --identity-dir id --root r --settings s";
+        for line in [
+            format!("hades-viewer map {FLAGS}"),
+            format!("hades-viewer map {FLAGS} --dry-run --allow-large-removal"),
+            format!("hades-viewer map {FLAGS} choose a b --pattern *.pdf --pattern *.md"),
+            format!("hades-viewer map choose {FLAGS} a --exclude"),
+            format!("hades-viewer map choose a {FLAGS}"),
+            format!("hades-viewer map choose {FLAGS}"),
+            format!("hades-viewer map {FLAGS} --dry-run upload"),
+            format!("hades-viewer map upload --dry-run {FLAGS} --allow-large-removal"),
+        ] {
+            let cli = parse(&line).unwrap_or_else(|error| panic!("{line}: {error}"));
+            let super::Command::Map(args) = cli.command else {
+                panic!("not a map command")
+            };
+            assert_eq!(args.named(), ["https://e/mcp", "id", "r", "s"], "{line}");
+            // Lost on the way, a dry run would be a real one.
+            assert_eq!(args.dry_run, line.contains("--dry-run"), "{line}");
+        }
+    }
+
+    #[test]
+    fn remove_stands_alone() {
+        assert!(parse("hades-viewer map choose a --remove").is_ok());
+        for with in ["--exclude", "--pattern *.pdf"] {
+            let error = parse(&format!("hades-viewer map choose a --remove {with}")).err();
+            assert_eq!(error.map(|e| e.kind()), Some(ErrorKind::ArgumentConflict));
+        }
+        // Without a path it would list, and drop the option without a word.
+        for option in ["--remove", "--exclude", "--pattern *.pdf"] {
+            let error = parse(&format!("hades-viewer map choose {option}")).err();
+            let kind = error.map(|e| e.kind());
+            assert_eq!(kind, Some(ErrorKind::MissingRequiredArgument), "{option}");
+        }
     }
 }
 
@@ -158,8 +237,10 @@ mod tests {
                 Command::Serve(serve) => serve.endpoint,
                 Command::Map(map) => map.endpoint,
             };
-            assert_eq!(endpoint.mcp_endpoint, "https://e/mcp");
-            assert_eq!(endpoint.identity_dir, PathBuf::from("id"));
+            assert_eq!(
+                endpoint.named().unwrap(),
+                ("https://e/mcp", Path::new("id"))
+            );
             let mut cli = Cli::command();
             let command = cli.find_subcommand_mut(mode).unwrap();
             for (id, variable) in [
@@ -169,8 +250,20 @@ mod tests {
                 let arg = command.get_arguments().find(|arg| arg.get_id() == id);
                 let arg = arg.unwrap_or_else(|| panic!("{mode} has no {id}"));
                 assert_eq!(arg.get_env().unwrap(), variable);
-                assert!(arg.is_hide_env_values_set() && arg.is_required_set());
+                assert!(arg.is_hide_env_values_set());
             }
+        }
+    }
+
+    /// Clap does not ask for them, so what is missing is said here.
+    #[test]
+    fn a_missing_setting_is_named() {
+        for (held, missing) in [(0, "HADES_IDENTITY_DIR"), (1, "HADES_MCP_ENDPOINT")] {
+            let to = EndpointArgs {
+                mcp_endpoint: (held == 0).then(|| "https://e/mcp".into()),
+                identity_dir: (held == 1).then(|| "id".into()),
+            };
+            assert!(to.named().unwrap_err().to_string().contains(missing));
         }
     }
 

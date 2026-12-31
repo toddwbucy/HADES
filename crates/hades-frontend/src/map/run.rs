@@ -48,12 +48,18 @@ fn large_removal(gone: u64, present: u64, by_settings: u64) -> String {
     )
 }
 
-/// The two calls of the mapper. A trait, so that a test sees every request.
+/// The calls of this module. A trait, so that a test sees every request.
 pub(crate) trait MapBackend {
     /// The arguments of one `home_list`.
     async fn list(&self, arguments: Value) -> Result<Value, ToolError>;
     /// The arguments of one `home_apply`.
     async fn apply(&self, arguments: Value) -> Result<Value, ToolError>;
+    /// The arguments of one `home_choose`.
+    async fn choose(&self, arguments: Value) -> Result<Value, ToolError>;
+    /// One page of the chosen files.
+    async fn chosen(&self, cursor: Option<String>) -> Result<Value, ToolError>;
+    /// The arguments of one `home_put`.
+    async fn put(&self, arguments: Value) -> Result<Value, ToolError>;
 }
 
 impl MapBackend for McpClient {
@@ -63,6 +69,22 @@ impl MapBackend for McpClient {
 
     async fn apply(&self, arguments: Value) -> Result<Value, ToolError> {
         self.call("home_apply", arguments).await
+    }
+
+    async fn choose(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.call("home_choose", arguments).await
+    }
+
+    async fn chosen(&self, cursor: Option<String>) -> Result<Value, ToolError> {
+        let mut arguments = json!({"chosen": true, "limit": PAGE_ROWS, "paths": false});
+        if let Some(cursor) = cursor {
+            arguments["cursor"] = json!(cursor);
+        }
+        self.call("home_list", arguments).await
+    }
+
+    async fn put(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.call("home_put", arguments).await
     }
 }
 
@@ -92,8 +114,11 @@ pub struct Summary {
     /// screen and not to stdout.
     #[serde(skip)]
     pub kept_in: Vec<Kept>,
-    /// Bytes of file content. The mapper opens no file for its content, so
-    /// nothing adds to it.
+    /// Whether the backend may still hold copies of files that this run took off the
+    /// map. It goes on removing them by itself.
+    pub copies_left: bool,
+    /// Bytes of file content. The map pass opens no file for its content, so
+    /// nothing adds to it. An upload has a count of its own.
     pub content_bytes_sent: u64,
     pub revision: u64,
     pub dry_run: bool,
@@ -218,14 +243,31 @@ pub async fn run<B: MapBackend>(
         dry_run: asked.dry_run,
         ..Summary::default()
     };
+    match passes(backend, walk, settings, asked, &mut summary).await {
+        // Told also when the run stops after it.
+        Err(error) if summary.copies_left => Err(error.context(COPIES_LEFT)),
+        Err(error) => Err(error),
+        Ok(()) => Ok(summary),
+    }
+}
+
+/// What the person is told when copies may be left.
+pub(crate) const COPIES_LEFT: &str = "the backend could not remove all its copies of files that \
+     left the map. It tries again by itself, and at its next start";
+
+/// The work of [`run`]: again from the start whenever another run was faster.
+async fn passes<B: MapBackend>(
+    backend: &B,
+    walk: &Walk,
+    settings: &Settings,
+    asked: Asked,
+    summary: &mut Summary,
+) -> anyhow::Result<()> {
     let mut conflicts = 0;
     loop {
         let Some(stored) = read_map(backend).await? else {
             conflicts += 1;
-            anyhow::ensure!(
-                conflicts < MAX_CONFLICTS,
-                "the stored map changed each time it was read. Another run may be under way"
-            );
+            anyhow::ensure!(conflicts < MAX_CONFLICTS, NEVER_AT_REST);
             continue;
         };
         let plan = diff(walk, settings, &stored, &mut new_key)?;
@@ -246,14 +288,14 @@ pub async fn run<B: MapBackend>(
             summary.would_send = Some(ops);
             summary.stored = present;
             summary.revision = stored.revision;
-            return Ok(summary);
+            return Ok(());
         }
         anyhow::ensure!(
             !stops,
             "this run stopped before it sent these changes, because it would {stop_text}. Add \
              --dry-run to look first"
         );
-        match send(backend, &stored, &plan.ops, present, &mut summary.sent).await? {
+        match send(backend, &stored, &plan.ops, present, summary).await? {
             Outcome::Applied { revision, present } => {
                 summary.revision = revision;
                 summary.stored = present;
@@ -264,7 +306,7 @@ pub async fn run<B: MapBackend>(
                     "the stored map holds {present} entries, and {} were expected",
                     plan.present_after
                 );
-                return Ok(summary);
+                return Ok(());
             }
             // The map is at another revision, or no turn came free at the
             // backend. To read it again is right for both.
@@ -279,6 +321,19 @@ pub async fn run<B: MapBackend>(
             }
         }
     }
+}
+
+const NEVER_AT_REST: &str =
+    "the stored map changed each time it was read. Another run may be under way";
+
+/// The whole stored map, for a caller that sends no batch against its revision.
+pub(crate) async fn read_whole_map<B: MapBackend>(backend: &B) -> anyhow::Result<Stored> {
+    for _ in 0..MAX_CONFLICTS {
+        if let Some(stored) = read_map(backend).await? {
+            return Ok(stored);
+        }
+    }
+    anyhow::bail!(NEVER_AT_REST)
 }
 
 /// The whole stored map, or `None` when it changed between two pages.
@@ -323,9 +378,10 @@ async fn send<B: MapBackend>(
     stored: &Stored,
     ops: &[Value],
     mut present: u64,
-    sent: &mut Sent,
+    summary: &mut Summary,
 ) -> anyhow::Result<Outcome> {
     let mut revision = stored.revision;
+    let sent = &mut summary.sent;
     for batch in ops.chunks(stored.batch_ops) {
         let arguments = json!({"revision": revision, "ops": batch});
         sent.bytes += arguments.to_string().len() as u64;
@@ -336,6 +392,7 @@ async fn send<B: MapBackend>(
         };
         sent.batches += 1;
         sent.ops.count(batch);
+        summary.copies_left |= reply["copies_left"] == true;
         let applied = |op: &str| reply["applied"][op].as_u64();
         let counts = (applied("add"), applied("back"), applied("gone"));
         let (Some(next), (Some(add), Some(back), Some(gone))) =
@@ -356,8 +413,9 @@ pub fn new_key() -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::RefCell;
+    use std::collections::{HashMap, VecDeque};
     use std::path::Path;
 
     use super::super::model::{BATCH_OPS, Model};
@@ -367,35 +425,142 @@ mod tests {
 
     /// The backend's rules in memory, with every request that came in.
     #[derive(Default)]
-    struct InMemory {
-        model: RefCell<Model>,
-        lists: RefCell<Vec<Value>>,
-        applies: RefCell<Vec<Value>>,
+    pub(in crate::map) struct InMemory {
+        pub(in crate::map) model: RefCell<Model>,
+        pub(in crate::map) lists: RefCell<Vec<Value>>,
+        pub(in crate::map) applies: RefCell<Vec<Value>>,
+        pub(in crate::map) chooses: RefCell<Vec<Value>>,
+        pub(in crate::map) puts: RefCell<Vec<Value>>,
+        /// The error of each of the next `home_put` calls, or `None` for a call
+        /// that is answered by the rules.
+        pub(in crate::map) answers: RefCell<VecDeque<Option<ToolError>>>,
+        pub(in crate::map) part_bytes: usize,
+        /// Called after each `home_put` that is taken.
+        on_put: RefCell<Option<OnPut>>,
+        /// By the key of its row: `upload`, and the `content_hash`.
+        uploads: RefCell<HashMap<String, (String, Option<String>)>>,
+        copies: RefCell<HashMap<String, Vec<u8>>>,
+        unfinished: RefCell<HashMap<String, Vec<u8>>>,
         /// How many of the next batches find that another run was faster.
         conflicts: RefCell<u32>,
+        /// The same, from the first batch that is applied on.
+        later_conflicts: RefCell<u32>,
         /// Whether the map changes between any two pages.
         restless: bool,
-        page_rows: usize,
+        /// The backend cannot be reached for anything but `chosen` and `home_put`.
+        pub(in crate::map) lists_fail: RefCell<bool>,
+        /// Whether the answer to a batch says that copies are left.
+        pub(in crate::map) copies_left: bool,
+        pub(in crate::map) max_file: Option<u64>,
+        pub(in crate::map) page_rows: usize,
     }
 
+    type OnPut = Box<dyn FnMut(&Value)>;
+
     impl InMemory {
-        fn new() -> Self {
+        pub(in crate::map) fn new() -> Self {
             Self {
                 page_rows: 2_000,
+                part_bytes: 8 << 20,
                 ..Self::default()
             }
         }
 
-        fn bodies(&self) -> Vec<Value> {
-            let lists = self.lists.borrow();
-            let applies = self.applies.borrow();
-            lists.iter().chain(applies.iter()).cloned().collect()
+        /// Puts a file in the list of the chosen ones, or changes its state there.
+        pub(in crate::map) fn set_upload(&self, path: &str, state: &str) {
+            let key = self.model.borrow().key(path);
+            self.uploads.borrow_mut().entry(key).or_default().0 = state.into();
+        }
+
+        pub(in crate::map) fn on_put(&self, then: impl FnMut(&Value) + 'static) {
+            *self.on_put.borrow_mut() = Some(Box::new(then));
+        }
+
+        pub(in crate::map) fn copy(&self, path: &str) -> Vec<u8> {
+            self.copies.borrow()[&self.model.borrow().key(path)].clone()
+        }
+
+        /// The rules of `home.put` as `docs/daemon-protocol.md` states them.
+        fn take(&self, call: &Value) -> Result<Value, ToolError> {
+            use base64::Engine as _;
+            use sha2::Digest;
+            let sha = |bytes: &[u8]| -> String {
+                let digest = sha2::Sha256::digest(bytes);
+                digest.iter().map(|byte| format!("{byte:02x}")).collect()
+            };
+            let refused = |text: &str| {
+                Err(ToolError {
+                    code: "UPLOAD_REFUSED".into(),
+                    message: text.into(),
+                })
+            };
+            let key = call["key"].as_str().unwrap().to_owned();
+            let (hash, size) = (call["sha256"].as_str().unwrap(), call["size"].as_u64());
+            let stored = self.model.borrow().stored();
+            let Some(row) = stored.rows.iter().find(|row| row.key == key) else {
+                return refused("not_mapped: no such file");
+            };
+            let mut uploads = self.uploads.borrow_mut();
+            let Some(upload) = uploads.get_mut(&key) else {
+                return refused("not_chosen: no choice");
+            };
+            if row.size != size || row.mtime.as_deref() != call["mtime"].as_str() {
+                return refused("changed: another size or time");
+            }
+            let mut copies = self.copies.borrow_mut();
+            let mut unfinished = self.unfinished.borrow_mut();
+            let whole = if let Some(data) = call["data"].as_str() {
+                let data = base64::engine::general_purpose::STANDARD.decode(data);
+                let data = data.unwrap();
+                assert!(!data.is_empty() && data.len() <= self.part_bytes);
+                let held = unfinished.entry(key.clone()).or_default();
+                let offset = call["offset"].as_u64().unwrap() as usize;
+                if offset == 0 {
+                    held.clear();
+                }
+                if held.len() != offset {
+                    return refused("out_of_order: another number of bytes is there");
+                }
+                held.extend(data);
+                assert!(held.len() as u64 <= size.unwrap());
+                (held.len() as u64 == size.unwrap()).then(|| held.clone())
+            } else {
+                assert!(call.get("offset").is_none());
+                let same = copies.values().find(|copy| sha(copy) == hash).cloned();
+                same.or_else(|| (size == Some(0)).then(Vec::new))
+            };
+            let received = match &whole {
+                Some(whole) => whole.len(),
+                None if call.get("data").is_none() => 0,
+                None => unfinished[&key].len(),
+            };
+            let held = whole.is_some();
+            if let Some(whole) = whole {
+                if sha(&whole) != hash {
+                    return refused("hash_mismatch: other bytes");
+                }
+                copies.insert(key.clone(), whole);
+                *upload = ("kept".into(), Some(hash.to_owned()));
+            }
+            Ok(json!({"key": key, "held": held, "received": received,
+                      "part_bytes": self.part_bytes}))
+        }
+
+        pub(in crate::map) fn bodies(&self) -> Vec<Value> {
+            let all = [&self.lists, &self.applies, &self.chooses, &self.puts];
+            all.iter().flat_map(|sent| sent.borrow().clone()).collect()
         }
     }
 
     impl MapBackend for InMemory {
         async fn list(&self, arguments: Value) -> Result<Value, ToolError> {
             self.lists.borrow_mut().push(arguments.clone());
+            if *self.lists_fail.borrow() {
+                return Err(ToolError {
+                    code: crate::mcp_client::TRANSPORT.into(),
+                    message: "no route".into(),
+                });
+            }
             let mut model = self.model.borrow_mut();
             let from = arguments["cursor"].as_str().map_or(0, |cursor| {
                 cursor.strip_prefix("row:").unwrap().parse().unwrap()
@@ -452,6 +617,51 @@ mod tests {
             model
                 .apply_batch(revision, ops)
                 .or_else(|why| refused("INVALID_PARAMS", &why))
+                .map(|mut reply| {
+                    *self.conflicts.borrow_mut() += self.later_conflicts.take();
+                    if self.copies_left {
+                        reply["copies_left"] = json!(true);
+                    }
+                    reply
+                })
+        }
+
+        /// It keeps the request. What a choice covers is the backend's to say.
+        async fn choose(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.chooses.borrow_mut().push(arguments);
+            Ok(json!({"choices": [], "more": false}))
+        }
+
+        /// Pages over all rows, as the backend does, so one can hold no chosen file.
+        async fn chosen(&self, cursor: Option<String>) -> Result<Value, ToolError> {
+            let from: usize = cursor.map_or(0, |cursor| cursor.parse().unwrap());
+            let stored = self.model.borrow().stored();
+            let uploads = self.uploads.borrow();
+            let page = stored.rows.iter().skip(from).take(self.page_rows);
+            let rows = page.filter_map(|row| {
+                let (upload, hash) = uploads.get(&row.key).filter(|_| row.present)?;
+                Some(json!({"_key": row.key, "kind": "file", "name": row.name,
+                            "upload": upload, "content_hash": hash}))
+            });
+            let after = from + self.page_rows;
+            let next = (after < stored.rows.len()).then(|| after.to_string());
+            Ok(
+                json!({"revision": stored.revision, "rows": rows.collect::<Vec<_>>(),
+                      "next": next, "limits": {"batch_ops": BATCH_OPS, "list_limit": 2000,
+                                               "max_file": self.max_file}}),
+            )
+        }
+
+        async fn put(&self, arguments: Value) -> Result<Value, ToolError> {
+            self.puts.borrow_mut().push(arguments.clone());
+            if let Some(Some(error)) = self.answers.borrow_mut().pop_front() {
+                return Err(error);
+            }
+            let answer = self.take(&arguments)?;
+            if let Some(then) = self.on_put.borrow_mut().as_mut() {
+                then(&arguments);
+            }
+            Ok(answer)
         }
     }
 
@@ -469,12 +679,16 @@ mod tests {
         allow_large_removal: false,
     };
 
-    async fn map_with(backend: &InMemory, root: &Path, settings: &Settings) -> Summary {
+    pub(in crate::map) async fn map_with(
+        backend: &InMemory,
+        root: &Path,
+        settings: &Settings,
+    ) -> Summary {
         let walk = walk(root, settings);
         run(backend, &walk, settings, REAL).await.unwrap()
     }
 
-    async fn map(backend: &InMemory, root: &Path) -> Summary {
+    pub(in crate::map) async fn map(backend: &InMemory, root: &Path) -> Summary {
         map_with(backend, root, &Settings::default()).await
     }
 
@@ -565,6 +779,15 @@ mod tests {
                     code: "ACCESS_DENIED".into(),
                     message: "this client holds no database".into(),
                 })
+            }
+            async fn choose(&self, _: Value) -> Result<Value, ToolError> {
+                unreachable!("a map run chooses nothing")
+            }
+            async fn chosen(&self, _: Option<String>) -> Result<Value, ToolError> {
+                unreachable!("a map run asks for no chosen file")
+            }
+            async fn put(&self, _: Value) -> Result<Value, ToolError> {
+                unreachable!("a map run sends no file")
             }
             async fn apply(&self, _: Value) -> Result<Value, ToolError> {
                 unreachable!("nothing is sent after a refused read")
@@ -757,6 +980,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copies_that_the_backend_could_not_remove_are_told() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..=BATCH_OPS {
+            put(dir.path(), &format!("{n}.md"), "");
+        }
+        let settings = Settings::default();
+        let walk = walk(dir.path(), &settings);
+        for (copies_left, later_conflicts) in [(false, 0), (true, 0), (true, 9)] {
+            let backend = InMemory {
+                copies_left,
+                later_conflicts: RefCell::new(later_conflicts),
+                ..InMemory::new()
+            };
+            let told = run(&backend, &walk, &settings, REAL).await;
+            if later_conflicts == 0 {
+                assert_eq!(told.unwrap().copies_left, copies_left);
+            } else {
+                // The first batch was stored, and the run stopped after it.
+                let error = format!("{:#}", told.unwrap_err());
+                assert!(error.starts_with(COPIES_LEFT), "{error}");
+                assert!(error.contains("CONFLICT"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn the_summary_counts_what_was_walked_and_sent() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -773,7 +1022,7 @@ mod tests {
             "walked": {"folders": 4, "files": 2, "links": 1, "closed": 2},
             "skipped": {"not_utf8": 0, "special": 1, "vanished": 0, "name_too_long": 0},
             "rules": {"left_out": 1, "notices": 1},
-            "stored": 6, "kept": 0,
+            "stored": 6, "kept": 0, "copies_left": false,
             "sent": {"add": 6, "move": 0, "change": 0, "gone": 0, "back": 0,
                      "batches": 1, "bytes": bytes},
             "content_bytes_sent": 0, "revision": 1, "dry_run": false,

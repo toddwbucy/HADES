@@ -36,6 +36,7 @@ use hades_core::workspace::CallerRole;
 use sha2::{Digest, Sha256};
 
 use super::mcp_client_certs::CertFingerprint;
+use super::mcp_user_files::UserFilesRoot;
 use super::user_store::{check_writers, effective_uid, folder_of, write_atomic_checked};
 
 /// What a client may do. Neither reaches `Admin`: a network transport keeps
@@ -740,7 +741,15 @@ fn regular_file_as(path: &Path, me: u32) -> Result<Option<Metadata>> {
 /// agent's calls log in as its user, so ArangoDB cannot tell the two apart:
 /// what is set here is all that keeps an agent's credential out of its user's
 /// graph.
-pub fn policy_for(endpoint: &ConnectionPolicy, client: &Client) -> Result<ConnectionPolicy> {
+///
+/// `files` is the folder of the users' kept copies, when the endpoint has one
+/// (g13 step 2). It is closed to every client, except for the part that belongs
+/// to the client's own database, or to its user's for an agent.
+pub fn policy_for(
+    endpoint: &ConnectionPolicy,
+    client: &Client,
+    files: Option<&UserFilesRoot>,
+) -> Result<ConnectionPolicy> {
     // The loader holds an agent entry to tier read. An agent provisions
     // nothing even if that rule is ever lost (g8).
     let tier = match client.agent_of {
@@ -779,6 +788,26 @@ pub fn policy_for(endpoint: &ConnectionPolicy, client: &Client) -> Result<Connec
     // rule back for it.
     if client.user().is_some() {
         policy.database_scope = DatabaseScope::Own(client.default_db.clone());
+    }
+    if let Some(files) = files {
+        policy.closed_dir = Some(files.dir().to_owned());
+        // By the scope and not by the account, so that every entry that is held
+        // to one database sees that database's pictures (g13 step 2).
+        if let DatabaseScope::Own(Some(own)) = &policy.database_scope {
+            policy.user_files = files.for_database(own);
+            // The clients file is held to the same names, so this is for the day
+            // on which the two rules differ. Neither the name nor a path is
+            // logged: the name was refused because it may be no plain name.
+            if policy.user_files.is_none() {
+                tracing::warn!(
+                    client = %client.name,
+                    "MCP client gets no folder for uploaded files: its database name cannot \
+                     name one"
+                );
+            }
+        }
+        let home = policy.user_files.as_ref().map(|files| files.home());
+        policy.attach_roots.extend(home);
     }
     Ok(policy)
 }
@@ -1208,7 +1237,7 @@ mod tests {
     #[test]
     fn a_read_client_gets_the_agent_ceiling() {
         let endpoint = endpoint_with_provisioning();
-        let got = policy_for(&endpoint, &client("alpha", ClientTier::Read)).unwrap();
+        let got = policy_for(&endpoint, &client("alpha", ClientTier::Read), None).unwrap();
         let mut want = ConnectionPolicy::agent_only();
         want.guided_reading = true;
         want.attach_roots = endpoint.attach_roots.clone();
@@ -1220,7 +1249,7 @@ mod tests {
     #[test]
     fn a_provision_client_gets_the_endpoint_limits() {
         let endpoint = endpoint_with_provisioning();
-        let got = policy_for(&endpoint, &client("beta", ClientTier::Provision)).unwrap();
+        let got = policy_for(&endpoint, &client("beta", ClientTier::Provision), None).unwrap();
         let mut want = endpoint.clone();
         want.caller = Some("beta".into());
         assert_eq!(got, want);
@@ -1231,7 +1260,7 @@ mod tests {
         let endpoint = ConnectionPolicy::agent_only();
         let m = format!(
             "{:#}",
-            policy_for(&endpoint, &client("beta", ClientTier::Provision)).unwrap_err()
+            policy_for(&endpoint, &client("beta", ClientTier::Provision), None).unwrap_err()
         );
         for needle in [
             "'beta'",
@@ -1379,6 +1408,104 @@ mod tests {
         assert_eq!(ClientSet::load(&path).unwrap().clients().len(), 2);
     }
 
+    /// The user files dir of a test, and what `load` makes of it.
+    fn user_files() -> (tempfile::TempDir, UserFilesRoot) {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let limits = super::super::mcp_user_files::limits(1, 2, 3).unwrap();
+        let root = UserFilesRoot::load(tmp.path(), limits, &[]).unwrap();
+        (tmp, root)
+    }
+
+    #[test]
+    fn an_account_client_sees_pictures_from_its_own_folder_and_the_shared_ones() {
+        let endpoint = endpoint_with_provisioning();
+        let (_tmp, files) = user_files();
+        for tier in [ClientTier::Read, ClientTier::Provision] {
+            let account = |name: &str| {
+                let mut client = client(name, tier);
+                client.arango_user = Some(name.into());
+                client.default_db = Some(format!("{name}_kb"));
+                policy_for(&endpoint, &client, Some(&files)).unwrap()
+            };
+            let (alpha, beta) = (account("alpha"), account("beta"));
+            // An agent sees its own user's pictures, and has no other rights in the
+            // folder (g8).
+            let mut reader = client("reader", ClientTier::Read);
+            reader.agent_of = Some("alpha".into());
+            reader.default_db = Some("alpha_kb".into());
+            let reader = policy_for(&endpoint, &reader, Some(&files)).unwrap();
+            assert_eq!(reader.role, CallerRole::Agent);
+            let homes = ["alpha_kb", "beta_kb"].map(|db| files.for_database(db).unwrap().home());
+            assert_ne!(homes[0], homes[1]);
+            for (policy, database, home) in [
+                (&alpha, "alpha_kb", &homes[0]),
+                (&beta, "beta_kb", &homes[1]),
+                (&reader, "alpha_kb", &homes[0]),
+            ] {
+                let mut roots = endpoint.attach_roots.clone();
+                roots.push(home.clone());
+                assert_eq!(policy.attach_roots, roots);
+                assert_eq!(policy.user_files, files.for_database(database));
+                assert_eq!(policy.closed_dir.as_deref(), Some(files.dir()));
+            }
+            // What may be ingested stays as the tier has it.
+            let plain = policy_for(&endpoint, &client("plain", tier), None).unwrap();
+            assert_eq!(alpha.provisioning, plain.provisioning);
+        }
+    }
+
+    #[test]
+    fn a_client_without_an_account_has_no_user_folder() {
+        let endpoint = endpoint_with_provisioning();
+        let (_tmp, files) = user_files();
+        for tier in [ClientTier::Read, ClientTier::Provision] {
+            let mut plain = client("plain", tier);
+            plain.default_db = Some("plain_kb".into());
+            // An account that holds no database yet has no folder either.
+            let mut empty = client("empty", tier);
+            empty.arango_user = Some("empty".into());
+            for client in [plain, empty] {
+                let policy = policy_for(&endpoint, &client, Some(&files)).unwrap();
+                assert_eq!(policy.user_files, None);
+                assert_eq!(policy.attach_roots, endpoint.attach_roots);
+                // The others' folders are closed to it all the same.
+                assert_eq!(policy.closed_dir.as_deref(), Some(files.dir()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_database_name_that_makes_no_folder_is_logged_with_its_client() {
+        use crate::commands::mcp_server::protocol_tests::LogLines;
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || LogLines(sink.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // As in `mcp_protocol_tests`: with one subscriber alone, another test's
+        // thread could decide that the line is off.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+        let (_tmp, files) = user_files();
+        let mut odd = client("laptop", ClientTier::Read);
+        odd.arango_user = Some("alpha".into());
+        odd.default_db = Some("../beta_kb".into());
+        let policy = policy_for(&endpoint_with_provisioning(), &odd, Some(&files)).unwrap();
+        assert_eq!(policy.user_files, None);
+        let logged = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("WARN") && logged.contains("client=laptop"),
+            "{logged}"
+        );
+        for hidden in ["beta_kb", files.dir().to_str().unwrap()] {
+            assert!(!logged.contains(hidden), "{logged}");
+        }
+    }
+
     #[test]
     fn an_account_sets_the_own_database_scope_in_both_tiers() {
         let endpoint = endpoint_with_provisioning();
@@ -1391,14 +1518,14 @@ mod tests {
                 let mut client = set.clients()[0].clone();
                 client.tier = tier;
                 client.default_db = db.clone();
-                let policy = policy_for(&endpoint, &client).unwrap();
+                let policy = policy_for(&endpoint, &client, None).unwrap();
                 assert_eq!(policy.database_scope, DatabaseScope::Own(db));
             }
         }
         let mut plain = client("beta", ClientTier::Provision);
         plain.default_db = Some("beta_kb".into());
         assert_eq!(
-            policy_for(&endpoint, &plain).unwrap().database_scope,
+            policy_for(&endpoint, &plain, None).unwrap().database_scope,
             DatabaseScope::Transport
         );
     }
@@ -1480,7 +1607,7 @@ mod tests {
     fn an_agent_of_a_user_with_no_database_holds_none() {
         let (_dir, path) = write(&with_agent("").replace("    default_db: alpha_kb\n", ""));
         let set = ClientSet::load(&path).unwrap();
-        let agent = policy_for(&ConnectionPolicy::agent_only(), &set.clients()[1]).unwrap();
+        let agent = policy_for(&ConnectionPolicy::agent_only(), &set.clients()[1], None).unwrap();
         // `Own(None)` holds no database. `Transport` would open the endpoint's.
         assert_eq!(agent.database_scope, DatabaseScope::Own(None));
         assert_eq!(agent.role, CallerRole::Agent);
@@ -1575,8 +1702,8 @@ mod tests {
         let (_dir, path) = write(&with_agent(""));
         let set = ClientSet::load(&path).unwrap();
         let endpoint = endpoint_with_provisioning();
-        let person = policy_for(&endpoint, &set.clients()[0]).unwrap();
-        let agent = policy_for(&endpoint, &set.clients()[1]).unwrap();
+        let person = policy_for(&endpoint, &set.clients()[0], None).unwrap();
+        let agent = policy_for(&endpoint, &set.clients()[1], None).unwrap();
         assert_eq!(
             (person.role, person.workspace),
             (CallerRole::Person, WorkspaceGrant::Decide)
@@ -1675,7 +1802,7 @@ mod tests {
             ] {
                 let label = format!("{endpoint_name}: {client:?}");
                 let provisions = client.tier == Provision;
-                let got = policy_for(&endpoint, &client);
+                let got = policy_for(&endpoint, &client, None);
                 if provisions && !endpoint.allow_provisioning {
                     let m = got.unwrap_err().to_string();
                     assert!(m.contains("has provisioning off"), "{label}: {m}");
@@ -1693,6 +1820,8 @@ mod tests {
                     database_scope,
                     reserved_databases: Vec::new(),
                     attach_roots: endpoint.attach_roots.clone(),
+                    user_files: None,
+                    closed_dir: None,
                     caller: Some(client.name.clone()),
                     role,
                     acts_for: acts_for.map(str::to_string),
@@ -1713,7 +1842,7 @@ mod tests {
                     let mut agent = client("reader", tier);
                     agent.agent_of = Some("laptop".into());
                     agent.arango_user = account;
-                    let policy = policy_for(&endpoint, &agent).unwrap();
+                    let policy = policy_for(&endpoint, &agent, None).unwrap();
                     assert!(!policy.allow_provisioning, "{agent:?}");
                     assert_eq!(policy.provisioning, Default::default(), "{agent:?}");
                     assert_eq!(policy.max_tier, SessionKind::Agent);
@@ -1732,7 +1861,7 @@ mod tests {
                 if tier == ClientTier::Provision && !endpoint.allow_provisioning {
                     continue;
                 }
-                let policy = policy_for(&endpoint, &client("beta", tier)).unwrap();
+                let policy = policy_for(&endpoint, &client("beta", tier), None).unwrap();
                 assert_eq!(
                     (policy.role, policy.workspace, policy.acts_for),
                     (CallerRole::Shared, WorkspaceGrant::Read, None)

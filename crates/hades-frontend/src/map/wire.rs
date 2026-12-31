@@ -5,11 +5,13 @@
 //! What a request can hold is decided here: an op is built from an [`Entry`],
 //! which has no path, no link target, no owner and no mode.
 
+use std::collections::HashMap;
+
 use anyhow::Context;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::walk::{Entry, Kind};
+use super::walk::{Entry, Kind, Walk};
 
 /// The `parent` of what lies directly in the home folder.
 pub const ROOT_KEY: &str = "root";
@@ -108,6 +110,51 @@ pub fn read_page(data: &Value) -> anyhow::Result<(u64, Vec<StoredRow>, Option<St
         "the endpoint takes no op in a batch"
     );
     Ok((page.revision, page.rows, page.next, page.limits.batch_ops))
+}
+
+/// The key of the present row at these names, walked down from the root (g13 step
+/// 2). No name at all is the home folder itself.
+pub(crate) fn key_at(stored: &Stored, names: &[String]) -> Option<String> {
+    let mut at = ROOT_KEY;
+    for name in names {
+        let row = stored
+            .rows
+            .iter()
+            .find(|row| row.present && row.parent == at && row.name == *name)?;
+        at = &row.key;
+    }
+    Some(at.to_owned())
+}
+
+/// The walk's file for each present key, matched from the root down (g13 step 2).
+/// A row that the walk did not record has none.
+pub(crate) fn entries_by_key(walk: &Walk, stored: &Stored) -> HashMap<String, usize> {
+    let rows = stored.rows.iter().filter(|row| row.present);
+    let places: HashMap<_, _> = rows
+        .map(|row| {
+            (
+                (row.parent.as_str(), row.name.as_str(), row.kind),
+                &*row.key,
+            )
+        })
+        .collect();
+    // A parent comes before what it holds, so its key is known by then.
+    let mut keys: Vec<Option<&str>> = Vec::with_capacity(walk.entries.len());
+    let mut files = HashMap::new();
+    for (index, entry) in walk.entries.iter().enumerate() {
+        let key = match entry.parent {
+            None => Some(ROOT_KEY),
+            Some(parent) => keys[parent].and_then(|parent| {
+                let place = (parent, entry.name.as_str(), RowKind::of(entry));
+                places.get(&place).copied()
+            }),
+        };
+        keys.push(key);
+        if let (Some(key), Kind::File { .. }) = (key, &entry.kind) {
+            files.insert(key.to_owned(), index);
+        }
+    }
+    files
 }
 
 /// What the walk saw of one entry. An absent value is left out, never `null`.

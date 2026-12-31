@@ -55,17 +55,17 @@ const PROTOCOL_VERSION: &str = "2025-03-26";
 
 /// The code of a failure below the tool contract: TLS, HTTP or a reply that is
 /// not one.
-const TRANSPORT: &str = "TRANSPORT";
+pub const TRANSPORT: &str = "TRANSPORT";
 
 /// The code of an envelope that reports a failure and names no code.
 const TOOL_ERROR: &str = "TOOL_ERROR";
 
 /// The code of the endpoint's own refusal, which is plain text and no envelope.
 /// It has a code of its own because the viewer answers it with 403 (g9 step 2).
-const REFUSED: &str = "REFUSED";
+pub const REFUSED: &str = "REFUSED";
 
 /// The code of a JSON-RPC error whose text names none (g9 step 2).
-const RPC_ERROR: &str = "RPC_ERROR";
+pub const RPC_ERROR: &str = "RPC_ERROR";
 
 // ---------------------------------------------------------------------------
 // The identity folder
@@ -1448,9 +1448,47 @@ mod tests {
         assert!(presented.iter().all(|seen| *seen == chain));
     }
 
+    /// An endpoint whose map holds the one file that it was sent, chosen and not
+    /// yet kept.
+    fn one_file_answers(message: &Value) -> Reply {
+        static SENT: Mutex<Value> = Mutex::new(Value::Null);
+        let asked = &message["params"]["arguments"];
+        let mut sent = SENT.lock().unwrap();
+        let data = match message["params"]["name"].as_str() {
+            Some("home_apply") => {
+                *sent = asked["ops"][0].clone();
+                json!({"revision": 1,
+                    "applied": {"add": 1, "move": 0, "change": 0, "gone": 0, "back": 0}})
+            }
+            Some("home_list") => {
+                let mut rows = Vec::new();
+                if sent.is_object() {
+                    let mut row = sent["node"].clone();
+                    for (field, value) in [
+                        ("_key", sent["key"].clone()),
+                        ("parent", sent["parent"].clone()),
+                        ("name", sent["name"].clone()),
+                        ("present", json!(true)),
+                        ("upload", json!("wanted")),
+                    ] {
+                        row[field] = value;
+                    }
+                    rows.push(row);
+                }
+                json!({"revision": rows.len(), "rows": rows, "next": null,
+                    "limits": {"batch_ops": 500, "max_file": 1000}})
+            }
+            Some("home_choose") => json!({"choices": [], "more": false}),
+            Some("home_put") => json!({"held": true, "received": 1, "part_bytes": 1000}),
+            _ => return healthy(message),
+        };
+        envelope(message, data)
+    }
+
     /// The mapper reaches the endpoint through this client, so it presents the
-    /// certificate too (g9 step 2). A whole run, from the command line on, against
-    /// a listener that lets no client in without one.
+    /// certificate too (g9 step 2), and so do `choose` and `upload` (g13 step 2).
+    /// Whole runs, from the command line on, against a listener that lets no
+    /// client in without one.
     #[tokio::test]
     async fn the_mapper_presents_the_certificate_in_its_identity_folder() {
         use clap::Parser;
@@ -1458,24 +1496,17 @@ mod tests {
         let dir = identity_dir(&[&pair.cert]);
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join("note.txt"), "x").unwrap();
-        let listener = serve(asking_server(&pair, true), |message| {
-            home_list_answers(message, |message| {
-                let page = json!({"revision": 0, "rows": [], "next": null,
-                    "limits": {"batch_ops": 500}});
-                envelope(message, page)
-            })
-        })
-        .await;
-        let run = async || {
-            let args = [
+        let listener = serve(asking_server(&pair, true), one_file_answers).await;
+        let run = async |task: &[&str]| {
+            let mut args = vec![
                 "hades-viewer".as_ref(),
                 "map".as_ref(),
-                "--dry-run".as_ref(),
                 "--mcp-endpoint".as_ref(),
                 listener.url.as_ref(),
                 "--identity-dir".as_ref(),
                 dir.path().as_os_str(),
             ];
+            args.extend(task.iter().map(std::ffi::OsStr::new));
             let crate::Command::Map(args) = crate::Cli::try_parse_from(args).unwrap().command
             else {
                 panic!("not the mapper");
@@ -1483,11 +1514,22 @@ mod tests {
             crate::map::command(args, Some(home.path().as_os_str())).await
         };
 
-        shown(&run().await.expect_err("a folder with no certificate"));
+        // The calls that only this run makes.
+        let runs: [(&[&str], &str); 3] = [
+            (&["--dry-run"], "home_list"),
+            (&["choose"], "home_choose"),
+            (&["upload"], "home_put"),
+        ];
+        for (task, _) in runs {
+            shown(&run(task).await.expect_err("a folder with no certificate"));
+        }
+        assert!(listener.presented.lock().unwrap().is_empty());
         add_client(dir.path(), &[&client.cert], &client.key);
-        run().await.unwrap();
-
-        assert!(listener.calls_of("home_list") > 0);
+        for (task, call) in runs {
+            assert_eq!(listener.calls_of(call), 0, "{task:?}");
+            run(task).await.unwrap();
+            assert!(listener.calls_of(call) > 0, "{task:?}");
+        }
         let presented = listener.presented.lock().unwrap();
         assert!(!presented.is_empty());
         assert!(

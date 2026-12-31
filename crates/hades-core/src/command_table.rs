@@ -429,6 +429,18 @@ const TABLE: &[Row] = &[
         AccessTier::Provisioning,
         WriteScope::Other,
     ),
+    (
+        "home.choose",
+        "{}",
+        AccessTier::Provisioning,
+        WriteScope::Other,
+    ),
+    (
+        "home.put",
+        r#"{"key":"00000000000000aa","sha256":"0","size":0,"mtime":"m"}"#,
+        AccessTier::Provisioning,
+        WriteScope::Other,
+    ),
     // Codebase
     ("codebase.stats", "{}", AccessTier::Agent, WriteScope::None),
 ];
@@ -458,6 +470,10 @@ const WRITING_FORMS: &[(&str, &str)] = &[
         r#"{"session":"s","request_id":"r","expected_revision":0,"actor":"a","action":{"action":"propose","id":"p","draft":{"title":"t","note":"n","standing":"s","highlight":"h","basis":"b","inferred":false}}}"#,
     ),
     ("db.graph.drop", r#"{"name":"g","force":true}"#),
+    (
+        "home.choose",
+        r#"{"set":[{"node":"root","rule":"include"}]}"#,
+    ),
     ("task.update", r#"{"key":"k","status":"closed"}"#),
     ("task.dep", r#"{"key":"k","add":"d"}"#),
     ("task.dep", r#"{"key":"k","remove":"d"}"#),
@@ -516,7 +532,7 @@ fn every_command_has_a_row() {
     // Review Focus 1.
     let names = every_wire_name();
     assert!(
-        names.len() >= 77,
+        names.len() >= 79,
         "serde listed only {} commands",
         names.len()
     );
@@ -630,6 +646,7 @@ async fn an_agent_reads_and_writes_its_workspace() {
         ),
         (request("task.list", "{}"), "POST cursor"),
         (request("home.list", "{}"), "POST cursor"),
+        (request("home.list", r#"{"chosen":true}"#), "POST cursor"),
         (
             request("workspace.read", r#"{"operation":{"op":"list"}}"#),
             "POST cursor",

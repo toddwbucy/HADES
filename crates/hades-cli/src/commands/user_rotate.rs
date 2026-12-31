@@ -1025,7 +1025,7 @@ mod tests {
         let clients = ClientSet::load(&fx.clients_file()).unwrap();
         let accounts = AccountSet::load(&clients, Some(&fx.users_dir()), true).unwrap();
         let endpoint = hades_core::service::ConnectionPolicy::agent_only();
-        ClientPolicies::new(clients, &accounts, &endpoint).unwrap()
+        ClientPolicies::new(clients, &accounts, &endpoint, None).unwrap()
     }
 
     /// Whether `daemon` accepts the token of the first folder with the

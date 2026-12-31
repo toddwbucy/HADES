@@ -1,4 +1,5 @@
-//! The one function that writes the home folder map (g13 step 1).
+//! The one function that writes the home folder map (g13 step 1). Only the stamp
+//! of a kept copy, four fields of a file row, is `home::put`'s (g13 step 2).
 //!
 //! A batch is read, checked and written in one transaction that holds the three
 //! map collections exclusively. The reads are a few queries, however many ops
@@ -11,28 +12,34 @@
 //! it is bounded: see [`APPLY_HELD_BYTES`].
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Map as Fields, Value, json};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use super::files::UserFiles;
 use super::model::{ApplyParams, Node, Op};
+use super::put::{SWEEP_BUDGET, sweep_within};
+use super::reconcile::ReconcileLater;
 use super::rules::{
     entry_of, ext_of, kept_when_gone, name_refusal, now_stamp, route_of, state_after_back,
     state_after_change, valid_key, valid_number, valid_time,
 };
 use super::{
     APPLIES_AT_ONCE, APPLY_HELD_BYTES, APPLY_TURN_WAIT, CLOSED_REASONS, CONTAINS, FILES, FOLDERS,
-    KEY_BYTES, MAX_BATCH_OPS, MAX_DEPTH, MAX_NAME_BYTES, MAX_WALK_FOLDERS, ROOT_KEY, TIME_BYTES,
-    database_error,
+    KEY_BYTES, MAX_BATCH_OPS, MAX_DEPTH, MAX_NAME_BYTES, MAX_WALK_FOLDERS, ROOT_KEY, Stop,
+    TIME_BYTES, in_transaction,
 };
 use crate::db::query::{self, ExecutionTarget, FoldLimits};
-use crate::db::{ArangoClient, ArangoError, ArangoPool, transaction};
-use crate::dispatch::HandlerError;
+use crate::db::{ArangoError, ArangoPool};
+use crate::dispatch::{HandlerError, REQUEST_DEADLINE};
 
 /// The collections a batch writes, and so the ones it locks.
 const WRITTEN: [&str; 3] = [FOLDERS, FILES, CONTAINS];
+
+/// What the removal of copies leaves of a request's time, for the reply. Making
+/// and sending it takes milliseconds.
+const REPLY_RESERVE: Duration = Duration::from_secs(2);
 
 const MIB: usize = 1024 * 1024;
 /// The largest single response of the database. The transport cuts it off there,
@@ -50,7 +57,8 @@ const CLIMBS_AT_ONCE: usize = 256;
 
 /// The fields of a row that an op reads or writes. The rest of a row is not
 /// read, so a field that a later writer adds costs nothing here, and no op
-/// changes it.
+/// changes it. That holds for the stamp of a kept copy too (g13 step 2): it says
+/// what lies on the disk, and only `put.rs` changes that.
 const FIELDS: [&str; 18] = [
     "_key", "parent", "name", "entry", "present", "gone_at", "dev", "ino", "btime", "closed",
     "repo", "size", "mtime", "ext", "route", "state", "link", "revision",
@@ -102,6 +110,10 @@ const ROW_TEXT: usize = 5_120;
 //
 // The assertion keeps the terms under the constant. It cannot tell whether a
 // term is missing. The request itself is not in the sum.
+//
+// With kept copies (g13 step 2) the keys of the `gone` ops are held beside the
+// batch: 2,000 x 72, 0.1 MiB. The copies are removed after the commit, when all
+// of the above is gone, and that holds under 20 MiB (see `put::sweep`).
 //
 // A document of another shape breaks the sum, as it does for `home_list` (see
 // `list.rs`). Its text is bounded all the same, by `RESPONSE_BYTES` for each
@@ -200,42 +212,86 @@ async fn apply_in_turn(
     }
     let caller = params.caller.unwrap_or_else(|| "local".into());
     let revision = params.revision;
+    let copies = params.files.map(|files| (files, gone_keys(&ops)));
 
-    // `transaction::run` aborts only on an `ArangoError`, which cannot carry a
-    // refusal. So the refusal is handed out through this slot.
-    let refusal = Arc::new(Mutex::new(None));
-    let slot = refusal.clone();
-    let collections = WRITTEN.map(String::from).to_vec();
-    let result = transaction::run(pool, collections, move |client| async move {
+    // Armed before the commit. A batch whose outcome gets lost, and one whose request
+    // is cut off, can be stored too, and its copies must not stay for that.
+    let later = copies
+        .as_ref()
+        .filter(|(_, gone)| !gone.is_empty())
+        .map(|(files, _)| ReconcileLater::new(pool, files));
+
+    let applied = in_transaction(
+        pool,
+        &WRITTEN,
+        &[],
+        "applying a batch to the home map",
         // A call that waits, for its locks or then for its turn, holds its parsed
         // request and nothing else. The bytes of `APPLY_HELD_BYTES` are held only
         // by a call that has its turn.
-        in_turn(turns, wait, run_batch(client, revision, &ops, &caller))
-            .await
-            .map_err(|stop| match stop {
-                Stop::Database(error) => error,
-                Stop::Refused(error) => {
-                    *slot.lock().expect("no holder of this lock panics") = Some(error);
-                    ArangoError::Request("home map batch refused".into())
-                }
-            })
-    })
+        move |db| async move {
+            in_turn(turns, wait, run_batch(&db, revision, &ops, &caller)).await
+        },
+    )
     .await;
-
-    let source = match result {
-        Ok(reply) => return Ok(reply),
-        Err(source) => source,
+    let mut reply = match applied {
+        Ok(reply) => reply,
+        Err(error) => {
+            // Any other error is a refusal, and then nothing was stored.
+            if let Some(later) = later
+                && !matches!(error, HandlerError::Query { .. })
+            {
+                later.not_needed();
+            }
+            return Err(error);
+        }
     };
-    if let Some(error) = refusal
-        .lock()
-        .expect("no holder of this lock panics")
-        .take()
-    {
-        return Err(error);
+    // The turn is free again: what follows holds little (see above).
+    if let (Some((files, gone)), Some(later)) = (copies, later) {
+        if remove_copies(pool, &files, &gone).await {
+            later.not_needed();
+        } else {
+            reply["copies_left"] = json!(true);
+        }
     }
-    // Says nothing about what is stored: a commit whose answer was lost has an
-    // unknown outcome, and the source error says which case this is.
-    Err(database_error(source, "applying a batch to the home map"))
+    Ok(reply)
+}
+
+fn gone_keys(ops: &[Op]) -> Vec<String> {
+    let gone = ops.iter().filter_map(|op| match op {
+        Op::Gone { key } => Some(key.clone()),
+        _ => None,
+    });
+    gone.collect()
+}
+
+/// Remove the kept copies of files that a batch took off the map, once it is
+/// committed (g13 step 2), and say whether that was done. What is not removed here
+/// is left to [`ReconcileLater`].
+///
+/// The batch is stored whatever happens here, so a failure is only logged, and a
+/// slow disk or database is left behind when the time is up: a call that is cut
+/// off would tell the mapper that its batch failed. The text of the error names
+/// no path.
+async fn remove_copies(pool: &ArangoPool, files: &UserFiles, gone: &[String]) -> bool {
+    // The batch is stored. Its request must not run out of time here, which would
+    // tell the caller that it failed. Outside the service there is no deadline.
+    let budget = REQUEST_DEADLINE
+        .try_with(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .map_or(SWEEP_BUDGET, |left| {
+            left.saturating_sub(REPLY_RESERVE).min(SWEEP_BUDGET)
+        });
+    let sweep = sweep_within(pool, files, Some(gone), Some(budget));
+    let why = match tokio::time::timeout(budget, sweep).await {
+        Ok(Ok(swept)) if swept.finished => {
+            tracing::debug!(swept.removed, "removed the copies of files that are gone");
+            return true;
+        }
+        Ok(Err(error)) => error.to_string(),
+        Ok(Ok(_)) | Err(_) => "it took too long".into(),
+    };
+    tracing::warn!(%why, "the copies of files that are gone were not all removed");
+    false
 }
 
 fn refused(reason: String) -> HandlerError {
@@ -245,31 +301,16 @@ fn refused(reason: String) -> HandlerError {
     }
 }
 
-/// Why a batch did not reach the commit.
-enum Stop {
-    Refused(HandlerError),
-    Database(ArangoError),
-}
-
-impl From<ArangoError> for Stop {
-    fn from(error: ArangoError) -> Self {
-        Self::Database(error)
-    }
-}
-
 /// Everything between the locks and the commit.
 async fn run_batch(
-    client: ArangoClient,
+    db: &ArangoPool,
     revision: u64,
     ops: &[Op],
     caller: &str,
 ) -> Result<Value, Stop> {
-    // Both sides are the transaction's own client, so no query below can run
-    // outside the locks.
-    let db = ArangoPool::new(client.clone(), client);
     let now = now_stamp();
 
-    let mut stored = read_rows(&db, named_keys(ops)).await?;
+    let mut stored = read_rows(db, named_keys(ops)).await?;
     let held = stored
         .get(ROOT_KEY)
         .and_then(|root| root.fields["revision"].as_u64())
@@ -285,7 +326,7 @@ async fn run_batch(
     // every row in `stored` there and leaves it out of its own query.
     let parents = unread_parents(ops, &stored);
     if !parents.is_empty() {
-        let parents = read_rows(&db, parents).await?;
+        let parents = read_rows(db, parents).await?;
         stored.extend(parents);
     }
 
@@ -293,9 +334,9 @@ async fn run_batch(
     for (key, row) in &stored {
         map.put(key, Some(row.clone()));
     }
-    read_around(&db, ops, &stored, &mut map).await?;
+    read_around(db, ops, &stored, &mut map).await?;
     let ways = ways_out(ops, &stored);
-    let fetch = |starts| read_climbs(&db, starts);
+    let fetch = |starts| read_climbs(db, starts);
     map.links = climb(ways, &stored, MAX_WALK_FOLDERS, fetch).await?;
 
     // Making the root row is a change of the map in itself, so a first batch
@@ -330,7 +371,7 @@ async fn run_batch(
             root.set("applied_at", json!(now));
             root.set("applied_by", json!(caller));
         }
-        write(&db, &stored, &map.rows).await?;
+        write(db, &stored, &map.rows).await?;
     }
     Ok(json!({"revision": current, "applied": applied, "unchanged": unchanged}))
 }
@@ -1277,8 +1318,11 @@ async fn write(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::cursor_mock::{Mock, Reply};
+    use crate::db::transaction;
 
     const NOW: &str = "2026-12-24T10:11:12.123456789Z";
     const LATER: &str = "2026-12-24T10:11:13.000000000Z";
@@ -1855,6 +1899,7 @@ mod tests {
             revision: 1,
             ops,
             caller: None,
+            files: None,
         };
         let error = apply(&mock.pool, params).await.unwrap_err();
         (mock, error)
@@ -1964,6 +2009,7 @@ mod tests {
                 revision: 1,
                 ops,
                 caller: None,
+                files: None,
             };
             let error = apply(&mock.pool, params).await.unwrap_err();
             assert_eq!(
@@ -1978,6 +2024,7 @@ mod tests {
             revision: 1,
             ops,
             caller: None,
+            files: None,
         };
         let mock = Mock::new(vec![]).await;
         let text = apply(&mock.pool, params).await.unwrap_err().to_string();
@@ -2004,6 +2051,7 @@ mod tests {
             revision: 1,
             ops,
             caller: None,
+            files: None,
         }
     }
 

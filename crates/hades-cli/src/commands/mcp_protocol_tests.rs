@@ -428,10 +428,10 @@ async fn every_agent_facing_text_reads_as_a_catalog_not_directions() {
         }
         descriptions(&value["result"]["tools"], &mut texts);
     }
-    // 214 today. Of the workspace and the home map tools, the one with the fewest
+    // 232 today. Of the workspace and the home map tools, the one with the fewest
     // texts has three, so this fails when the texts of any of them are not
     // collected (g8).
-    assert!(texts.len() > 211, "found only {} texts", texts.len());
+    assert!(texts.len() > 229, "found only {} texts", texts.len());
     let offending: Vec<String> = texts
         .iter()
         .filter_map(|text| {
@@ -523,7 +523,41 @@ async fn the_new_refusals_read_as_a_catalog() {
         "an extension holds at most 379 bytes",
         "a time holds at most 30 bytes",
         "two walks below a folder are running, and no more than two run at once",
-        "the map changed each time the paths of this page were read",
+        "the map changed each time this page was read",
+        "chosen is about files",
+        // `home_choose`, from `home/choose.rs` and `home/choice.rs` (g13 step 2).
+        "one call holds at most 100 choices and this one holds 101. Nothing was changed",
+        "one map holds at most 500 choices and this one would hold 501. Nothing was changed",
+        "one choice holds at most 16 patterns. Nothing was changed",
+        "a node is a row key of the home map, or root. Nothing was changed",
+        "node 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is set twice with one rule. Nothing was \
+         changed",
+        "the choices were changed as asked, and only the list of them could not be read: \
+         reading the choices of the home map",
+        "home_choices holds a row that home_choose does not write: root-include",
+        // `home_put`, from `home/put.rs` and `home/files.rs`.
+        hades_core::home::model::PUT_SHAPE,
+        "a file is named by its row key in the home map",
+        "a hash is 64 lowercase hex characters",
+        "an offset is where data starts, and this call has no data",
+        "a part holds 1 byte to 8388608 bytes",
+        "data is base64 with padding",
+        "the part ends after the size named",
+        "off: this endpoint keeps no copies of chosen files",
+        "too_large: one file holds at most 5 bytes here and this one holds 6",
+        "not_mapped: no file with key 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is in the home map",
+        "gone: file 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is gone from the home folder",
+        "not_chosen: no choice covers file 3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+        "not_taken: file 3f8a1c5e9b2d4760a1c3e5f7092b4d68 is chosen and not uploaded (media)",
+        "changed: the map holds another size or time for file 3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+        "changed: the map's row of file 3f8a1c5e9b2d4760a1c3e5f7092b4d68 changed while the \
+         file was sent",
+        "out_of_order: this upload holds 5 bytes of file 3f8a1c5e9b2d4760a1c3e5f7092b4d68 \
+         and the part starts at 9",
+        "quota: this user's copies hold 5 bytes, and the most held for one user is 5",
+        "no_space: the backend's disk is at the reserve it keeps free",
+        "busy: another upload of this user is being written",
+        "unavailable: this user's folder on the backend is not usable",
     ] {
         assert!(directive_phrases(text).is_empty(), "{text}");
     }
@@ -595,6 +629,271 @@ async fn home_apply_reaches_the_dispatcher_with_the_fixture_ops() {
     assert_eq!(dispatched_frame("home_apply", claimed).await, expected);
 }
 
+fn home_fixture(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+
+#[tokio::test]
+async fn home_list_passes_chosen_on() {
+    for chosen in [true, false] {
+        let frame = dispatched_frame("home_list", json!({"chosen": chosen})).await;
+        assert_eq!(frame["params"]["chosen"], json!(chosen));
+    }
+}
+
+#[tokio::test]
+async fn home_choose_reaches_the_dispatcher_with_the_fixture() {
+    let call = home_fixture(include_str!(
+        "../../../hades-core/testdata/home/choose_call.json"
+    ));
+    // The defaults filled in: no patterns, and both rules.
+    let mut params = call.clone();
+    params["set"][1]["patterns"] = json!([]);
+    params["remove"][0]["rule"] = Value::Null;
+    let expected = json!({"command": "home.choose", "params": params});
+    assert_eq!(dispatched_frame("home_choose", call).await, expected);
+
+    // With neither list it asks for the choices held.
+    let frame = dispatched_frame("home_choose", json!({})).await;
+    assert_eq!(frame["params"], json!({"set": [], "remove": []}));
+    let one = json!({"remove": [{"node": "root", "rule": "exclude"}]});
+    let frame = dispatched_frame("home_choose", one).await;
+    assert_eq!(frame["params"]["remove"][0]["rule"], "exclude");
+}
+
+/// A field that is dropped without a word would choose more than was asked for:
+/// `pattern` for `patterns` would choose a whole folder.
+#[tokio::test]
+async fn home_choose_refuses_a_field_it_does_not_know() {
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    for arguments in [
+        json!({"set": [{"node": "root", "rule": "include", "pattern": ["*.pdf"]}]}),
+        json!({"remove": [{"node": "root", "rules": "include"}]}),
+        json!({"sets": []}),
+        json!({"set": [{"node": "root", "rule": "maybe"}]}),
+        json!({"caller": "reader"}),
+    ] {
+        let value = call_tool(&router, 44, "home_choose", arguments).await;
+        assert_eq!(value["result"]["isError"], json!(true), "{value}");
+    }
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn home_put_reaches_the_dispatcher_with_the_fixture() {
+    let call = home_fixture(include_str!(
+        "../../../hades-core/testdata/home/put_call.json"
+    ));
+    let expected = json!({"command": "home.put", "params": call});
+    assert_eq!(dispatched_frame("home_put", call.clone()).await, expected);
+
+    // The question, with neither data nor offset.
+    let mut question = call.clone();
+    for field in ["data", "offset"] {
+        question.as_object_mut().unwrap().remove(field);
+    }
+    let frame = dispatched_frame("home_put", question).await;
+    assert_eq!(frame["params"]["data"], Value::Null);
+    assert_eq!(frame["params"]["offset"], Value::Null);
+
+    // The database goes to the pool lookup, and never into the frame.
+    let fake = ok_fake();
+    let mut named = call;
+    named["db"] = json!("laptop_kb");
+    call_tool(&router(fake.clone()), 45, "home_put", named).await;
+    let (db, _, frame) = &fake.calls()[0];
+    assert_eq!(db.named.as_deref(), Some("laptop_kb"));
+    assert_eq!(frame, &expected);
+}
+
+/// The library parses the arguments before the service sees them, and its error
+/// repeats a value of the wrong type (g13 step 2). In a `home_put` that can be a
+/// part of a file, so neither the answer nor the log may hold it.
+#[tokio::test]
+async fn a_malformed_home_put_never_comes_back_or_gets_logged() {
+    use hades_core::home::model::PUT_SHAPE;
+    const PART: &str = "c2VjcmV0IGZpbGUgdGV4dA==";
+
+    let lines = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || LogLines(sink.clone()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // With one subscriber alone, another test's thread could decide that a line
+    // is off.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    let good = home_fixture(include_str!(
+        "../../../hades-core/testdata/home/put_call.json"
+    ));
+    let with = |field: &str, value: Value| {
+        let mut call = good.clone();
+        call[field] = value;
+        call
+    };
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    let mut lacking = with("data", json!(PART));
+    lacking.as_object_mut().unwrap().remove("key");
+    for arguments in [
+        with("offset", json!(PART)),
+        with("size", json!(PART)),
+        with("db", json!([PART])),
+        with("data", json!([PART])),
+        with("data", json!({PART: PART})),
+        with(PART, json!("x")),
+        with("path", json!(PART)),
+        lacking,
+    ] {
+        let value = call_tool(&router, 46, "home_put", arguments).await;
+        assert_eq!(value["result"]["isError"], json!(true), "{value}");
+        let message = value["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(message.ends_with(PUT_SHAPE), "{message}");
+        assert!(!value.to_string().contains("c2Vjc"), "{value}");
+    }
+
+    // The library repeats arguments that are no object at all, and logs them.
+    for arguments in [json!(PART), json!([PART])] {
+        let body = modern_body(
+            47,
+            "tools/call",
+            json!({"name": "home_put", "arguments": arguments}),
+            meta("2026-07-28", "t"),
+        );
+        let headers = modern_headers("2026-07-28", "tools/call", Some("home_put"));
+        let (_, _, value) = post(&router, &body, &headers).await;
+        assert_eq!(value["id"], 47, "{value}");
+        assert_eq!(
+            value["error"],
+            json!({"code": -32602, "message": "the arguments of a call are a JSON object"})
+        );
+    }
+
+    assert!(fake.calls().is_empty(), "a malformed call was dispatched");
+    let logged = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+    assert!(!logged.is_empty(), "the log was not captured");
+    assert!(!logged.contains("c2Vjc"), "{logged}");
+}
+
+/// Whatever the shape of a call, what it carries never reaches the log, also not
+/// at `debug`. The people who read the log may not read the users' files (g13 step
+/// 2). A part of a file is in `arguments` here, and the method is a word.
+#[tokio::test]
+async fn no_shape_of_a_call_gets_its_content_logged() {
+    const PART: &str = "c2VjcmV0IGZpbGUgdGV4dA==";
+    let lines = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || LogLines(sink.clone()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // As in the test above.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    // Text and not `Value`, which cannot hold a field twice.
+    let call = |head: &str, arguments: &str| {
+        format!(
+            r#"{{{head}"method":"tools/call","params":{{"name":"home_put","arguments":{arguments}}}}}"#
+        )
+    };
+    let (v2, one) = (r#""jsonrpc":"2.0","#, r#""jsonrpc":"2.0","id":1,"#);
+    let text = format!(r#""{PART}""#);
+    let object = format!(r#"{{"data":"{PART}"}}"#);
+    let twice = format!(r#"{{}},"arguments":{text}"#);
+    let params = |params: &str| format!(r#"{{{one}"method":"tools/call","params":{params}}}"#);
+    let mut shapes: Vec<(String, u16)> = Vec::new();
+    for arguments in [&object, &text] {
+        // A notification gets no reply, only that it was accepted, and rmcp does
+        // not see it.
+        assert!(answered_before_rmcp(call(v2, arguments).as_bytes()).is_some());
+        shapes.push((call(v2, arguments), 202));
+        // A batch is no message here.
+        shapes.push((format!("[{}]", call(one, arguments)), 400));
+        shapes.push((format!("[{}]", call(v2, arguments)), 400));
+        // Cut off.
+        shapes.push((call(one, arguments).trim_end_matches('}').into(), 400));
+    }
+    for head in [
+        r#""id":1,"#,
+        r#""jsonrpc":"1.0","id":1,"#,
+        r#""jsonrpc":"2.0","id":null,"#,
+        r#""jsonrpc":"2.0","id":true,"#,
+        &format!(r#""jsonrpc":{text},"id":1,"#),
+        r#""jsonrpc":"2.0","id":1,"id":2,"#,
+        r#""jsonrpc":"2.0","id":1,"params":{},"#,
+    ] {
+        shapes.push((call(head, &object), 400));
+    }
+    // The last one of a field given twice counts, for the library too.
+    shapes.push((call(one, &twice), 200));
+    shapes.push((
+        params(&format!(r#"{{"name":{object},"arguments":{{}}}}"#)),
+        200,
+    ));
+    shapes.push((params(&text), 400));
+    shapes.push((params(&format!("[{text}]")), 400));
+    let unknown = call(one, &object).replace("tools/call", "tools/called");
+    shapes.push((unknown.clone(), 200));
+    shapes.push((unknown.replace(r#""id":1,"#, ""), 202));
+    shapes.push((format!(r#"{{{one}"result":{object}}}"#), 400));
+    shapes.push((
+        format!(r#"{{{v2}"error":{{"code":1,"message":{text}}}}}"#),
+        400,
+    ));
+
+    let fake = ok_fake();
+    let router = router(fake.clone());
+    for (body, expected) in shapes {
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("authorization", "Bearer tok")
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(body.clone()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let reply = String::from_utf8_lossy(&bytes);
+        assert_eq!(status, expected, "{body}: {reply}");
+        assert_eq!(bytes.is_empty(), expected == 202, "{body}: {reply}");
+        assert!(!reply.contains("c2Vjc"), "{body}: {reply}");
+    }
+    // Another tool, whose refusal may repeat a value to the one who sent it.
+    let arguments = json!({"revision": PART, "ops": [PART]});
+    call_tool(&router, 48, "home_apply", arguments).await;
+
+    assert!(fake.calls().is_empty(), "one of them was dispatched");
+    let logged = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+    assert!(!logged.is_empty(), "the log was not captured");
+    assert!(!logged.contains("c2Vjc"), "{logged}");
+}
+
+#[tokio::test]
+async fn an_upload_part_of_8_mib_fits_one_request() {
+    use base64::Engine as _;
+    let part = vec![7_u8; hades_core::home::files::PART_BYTES];
+    let data = base64::engine::general_purpose::STANDARD.encode(&part);
+    let mut call = home_fixture(include_str!(
+        "../../../hades-core/testdata/home/put_call.json"
+    ));
+    call["size"] = json!(part.len());
+    call["data"] = json!(data);
+    let frame = dispatched_frame("home_put", call).await;
+    assert_eq!(frame["params"]["data"].as_str().unwrap().len(), data.len());
+}
+
 #[test]
 fn the_directive_check_catches_a_planted_instruction() {
     let found = directive_phrases("Orient yourself. Call this first in a new session.");
@@ -621,7 +920,7 @@ async fn modern_tools_list_has_no_session_header() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_json_content_type(&headers);
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 38);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 40);
 }
 
 #[tokio::test]
@@ -636,7 +935,7 @@ async fn legacy_tools_list_without_session_succeeds() {
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 38);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 40);
 }
 
 /// The chat's one tool left with the chat (g9 step 2): it is not listed, and a
@@ -1642,7 +1941,9 @@ fn two_client_router(fake: Arc<FakeDispatcher>) -> Router {
     build_router_with(
         fake,
         DispatchGate::new(DISPATCH_PERMITS),
-        Arc::new(ClientPolicies::new(set, &AccountSet::default(), &provisioned_policy()).unwrap()),
+        Arc::new(
+            ClientPolicies::new(set, &AccountSet::default(), &provisioned_policy(), None).unwrap(),
+        ),
         vec!["127.0.0.1".to_string(), "localhost".to_string()],
         Vec::new(),
         CancellationToken::new(),
@@ -1730,7 +2031,8 @@ async fn a_call_is_held_to_its_accounts_database_through_the_real_router() {
     .with_account("alpha", "alpha")
     .with_default_db("alpha", "alpha_kb");
     let accounts = AccountSet::from_entries(&[("alpha", "alpha", "pw-alpha")]);
-    let clients = ClientPolicies::new(set, &accounts, &ConnectionPolicy::agent_only()).unwrap();
+    let clients =
+        ClientPolicies::new(set, &accounts, &ConnectionPolicy::agent_only(), None).unwrap();
     let router = build_router(
         HadesConfig::with_database("endpoint_kb"),
         DispatchGate::new(DISPATCH_PERMITS),
@@ -1827,7 +2129,7 @@ fn workspace_clients(database: &str) -> Arc<ClientPolicies> {
     std::fs::write(&file, format!("clients:\n{body}")).unwrap();
     let set = ClientSet::load(&file).unwrap();
     let accounts = AccountSet::load(&set, Some(dir.path()), false).unwrap();
-    Arc::new(ClientPolicies::new(set, &accounts, &ConnectionPolicy::agent_only()).unwrap())
+    Arc::new(ClientPolicies::new(set, &accounts, &ConnectionPolicy::agent_only(), None).unwrap())
 }
 
 fn workspace_router(dispatcher: Arc<dyn Dispatcher>, clients: Arc<ClientPolicies>) -> Router {
@@ -2680,7 +2982,7 @@ fn certificate_router(fake: Arc<FakeDispatcher>, a: CertFingerprint, b: CertFing
     build_router_with(
         fake,
         DispatchGate::new(DISPATCH_PERMITS),
-        Arc::new(ClientPolicies::new(set, &AccountSet::default(), &endpoint).unwrap()),
+        Arc::new(ClientPolicies::new(set, &AccountSet::default(), &endpoint, None).unwrap()),
         vec!["127.0.0.1".to_string()],
         Vec::new(),
         CancellationToken::new(),
@@ -2765,8 +3067,8 @@ async fn a_request_with_no_connection_fact_counts_as_no_certificate() {
     assert_eq!(callers(&fake), ["gamma"]);
 }
 
-/// A writer into one shared buffer, for the test below.
-struct LogLines(Arc<Mutex<Vec<u8>>>);
+/// A writer into one shared buffer, for the tests that read what is logged.
+pub(in crate::commands) struct LogLines(pub Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for LogLines {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {

@@ -1,20 +1,26 @@
 //! The home folder mapper (g13 step 1): a mode of the front end that turns the
-//! user's home folder into map entries.
+//! user's home folder into map entries, and sends the files that the person chose
+//! (g13 step 2).
 //!
-//! Only names, sizes, times, device and inode numbers leave this module. No
-//! file is opened for its content but the ignore files, the settings file and
-//! git's configuration files, because those decide what leaves the machine.
+//! A map pass sends names, sizes, times, device and inode numbers. It opens no
+//! file for its content but the ignore files, the settings file and git's
+//! configuration files, because those decide what leaves the machine. Only
+//! `upload.rs` sends what is in a file, and only through the gate of `open.rs`.
 
+mod choose;
 mod diff;
 #[cfg(test)]
 mod model;
+mod open;
 mod report;
 mod rules;
 mod run;
 mod settings;
+mod upload;
 mod walk;
 mod wire;
 
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, IsTerminal, Read};
@@ -29,27 +35,62 @@ use report::Source;
 use settings::{Settings, load_settings};
 
 /// The options of `hades-viewer map`. None of them takes a token or a key.
+///
+/// They are global, so that each stands before or after a task (g13 step 2).
 #[derive(clap::Args)]
 pub struct MapArgs {
+    #[command(subcommand)]
+    task: Option<Task>,
     #[command(flatten)]
     pub(crate) endpoint: EndpointArgs,
     /// Folder to map (defaults to the home folder).
-    #[arg(long)]
+    #[arg(long, global = true)]
     root: Option<PathBuf>,
     /// Settings file with the lists private, closed and open (defaults to
     /// ~/.config/hades/map.yaml, which may be absent).
-    #[arg(long)]
+    #[arg(long, global = true)]
     settings: Option<PathBuf>,
     /// Show what a run would send, and change nothing. It still reads the
     /// stored map.
-    #[arg(long)]
-    dry_run: bool,
+    #[arg(long, global = true)]
+    pub dry_run: bool,
     /// Go on when the run takes more than half of the stored map off it.
-    #[arg(long)]
+    #[arg(long, global = true)]
     allow_large_removal: bool,
 }
 
-/// Maps the home folder: one pass, and then it ends.
+/// What `map` does in place of one pass over the home folder.
+#[derive(clap::Subcommand)]
+enum Task {
+    /// Bring the map in step, and send the chosen files that the backend does not
+    /// hold yet.
+    ///
+    /// The settings file is read again before each file, so a folder that became
+    /// private is not sent. With --dry-run no file is opened.
+    Upload,
+    /// Choose folders and files of the map to be read, or list the choices.
+    ///
+    /// It sends no file. A path goes to the endpoint as the key of its row, and
+    /// never as text.
+    Choose(ChooseArgs),
+}
+
+#[derive(clap::Args)]
+struct ChooseArgs {
+    /// Folders or files of the mapped folder. With none, the choices are listed.
+    paths: Vec<PathBuf>,
+    /// Take out what the paths cover, in place of choosing it.
+    #[arg(long, requires = "paths")]
+    exclude: bool,
+    /// Only file names that match, such as '*.pdf'. It can be given more than once.
+    #[arg(long = "pattern", value_name = "GLOB", requires = "paths")]
+    patterns: Vec<String>,
+    /// Take the choices off the paths.
+    #[arg(long, requires = "paths", conflicts_with_all = ["exclude", "patterns"])]
+    remove: bool,
+}
+
+/// Maps the home folder, or chooses in the map: one pass, and then it ends.
 ///
 /// The person is told what is in force and what the walk met before the first
 /// connection. The summary goes to stdout as one JSON object.
@@ -60,19 +101,78 @@ pub async fn command(args: MapArgs, home: Option<&OsStr>) -> anyhow::Result<()> 
     // On every way out below, because an error can name a file that lies in a
     // private folder, or a folder with a name that is made for a terminal.
     let safe = |text: &str| report::without_private(text, &[&root, &real], &settings);
-    let told = mapped(&args, &source, &settings, &root, &safe).await;
+    let told = match &args.task {
+        None | Some(Task::Upload) => mapped(&args, &source, &settings, home, &root, &safe).await,
+        Some(Task::Choose(asked)) => chosen(&args, asked, &settings, &root).await,
+    };
     told.map_err(|error| anyhow::anyhow!(report::plain(&safe(&format!("{error:#}")))))
+}
+
+#[cfg(test)]
+impl MapArgs {
+    /// The four options with a value, for the test of the command line.
+    pub fn named(&self) -> [&str; 4] {
+        fn path(path: &Option<PathBuf>) -> &str {
+            path.as_ref().unwrap().to_str().unwrap()
+        }
+        [
+            self.endpoint.mcp_endpoint.as_ref().unwrap(),
+            path(&self.endpoint.identity_dir),
+            path(&self.root),
+            path(&self.settings),
+        ]
+    }
+}
+
+/// `map choose`. The answer goes to stdout, with the paths that the map holds.
+async fn chosen(
+    args: &MapArgs,
+    asked: &ChooseArgs,
+    settings: &Settings,
+    root: &Path,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !args.dry_run && !args.allow_large_removal,
+        "`map choose` takes no --dry-run and no --allow-large-removal"
+    );
+    let (endpoint, folder) = args.endpoint.named()?;
+    let identity = load_identity(&absolute(folder)?)?;
+    // As for a walk: an entry in doubt may be the folder that is chosen here.
+    let real = root
+        .canonicalize()
+        .context("the mapped folder cannot be read")?;
+    settings.check_folders(&real)?;
+    let cwd = std::env::current_dir().context("the current folder cannot be read")?;
+    let paths = asked.paths.iter().zip(1..).map(|(path, number)| {
+        // The current folder is known by its real path, and a path can be typed
+        // with the name that the root has.
+        choose::names_below(root, &cwd, path)
+            .or_else(|_| choose::names_below(&real, &cwd, path))
+            .with_context(|| format!("path {number}"))
+    });
+    let paths = paths.collect::<anyhow::Result<Vec<_>>>()?;
+    let client = McpClient::connect(endpoint, identity).await?;
+    let asked = choose::Choosing {
+        exclude: asked.exclude,
+        patterns: asked.patterns.clone(),
+        remove: asked.remove,
+    };
+    let reply = choose::choose(&client, settings, &paths, &asked).await?;
+    println!("{}", serde_json::to_string(&reply)?);
+    Ok(())
 }
 
 async fn mapped(
     args: &MapArgs,
     source: &Source,
     settings: &Settings,
+    home: Option<&OsStr>,
     root: &Path,
     safe: &dyn Fn(&str) -> String,
 ) -> anyhow::Result<()> {
     // Before the walk, so a missing token is told at once.
-    let identity = load_identity(&absolute(&args.endpoint.identity_dir)?)?;
+    let (endpoint, folder) = args.endpoint.named()?;
+    let identity = load_identity(&absolute(folder)?)?;
     let walk = walk::walk(root, settings)?;
     for line in report::before_sending(source, settings, &walk) {
         eprintln!("{}", safe(&line));
@@ -83,7 +183,7 @@ async fn mapped(
             eprintln!("{line}");
         }
     }
-    let client = McpClient::connect(&args.endpoint.mcp_endpoint, identity).await?;
+    let client = McpClient::connect(endpoint, identity).await?;
     eprintln!("Database: {}.", report::plain(client.database()));
     let asked = run::Asked {
         dry_run: args.dry_run,
@@ -96,8 +196,62 @@ async fn mapped(
     for line in report::compared(&summary) {
         eprintln!("{line}");
     }
+    if args.task.is_none() {
+        println!("{}", serde_json::to_string(&summary)?);
+        return Ok(());
+    }
+    let settings = (args.settings.as_deref(), home, source);
+    let (summary, told) = uploaded(&client, root, &walk, settings, summary).await;
+    // Also when the run stopped: what it left until then is named nowhere else.
+    for line in report::uploaded(&summary) {
+        eprintln!("{}", safe(&line));
+    }
+    told?;
     println!("{}", serde_json::to_string(&summary)?);
+    anyhow::ensure!(
+        summary.left() == 0,
+        "the run finished, and {} of the chosen files were not sent",
+        summary.left()
+    );
     Ok(())
+}
+
+/// The upload after a map pass. `settings` is the flag, the home folder and where the
+/// settings of the start came from: they are read again as the run goes on.
+async fn uploaded<B: run::MapBackend>(
+    backend: &B,
+    root: &Path,
+    walk: &walk::Walk,
+    (flag, home, began): (Option<&Path>, Option<&OsStr>, &Source),
+    map: run::Summary,
+) -> (upload::UploadSummary, anyhow::Result<()>) {
+    let read = Cell::new(matches!(began, Source::Read(_)));
+    let now = || settings_now(flag, home, &read);
+    let mut summary = upload::UploadSummary::after(map);
+    let told = upload::upload(backend, root, walk, &now, &mut summary).await;
+    (summary, told)
+}
+
+/// The settings as they are now. `read` says whether this run has read a settings
+/// file before, at its start or since.
+///
+/// A file that is gone now can be one that is being replaced, and "no file" would
+/// send with nothing private. So that stops the run, where before the first read
+/// it is a first run.
+fn settings_now(
+    flag: Option<&Path>,
+    home: Option<&OsStr>,
+    read: &Cell<bool>,
+) -> anyhow::Result<Settings> {
+    let (source, settings) = find_settings(flag, home)?;
+    match source {
+        Source::Read(_) => read.set(true),
+        Source::Absent(_) => anyhow::ensure!(
+            !read.get(),
+            "the settings file went away while the run went on"
+        ),
+    }
+    Ok(settings)
 }
 
 /// The path from `/` that a person's path stands for, with its links followed as
@@ -372,6 +526,95 @@ mod tests {
         assert!(find_settings(None, home).is_err());
         assert!(find_settings(None, None).is_err());
         assert!(find_settings(None, Some(OsStr::new(""))).is_err());
+    }
+
+    #[test]
+    fn a_settings_file_that_goes_away_during_a_run_stops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Some(dir.path().as_os_str());
+        let read = Cell::new(false);
+        assert!(settings_now(None, home, &read).is_ok());
+
+        testing::put(dir.path(), ".config/hades/map.yaml", "private: [diary]\n");
+        // One that is written while the run goes on counts from then on.
+        let now = settings_now(None, home, &read).unwrap();
+        assert_eq!(now.private, ["diary"]);
+        testing::put(dir.path(), ".config/hades/map.yaml", "private: [letters]\n");
+        assert_eq!(
+            settings_now(None, home, &read).unwrap().private,
+            ["letters"]
+        );
+        // Half written, and then gone.
+        testing::put(dir.path(), ".config/hades/map.yaml", "");
+        assert!(settings_now(None, home, &read).is_err());
+        std::fs::remove_file(dir.path().join(".config/hades/map.yaml")).unwrap();
+        assert!(settings_now(None, home, &read).is_err());
+    }
+
+    /// The file on the disk is what counts, read again as the run goes on.
+    #[tokio::test]
+    async fn a_settings_file_that_changes_during_an_upload_is_obeyed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        testing::put(&root, "Diary/x.md", "a secret");
+        testing::put(&root, "Diary/y.md", "a secret");
+        let file = "settings/map.yaml";
+        testing::put(dir.path(), file, "private: []\n");
+        let flag = dir.path().join(file);
+        let (began, settings) = find_settings(Some(&flag), None).unwrap();
+        for (written, ends) in [(Some("private: [Diary]\n"), true), (None, false)] {
+            testing::put(dir.path(), file, "private: []\n");
+            let backend = run::tests::InMemory::new();
+            let map = run::tests::map_with(&backend, &root, &settings).await;
+            backend.set_upload("Diary/x.md", "wanted");
+            backend.set_upload("Diary/y.md", "wanted");
+            let place = flag.clone();
+            backend.on_put(move |_| match written {
+                Some(text) => std::fs::write(&place, text).unwrap(),
+                None => std::fs::remove_file(&place).unwrap(),
+            });
+            let walk = walk::walk_for_tests(&root, &settings).unwrap();
+            let from = (Some(flag.as_path()), None, &began);
+            let (summary, told) = uploaded(&backend, &root, &walk, from, map).await;
+            assert_eq!(told.is_ok(), ends, "{told:?}");
+            // One was sent before the file on the disk changed, and then none.
+            assert_eq!((summary.sent.files, summary.withheld), (1, u64::from(ends)));
+            assert_eq!(backend.puts.borrow().len(), 1);
+        }
+    }
+
+    /// Absent, read, and absent again: the defaults would send what the file named
+    /// private while it was there.
+    #[tokio::test]
+    async fn a_settings_file_that_came_and_went_during_an_upload_stops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        for name in ["a/x.md", "b/x.md", "c/x.md"] {
+            testing::put(&root, name, "text");
+        }
+        let (began, settings) = find_settings(None, Some(home.as_os_str())).unwrap();
+        let backend = run::tests::InMemory::new();
+        let map = run::tests::map_with(&backend, &root, &settings).await;
+        for name in ["a/x.md", "b/x.md", "c/x.md"] {
+            backend.set_upload(name, "wanted");
+        }
+        let (place, puts) = (home.clone(), Cell::new(0));
+        backend.on_put(move |_| {
+            puts.set(puts.get() + 1);
+            match puts.get() {
+                1 => testing::put(&place, ".config/hades/map.yaml", "private: []\n"),
+                2 => std::fs::remove_file(place.join(".config/hades/map.yaml")).unwrap(),
+                _ => {}
+            }
+        });
+        let walk = walk::walk_for_tests(&root, &settings).unwrap();
+        let from = (None, Some(home.as_os_str()), &began);
+        let (summary, told) = uploaded(&backend, &root, &walk, from, map).await;
+        let told = format!("{:#}", told.unwrap_err());
+        assert!(told.contains("went away while the run went on"), "{told}");
+        assert_eq!((summary.sent.files, backend.puts.borrow().len()), (2, 2));
     }
 
     /// Whoever can write the folder can take the settings file away, and "no file"

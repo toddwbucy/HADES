@@ -203,7 +203,7 @@ client loses the endpoint.
 serves its Unix socket and opens **no network listener at all**. Leave it
 there unless you need remote access.
 
-If you do enable it, two things are true and neither is obvious.
+If you do enable it, three things are true and none is obvious.
 
 **The endpoint serves only HTTPS, and it needs three more files.** A bind
 also requires `HADES_MCP_CLIENTS_FILE` (each client's name, tier and token
@@ -223,6 +223,28 @@ entry has neither an account nor a user it is an agent of; set neither without
 connection, `/healthz` included, and stops startup while any client in the clients
 file lists none; do not set it without `HADES_MCP_BIND` either, and see
 [Client certificates](../../docs/mcp-deployment.md#client-certificates).
+
+**Uploaded files need a folder.** `HADES_MCP_USER_FILES_DIR` names it,
+and without it the endpoint keeps no file. The folder must exist, belong to the
+daemon's Unix user and have mode 0700, or the daemon refuses to start.
+
+- System unit (`services/systemd/hades-daemon.service`): use
+  `/var/lib/hades/user-files`. The unit's `StateDirectory` makes it with that owner
+  and mode. The unit's `ProtectSystem=strict` leaves other places read-only for the
+  daemon, so another folder needs a `ReadWritePaths=` override:
+  [docs/mcp-deployment.md](../../docs/mcp-deployment.md) has the steps.
+- User unit: make `~/.local/share/hades/user-files` by hand, and write its path out
+  in full in `daemon.env`, where neither `~` nor `%h` is expanded:
+
+  ```bash
+  install -d -m 700 ~/.local/share/hades/user-files
+  ```
+
+Do not put it under `/tmp`. The system unit of the extractor has its own private
+`/tmp` and would not see the files there. The limits, the layout and who can read the
+files are in
+[Each user's own folder](../../docs/mcp-deployment.md#each-users-own-folder). The
+copies are in no database, so a backup of the databases does not hold them.
 
 **An agent of a user gets its own entry.** `hades user agent add` makes it, with a token
 or an identity folder of its own ([An agent of a user](#an-agent-of-a-user)). The agent's
