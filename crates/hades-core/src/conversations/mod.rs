@@ -94,3 +94,26 @@ fn database_error(source: ArangoError, doing: &str) -> HandlerError {
         source,
     }
 }
+
+/// ArangoDB's "timeout waiting to lock key" and "conflict", which a write meets that
+/// another call was quicker with.
+const LOCK_TIMEOUT: u32 = 18;
+const WRITE_CONFLICT: u32 = 1200;
+
+/// Say `CONFLICT` where the database was busy with another call. The client tries that
+/// again, and both operations can be made twice.
+fn busy_is_conflict(error: HandlerError) -> HandlerError {
+    match error {
+        HandlerError::Query {
+            context,
+            source:
+                ArangoError::Api {
+                    error_num: LOCK_TIMEOUT | WRITE_CONFLICT,
+                    ..
+                },
+        } => HandlerError::Conflict(format!(
+            "{context}: another call held or wrote the same rows. The same call again does it"
+        )),
+        other => other,
+    }
+}

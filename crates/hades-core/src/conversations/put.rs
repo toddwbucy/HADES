@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 
 use super::model::{PartBody, PutParams, check, hex, invalid};
 use super::{
-    CONVERSATIONS, KIND, PART_FILES, PART_PULLS, PARTS, PULLS, SOURCE, database_error, document_key,
+    CONVERSATIONS, KIND, PART_FILES, PART_PULLS, PARTS, PULLS, SOURCE, busy_is_conflict,
+    database_error, document_key,
 };
 use crate::chunking::TokenChunking;
 use crate::config::HadesConfig;
@@ -26,6 +27,16 @@ use crate::pipeline::{Beside, Pipeline, PipelineConfig, PipelineError};
 /// whether it is. The embedding is made before the transaction, so a call that fails
 /// leaves the part as it was.
 pub async fn put(
+    pool: &ArangoPool,
+    config: &HadesConfig,
+    params: PutParams,
+) -> Result<Value, HandlerError> {
+    put_part(pool, config, params)
+        .await
+        .map_err(busy_is_conflict)
+}
+
+async fn put_part(
     pool: &ArangoPool,
     config: &HadesConfig,
     params: PutParams,
@@ -343,6 +354,23 @@ mod tests {
             error.contains("422") && !error.contains("planted"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_put_that_meets_a_busy_database_is_a_conflict() {
+        for error_num in [18, 1200] {
+            let mock = Mock::new(vec![Reply {
+                status: 409,
+                body: json!({"error": true, "code": 409, "errorNum": error_num,
+                    "errorMessage": "planted"}),
+                gate: None,
+            }])
+            .await;
+            let error = put(&mock.pool, &HadesConfig::default(), call()).await;
+            let error = error.unwrap_err();
+            let code = crate::service::handler_error_code(&error);
+            assert_eq!(code, "CONFLICT", "{error_num}: {error}");
+        }
     }
 
     #[test]

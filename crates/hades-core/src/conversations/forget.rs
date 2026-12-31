@@ -6,7 +6,10 @@ use serde_json::{Value, json};
 
 use super::model::{ForgetParams, check_forget};
 use super::put::{cut, describe, drop_unnamed};
-use super::{CONVERSATIONS, PART_FILES, PART_PULLS, PARTS, PULLS, database_error, document_key};
+use super::{
+    CONVERSATIONS, PART_FILES, PART_PULLS, PARTS, PULLS, busy_is_conflict, database_error,
+    document_key,
+};
 use crate::db::ArangoPool;
 use crate::db::collections::CollectionProfile;
 use crate::dispatch::HandlerError;
@@ -27,6 +30,10 @@ const PART_PAGE: usize = 500;
 /// Each group of parts goes in a transaction of its own. A call that ends on the way
 /// has removed whole parts, and the same call again removes the rest.
 pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, HandlerError> {
+    forget_parts(pool, params).await.map_err(busy_is_conflict)
+}
+
+async fn forget_parts(pool: &ArangoPool, params: ForgetParams) -> Result<Value, HandlerError> {
     check_forget(&params)?;
     let conversation = params.conversation;
     let from = format!("{CONVERSATIONS}/{conversation}");
@@ -186,6 +193,37 @@ mod tests {
         for after in ["", &ids[499], &ids[999], &ids[1_499]] {
             let sent = mock.event("POST cursor").await;
             assert_eq!(sent["bindVars"]["after"], after);
+        }
+    }
+
+    /// A lock that was not free in time (18) and rows that another call wrote (1200) are
+    /// worth the same call again, which `CONFLICT` says.
+    #[tokio::test]
+    async fn a_busy_database_is_a_conflict() {
+        for error_num in [18, 1200] {
+            let busy = || Reply {
+                status: 500,
+                body: json!({"error": true, "code": 500, "errorNum": error_num,
+                    "errorMessage": "planted"}),
+                gate: None,
+            };
+            let conversation = "0".repeat(32);
+            let id = format!("{DOCUMENTS}/{}", document_key(&conversation, "t0001"));
+            // At the first query, and where the transaction begins.
+            let begin = vec![
+                page(json!([id])),
+                Reply::page(json!({"result": []})),
+                busy(),
+            ];
+            for replies in [vec![busy()], begin] {
+                let mock = Mock::new(replies).await;
+                let params = json!({"conversation": conversation});
+                let params: ForgetParams = serde_json::from_value(params).unwrap();
+                let error = forget(&mock.pool, params).await.unwrap_err();
+                let code = crate::service::handler_error_code(&error);
+                assert_eq!(code, "CONFLICT", "{error_num}: {error}");
+                assert!(!error.to_string().contains("planted"), "{error}");
+            }
         }
     }
 }
