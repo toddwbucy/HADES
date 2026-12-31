@@ -1,7 +1,7 @@
 //! Async graph-aware batch prefetcher for RGCN training.
 //!
 //! Provides tensor serialization (safetensors), edge splitting,
-//! negative sampling, memory-mapped graph access, async double-buffered
+//! negative sampling, reading graph files, async double-buffered
 //! prefetching, and a training orchestrator for the training pipeline.
 
 pub mod orchestrator;
