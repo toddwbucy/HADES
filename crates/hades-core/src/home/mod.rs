@@ -35,7 +35,11 @@ pub mod view;
 
 pub use apply::apply;
 pub use choose::{choices, choose};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use forget::purge_after_for_test;
 pub use forget::{FORGET_PAGE, forget};
+pub(crate) use ingest::end_dead_reads;
 pub use ingest::{HomeRead, ingest};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]

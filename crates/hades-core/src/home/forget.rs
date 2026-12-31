@@ -6,26 +6,29 @@
 //! file, and a request can name nothing: it can only ask for the next page.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+#[cfg(feature = "test-support")]
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::choice::Choices;
-use super::choose::{choices, statement};
+use super::choose::{choices, choices_held, statement};
 use super::covered::{Upload, above, upload_of};
-use super::links::{Purged, READINGS_AT_ONCE, links_to, purge_reading};
+use super::links::{Purged, READINGS_AT_ONCE, links_to, purge_reading_while};
 use super::list::{SERVER_BYTES, folders_of, parent_of, read_error};
 use super::model::ForgetParams;
 use super::names::{Tried, names_left};
 use super::put::paired;
 use super::rules::valid_key;
 use super::{
-    CONTAINS, FILES, FOLDERS, MAX_NAME_BYTES, READING, ROOT_KEY, database_error, in_transaction,
+    CHOICES, CONTAINS, FILES, FOLDERS, MAX_NAME_BYTES, READING, ROOT_KEY, database_error,
+    in_transaction,
 };
 use crate::conversations;
 use crate::db::query::{self, FoldLimits};
 use crate::db::{ArangoPool, crud};
-use crate::dispatch::HandlerError;
+use crate::dispatch::{HandlerError, Held};
 use crate::ingest_jobs::records;
 
 /// Readings that one call handles.
@@ -34,6 +37,9 @@ pub const FORGET_PAGE: usize = 50;
 const LOOKED_AT: usize = 2_000;
 /// No new reading is started after this.
 const BUDGET: Duration = Duration::from_secs(30);
+/// How often one file is looked at again because the choices changed under its
+/// removal. After that it stays for a later call.
+const LOOKS: u32 = 3;
 /// A cleanup holds the read lock for a moment too.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
@@ -105,23 +111,15 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
         let mut kept = !hang.is_empty() && !params.with_links;
         let mut out_of_graph = Vec::new();
         if !params.dry_run && !kept {
-            // Somebody can have chosen it since the page was read. `choose` does not wait
-            // for this call, so a choice between this look and the removal comes too late
-            // for the reading. The edge goes then too, and the next read reads the file.
-            if loose_now(pool, &one.key).await? != Some(one.why) {
+            let Some(purged) = purge_loose(pool, &one, params.with_links).await? else {
                 last.clone_from(&one.key);
                 continue;
-            }
-            for id in &one.readings {
-                match purge_reading(pool, &one.key, id, params.with_links).await? {
-                    // Made after they were counted.
-                    Purged::Linked(new) => {
-                        kept = true;
-                        hang.extend(new);
-                    }
-                    Purged::Removed(_) | Purged::Absent => out_of_graph.push(id.clone()),
-                    Purged::NotOurs => {}
-                }
+            };
+            out_of_graph = purged.out_of_graph;
+            // Links made after they were counted.
+            if !purged.linked.is_empty() {
+                kept = true;
+                hang.extend(purged.linked);
             }
         }
         kept_for_links += u64::from(kept);
@@ -160,6 +158,98 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
     Ok(reply)
 }
 
+/// What [`purge_loose`] did with the readings of one file.
+#[derive(Default)]
+struct PurgedFile {
+    /// The ids that no row has now.
+    out_of_graph: Vec<String>,
+    /// The authored links that kept a reading.
+    linked: BTreeMap<String, u64>,
+}
+
+/// Remove the readings of a file, only while it is as loose as the page found it.
+/// `None` when it is not: then it stays.
+///
+/// `choose` does not wait for a whole call, so the person can choose the file at any
+/// moment of it. Each removal is therefore held to the choices that the last look read,
+/// in the query that removes. When they changed, the file is looked at again.
+async fn purge_loose(
+    pool: &ArangoPool,
+    one: &Loose,
+    with_links: bool,
+) -> Result<Option<PurgedFile>, HandlerError> {
+    let mut purged = PurgedFile::default();
+    let (mut why, mut rows) = loose_now(pool, &one.key).await?;
+    let mut looks = 1;
+    let mut ids = one.readings.iter().peekable();
+    while why == Some(one.why) {
+        let Some(id) = ids.peek() else {
+            return Ok(Some(purged));
+        };
+        let held = Held {
+            collection: CHOICES,
+            rows: &rows,
+        };
+        match purge_reading_while(pool, &one.key, id, with_links, Some(&held)).await? {
+            Purged::Outdated if looks == LOOKS => break,
+            Purged::Outdated => {
+                (why, rows) = loose_now(pool, &one.key).await?;
+                looks += 1;
+                continue;
+            }
+            Purged::Linked(new) => purged.linked.extend(new),
+            Purged::Removed(_) | Purged::Absent => purged.out_of_graph.push((*id).clone()),
+            Purged::NotOurs => {}
+        }
+        ids.next();
+    }
+    // Some of its readings can be out already.
+    if !purged.out_of_graph.is_empty() {
+        unread(pool, &one.key).await?;
+    }
+    Ok(None)
+}
+
+/// The removal of one reading with `between` run after the choices were looked at, so
+/// that a test against a database can change them there.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub async fn purge_after_for_test(
+    pool: &ArangoPool,
+    file: &str,
+    id: &str,
+    between: impl Future<Output = ()>,
+) -> Result<Purged, HandlerError> {
+    let (_, rows) = choices_held(pool).await?;
+    between.await;
+    let held = Held {
+        collection: CHOICES,
+        rows: &rows,
+    };
+    purge_reading_while(pool, file, id, false, Some(&held)).await
+}
+
+/// Take the hash off the edge of a file that stays and has lost a reading, so that the
+/// next read reads it.
+async fn unread(pool: &ArangoPool, file: &str) -> Result<(), HandlerError> {
+    let file = file.to_owned();
+    in_transaction(
+        pool,
+        &[FILES, READING],
+        &[],
+        "marking a file to be read again",
+        move |db| async move {
+            let edge = format!(
+                "FOR e IN {READING} FILTER e._key == @key UPDATE e WITH {{hash: null}} IN {READING}"
+            );
+            statement(&db, &edge, json!({"key": file})).await?;
+            statement(&db, &no_text(), json!({"key": file})).await?;
+            Ok(())
+        },
+    )
+    .await
+}
+
 /// Say on the edge of a file whose reading is out that no text is there. It keeps the ids
 /// as old ones, for the names that are still to go: `links::purge_old` tries them again.
 async fn only_names(pool: &ArangoPool, file: &str) -> Result<(), HandlerError> {
@@ -193,14 +283,18 @@ fn no_text() -> String {
     )
 }
 
-/// Why the reading of this file may go, by its row and the choices as they are now.
-async fn loose_now(pool: &ArangoPool, file: &str) -> Result<Option<&'static str>, HandlerError> {
-    let choices = choices(pool).await?;
+/// Why the reading of this file may go, by its row and the choices as they are now, and
+/// the rows of those choices.
+async fn loose_now(
+    pool: &ArangoPool,
+    file: &str,
+) -> Result<(Option<&'static str>, Value), HandlerError> {
+    let (choices, held) = choices_held(pool).await?;
     let aql = format!("FOR k IN @keys {}", loose_aql());
     let mut rows = rows_of(pool, &aql, json!({"keys": [file]})).await?;
     let ways = above(pool, &folders_of(&rows), &choices).await?;
     let row = rows.pop_front().unwrap_or_default();
-    Ok(why_loose(&row, ways.get(parent_of(&row)), &choices))
+    Ok((why_loose(&row, ways.get(parent_of(&row)), &choices), held))
 }
 
 /// What decides about the file with the key `k`, and the ids on its edge.
@@ -537,6 +631,159 @@ mod tests {
         }
         let again = mock.event("POST cursor").await;
         assert_eq!(again["bindVars"], json!({"keys": [key]}));
+        assert!(mock.events.try_recv().is_err());
+    }
+
+    fn choice_row(rule: &str, rev: &str) -> Value {
+        json!({"key": format!("root-{rule}"), "node": "root", "rule": rule, "patterns": [],
+            "rev": rev})
+    }
+
+    fn value(row: Value) -> Reply {
+        Reply::page(json!({"result": [row], "hasMore": false}))
+    }
+
+    /// What one purge of a document asks before its own query: whose it is, and what
+    /// hangs on it. The mock answers by itself that there are no figure collections.
+    fn before_a_purge() -> Vec<Reply> {
+        vec![
+            value(json!({"source": crate::home::HOME_SOURCE})),
+            Reply::page(json!({"result": []})),
+        ]
+    }
+
+    async fn purge_query(mock: &mut Mock) -> Value {
+        for event in ["POST cursor", "GET collection"] {
+            mock.event(event).await;
+        }
+        mock.event("POST cursor").await
+    }
+
+    fn fixture(dir: &tempfile::TempDir) -> ForgetParams {
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(dir.path(), private).unwrap();
+        let limits = FileLimits {
+            max_file: 1_000,
+            max_user: 1 << 20,
+            reserve: 0,
+        };
+        ForgetParams {
+            files: Some(UserFiles::for_database(dir.path(), "fixture", limits).unwrap()),
+            ..ForgetParams::default()
+        }
+    }
+
+    /// The person chooses the file after the last look at the choices, when the
+    /// delete is already on its way. The delete itself has to see it.
+    #[tokio::test]
+    async fn a_choice_made_just_before_the_delete_keeps_the_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "0a".repeat(16);
+        let id = format!("documents/{key}");
+        let row = json!({"_key": key, "there": true, "present": true, "name": "a.md",
+            "parent": ROOT_KEY, "ext": "md", "route": "document", "size": 5, "link": false,
+            "readings": [id]});
+        let excluded = choice_row("exclude", "r1");
+        let mut replies = vec![
+            page_of(json!([excluded])),
+            page_of(json!([row])),
+            Reply::page(json!({"result": []})),
+            // The last look: still not chosen.
+            page_of(json!([excluded])),
+            page_of(json!([row])),
+        ];
+        replies.extend(before_a_purge());
+        replies.extend([
+            // The person chose it: the delete finds other choices and removes nothing.
+            value(json!({"same": false, "metadata": 0, "chunks": 0, "embeddings": 0})),
+            page_of(json!([choice_row("include", "r2")])),
+            page_of(json!([row])),
+        ]);
+        let mut mock = Mock::new(replies).await;
+        let told = forget(&mock.pool, fixture(&dir)).await.unwrap();
+        assert_eq!(
+            (&told["removed"], &told["readings"]),
+            (&json!(0), &json!([])),
+            "{told}"
+        );
+        for event in [
+            "POST cursor",
+            "POST cursor",
+            "GET collection",
+            "POST cursor",
+            "POST cursor",
+        ] {
+            mock.event(event).await;
+        }
+        let purge = purge_query(&mut mock).await;
+        let aql = purge["query"].as_str().unwrap();
+        // It reads the choices, writes to their collection so that `choose` waits for
+        // it, and every removal depends on what it read.
+        assert!(aql.contains("REMOVE k IN @@held"), "{aql}");
+        assert_eq!(
+            aql.matches("FILTER same REMOVE ").count() + 1,
+            aql.matches(" REMOVE ").count(),
+            "{aql}"
+        );
+        assert_eq!(purge["bindVars"]["@held"], "home_choices");
+        assert_eq!(purge["bindVars"]["rows"], json!([["root-exclude", "r1"]]));
+        for event in ["POST cursor", "POST cursor"] {
+            mock.event(event).await;
+        }
+        assert!(mock.events.try_recv().is_err());
+    }
+
+    /// A file with two readings is chosen after the first is out. The second stays,
+    /// and the edge no longer says that the file was read.
+    #[tokio::test]
+    async fn a_choice_between_two_deletes_leaves_the_file_to_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "0a".repeat(16);
+        let id = format!("documents/{key}");
+        let row = json!({"_key": key, "there": true, "present": true, "name": "a.md",
+            "parent": ROOT_KEY, "ext": "md", "route": "document", "size": 5, "link": false,
+            "readings": [id, id]});
+        let mut replies = vec![
+            page_of(json!([])),
+            page_of(json!([row])),
+            Reply::page(json!({"result": []})),
+            page_of(json!([])),
+            page_of(json!([row])),
+        ];
+        replies.extend(before_a_purge());
+        replies.push(value(json!({"same": true, "metadata": 1})));
+        replies.extend(before_a_purge());
+        replies.extend([
+            value(json!({"same": false, "metadata": 0})),
+            page_of(json!([choice_row("include", "r2")])),
+            page_of(json!([row])),
+            // The transaction that takes the hash off the edge.
+            Reply::page(json!({"result": {"id": "123"}})),
+            value(Value::Null),
+            value(Value::Null),
+            Reply::page(json!({"result": {"status": "committed"}})),
+        ]);
+        let mut mock = Mock::new(replies).await;
+        let told = forget(&mock.pool, fixture(&dir)).await.unwrap();
+        assert_eq!(told["removed"], 0, "{told}");
+        for event in [
+            "POST cursor",
+            "POST cursor",
+            "GET collection",
+            "POST cursor",
+            "POST cursor",
+        ] {
+            mock.event(event).await;
+        }
+        purge_query(&mut mock).await;
+        purge_query(&mut mock).await;
+        for event in ["POST cursor", "POST cursor", "POST transaction/begin"] {
+            mock.event(event).await;
+        }
+        let edge = mock.event("POST cursor").await;
+        assert!(edge["query"].as_str().unwrap().contains("hash: null"));
+        mock.event("POST cursor").await;
+        mock.event("PUT transaction/123").await;
         assert!(mock.events.try_recv().is_err());
     }
 }
