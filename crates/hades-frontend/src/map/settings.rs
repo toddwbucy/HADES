@@ -37,9 +37,11 @@ use crate::mcp_client::{check_not_writable, check_owner, effective_user};
 ///   folder screen writes them, and a folder can be deleted or renamed since.
 ///   `not_mapped` stands only beside `mapped`.
 /// - An entry of `not_mapped` below a folder of `mapped` that is there must name
-///   something that is there. If not, the run stops, as for `private`: a renamed
-///   folder would go on the map under its marked parent. The nearest entry of
-///   `mapped` above it counts. One that names a file keeps that file here.
+///   something that is there, and not a link. If not, the run stops, as for
+///   `private`: a renamed or moved folder would go on the map under a marked
+///   parent. Any entry of `mapped` above it counts. One that names a file keeps
+///   that file here. A line that ends with [`KEY_COMMENT`] is the viewer's and
+///   stops nothing.
 /// - A `.git` folder is not taken in `private` or `closed`, and neither is its
 ///   `info`. The folder that holds the `.git` is.
 /// - A comment stands on a line of its own, or after a value in quotes. A name
@@ -76,6 +78,10 @@ pub struct Settings {
     /// them here.
     #[serde(skip)]
     pub(crate) apart: Vec<String>,
+    /// Not of the file: the entries of `not_mapped` that the viewer added for key
+    /// folders, as their lines say.
+    #[serde(skip)]
+    pub(crate) added: Vec<String>,
 }
 
 /// Reads the settings file, or gives the empty settings when none is named.
@@ -106,7 +112,14 @@ pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
     let text = String::from_utf8(bytes)
         .ok()
         .with_context(|| format!("the settings file {at} is not UTF-8 text"))?;
-    match doubtful_line(&text) {
+    parse_settings(&text, path)
+}
+
+/// [`load_settings`] of a text that is not in a file yet. `path` is the file that
+/// it is, or will be, for the messages.
+pub(crate) fn parse_settings(text: &str, path: &Path) -> anyhow::Result<Settings> {
+    let at = path.display();
+    match doubtful_line(text) {
         Some((line, Doubt::Comment)) => anyhow::bail!(
             "the settings file {at}: line {line} holds a space and # after a value. A \
              comment goes on a line of its own, and a name with ' #' in it is written \
@@ -130,7 +143,7 @@ pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
     }
     // First what the three lists below would not tell. A text of another shape is
     // refused by them. An `Option`, because a file with only comments is a `null`.
-    if let Ok(lists) = serde_yaml::from_str::<Option<BTreeMap<String, serde_yaml::Value>>>(&text) {
+    if let Ok(lists) = serde_yaml::from_str::<Option<BTreeMap<String, serde_yaml::Value>>>(text) {
         let lists = lists.unwrap_or_default();
         anyhow::ensure!(
             !lists.is_empty(),
@@ -166,7 +179,7 @@ pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
             "the settings file {at}: conversations has no value. It names one folder"
         );
     }
-    let mut settings = match serde_yaml::from_str::<Settings>(&text) {
+    let mut settings = match serde_yaml::from_str::<Settings>(text) {
         Ok(settings) => settings,
         Err(error) => {
             let line = error.location().map_or(String::new(), |place| {
@@ -207,7 +220,23 @@ pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
         *folder = literal_place(folder)
             .with_context(|| format!("the settings file {at}: the folder conversations"))?;
     }
+    settings.added = added_by_the_viewer(text);
     Ok(settings)
+}
+
+/// What the line of an entry of `not_mapped` ends with when the viewer added it for
+/// a key folder. The parser drops comments, so the lines are read for it.
+pub(crate) const KEY_COMMENT: &str = "  # key folder, added by the viewer";
+
+/// The entries of the lines that end with [`KEY_COMMENT`], as the viewer writes
+/// them: one quoted text each.
+fn added_by_the_viewer(text: &str) -> Vec<String> {
+    let of = |line: &str| {
+        let value = line.strip_suffix(KEY_COMMENT)?.trim_start();
+        let value = serde_json::from_str::<String>(value.strip_prefix("- ")?).ok()?;
+        literal_path(&value).ok()
+    };
+    text.lines().filter_map(of).collect()
 }
 
 /// [`literal_path`], which may also start at `/` or with `~/`. Joined to the home
@@ -347,19 +376,23 @@ impl Settings {
     ///
     /// An entry of `not_mapped` that names a folder gives its identity, as a private
     /// one does. One in doubt is an error ([`Settings::not_mapped_in_doubt`]).
-    pub(super) fn check_folders(&self, root: &Path) -> anyhow::Result<Marked> {
+    pub(crate) fn check_folders(&self, root: &Path) -> anyhow::Result<Marked> {
         let mut marked = self.check_private_and_closed(root)?;
         let doubt = self.not_mapped_in_doubt(root);
-        if let Some(index) = doubt
-            .context("the settings: an entry of not_mapped cannot be read")?
-            .first()
-        {
-            anyhow::bail!(
-                "the settings: entry {} of not_mapped is not there, and the marked folder above \
-                 it is. It may have a new name, which would go on the map. Correct the entry, or \
+        let doubt = doubt.context("the settings: an entry of not_mapped cannot be read")?;
+        match doubt.first() {
+            None => {}
+            Some((index, Stale::Gone)) => anyhow::bail!(
+                "the settings: entry {} of not_mapped is not there, and a marked folder above it \
+                 is. It may have a new name, which would go on the map. Correct the entry, or \
                  take it off the list if the folder is gone",
                 index + 1
-            );
+            ),
+            Some((index, Stale::Link)) => anyhow::bail!(
+                "the settings: entry {} of not_mapped is a link. The entry must name the real \
+                 folder, which would otherwise go on the map",
+                index + 1
+            ),
         }
         for (index, entry) in self.not_mapped.iter().enumerate() {
             let found = folder_if_there(root, entry).with_context(|| {
@@ -374,22 +407,26 @@ impl Settings {
         Ok(marked)
     }
 
-    /// The places in `not_mapped`, by their index, that name nothing although the
-    /// marked folder above them is there. The folder that was meant would go on the map.
-    pub(crate) fn not_mapped_in_doubt(&self, root: &Path) -> io::Result<Vec<usize>> {
+    /// The entries of `not_mapped`, by their index, that may no longer name the
+    /// folder that was meant, which would then go on the map.
+    pub(crate) fn not_mapped_in_doubt(&self, root: &Path) -> io::Result<Vec<(usize, Stale)>> {
         let mut doubt = Vec::new();
         for (index, entry) in self.not_mapped.iter().enumerate() {
-            let above = |mark: &&String| {
-                let rest = entry.strip_prefix(mark.as_str());
-                rest.is_some_and(|rest| rest.starts_with('/'))
-            };
-            let marks = self.mapped.iter().flatten();
-            let Some(mark) = marks.filter(above).max_by_key(|mark| mark.len()) else {
+            // The person's own line of the same place counts beside an added one.
+            let times = |list: &[String]| list.iter().filter(|other| *other == entry).count();
+            if times(&self.added) >= times(&self.not_mapped) {
                 continue;
-            };
-            // With the marked folder gone, there is nothing to hide.
-            if folder_if_there(root, mark)?.is_some() && !is_there(root, entry)? {
-                doubt.push(index);
+            }
+            // Any mark above: a renamed folder goes on the map through it. With
+            // none of them there, there is nothing to hide.
+            let mut marked = false;
+            for mark in self.mapped.iter().flatten() {
+                let rest = entry.strip_prefix(mark.as_str());
+                let above = rest.is_some_and(|rest| rest.starts_with('/'));
+                marked = marked || (above && folder_if_there(root, mark)?.is_some());
+            }
+            if marked && let Some(why) = doubt_at(root, entry)? {
+                doubt.push((index, why));
             }
         }
         Ok(doubt)
@@ -441,7 +478,7 @@ impl Settings {
 
     /// [`Settings::check_folders`] without the marks of the map, which the reader of
     /// conversations does not look at.
-    pub(super) fn check_private_and_closed(&self, root: &Path) -> anyhow::Result<Marked> {
+    pub(crate) fn check_private_and_closed(&self, root: &Path) -> anyhow::Result<Marked> {
         let mut born = Vec::new();
         let mut identities = |list: &str, entries: &[String]| {
             let mut found = Vec::new();
@@ -487,9 +524,9 @@ impl Settings {
 /// case or Unicode form finds `Secret` under `secret`, and a bind mount shows
 /// one folder under two names.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct Marked {
-    pub(super) closed: Vec<Identity>,
-    pub(super) private: Vec<Identity>,
+pub(crate) struct Marked {
+    pub(crate) closed: Vec<Identity>,
+    pub(crate) private: Vec<Identity>,
     /// Of the entries of `not_mapped` that name a folder.
     pub(super) not_mapped: Vec<Identity>,
     /// See [`Settings::disks_on_the_way`].
@@ -510,11 +547,11 @@ impl Marked {
     }
 }
 
-pub(super) type Identity = (u64, u64);
+pub(crate) type Identity = (u64, u64);
 
 /// The identity and birth time of the folder at `path` below `root`, reached without
 /// a link. `None` when it names no folder that this user can look at.
-pub(super) fn folder_if_there(
+pub(crate) fn folder_if_there(
     root: &Path,
     path: &str,
 ) -> io::Result<Option<(Identity, Option<String>)>> {
@@ -564,30 +601,40 @@ pub(super) fn may_be_there(root: &Path, path: &str) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Whether something is at `path` below `root`, reached through real folders. What
-/// may not be looked at is there: nothing of it can be sent either.
-fn is_there(root: &Path, path: &str) -> io::Result<bool> {
+/// Why an entry of `not_mapped` may not name its folder any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stale {
+    Gone,
+    /// A folder that was moved, with a link left in its place, is somewhere else
+    /// under another name.
+    Link,
+}
+
+/// What is at `path` below `root`, reached through real folders. A plain file is
+/// there. So is what may not be looked at: nothing of it can be sent either.
+fn doubt_at(root: &Path, path: &str) -> io::Result<Option<Stale>> {
     let mut at = root.to_path_buf();
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
         at.push(part);
         let last = parts.peek().is_none();
         match at.symlink_metadata() {
-            Ok(meta) if !last && !meta.is_dir() => return Ok(false),
+            Ok(meta) if last && meta.is_symlink() => return Ok(Some(Stale::Link)),
+            Ok(meta) if !last && !meta.is_dir() => return Ok(Some(Stale::Gone)),
             Ok(_) => {}
             Err(error)
                 if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
             {
-                return Ok(false);
+                return Ok(Some(Stale::Gone));
             }
-            Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(true),
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(None),
             Err(error) => return Err(error),
         }
     }
-    Ok(true)
+    Ok(None)
 }
 
-pub(super) fn identity(meta: &Metadata) -> Identity {
+pub(crate) fn identity(meta: &Metadata) -> Identity {
     (meta.dev(), meta.ino())
 }
 
@@ -1311,17 +1358,44 @@ mod tests {
         for (mapped, not_mapped) in [
             // The marked folder above is gone too.
             (&["gone"][..], "gone/Secret"),
-            // The nearest one above is the one that counts.
-            (&["a", "a/gone"], "a/gone/Secret"),
             // No mark above it.
             (&["a/Secret"], "b/Secret"),
             (&[], "Secret"),
-            // A file, and a link: both stay here.
+            // A file stays here.
             (&["a"], "a/Secret/f.md"),
-            (&["a"], "a/link"),
         ] {
             check(mapped, &[not_mapped]).expect(not_mapped);
         }
+        // Renamed, `a/gone` goes on the map through the mark on `a`.
+        let error = check(&["a", "a/gone"], &["a/gone/Secret"]).unwrap_err();
+        assert!(format!("{error:#}").contains("entry 1 of not_mapped"));
+        // A folder that was moved, with a link left in its place.
+        let error = check(&["a"], &["a/link"]).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("entry 1 of not_mapped is a link"), "{error}");
+        assert!(error.contains("the real folder"), "{error}");
+    }
+
+    /// The viewer writes these lines itself, from what is on the disk, and makes
+    /// them again at each write. The walk follows no link.
+    #[test]
+    fn a_line_that_the_viewer_added_for_a_key_folder_stops_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/real")).unwrap();
+        std::os::unix::fs::symlink("real", dir.path().join("a/link")).unwrap();
+        let text = |comment: &str| {
+            format!("mapped:\n- a\nnot_mapped:\n- \"a/link\"{comment}\n- \"a/gone\"{comment}\n")
+        };
+        let read = |comment| {
+            let settings = parse_settings(&text(comment), Path::new("map.yaml")).unwrap();
+            settings.check_folders(dir.path())
+        };
+        read(KEY_COMMENT).unwrap();
+        read("").unwrap_err();
+        // The person's own line of the same place still counts.
+        let own = format!("{}- a/gone\n", text(KEY_COMMENT));
+        let settings = parse_settings(&own, Path::new("map.yaml")).unwrap();
+        settings.check_folders(dir.path()).unwrap_err();
     }
 
     /// A disk that a mark goes through takes no mark from above, so only the way goes.

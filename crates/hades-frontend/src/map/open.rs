@@ -531,4 +531,25 @@ mod tests {
         assert!(!may("a/disk/file.md"));
         assert!(may("a/disk/sub/x.md"));
     }
+
+    #[test]
+    fn a_not_mapped_folder_that_becomes_a_link_stops_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["a/b/x.md", "a/y.md"] {
+            put(dir.path(), path, "text");
+        }
+        let now = || {
+            Ok(Settings {
+                mapped: Some(vec!["a".into()]),
+                not_mapped: vec!["a/b".into()],
+                ..Settings::default()
+            })
+        };
+        let walk = walk_for_tests(dir.path(), &now().unwrap()).unwrap();
+        let gate = Gate::new(dir.path(), &walk, &now).unwrap();
+        fs::rename(dir.path().join("a/b"), dir.path().join("a/c")).unwrap();
+        std::os::unix::fs::symlink("c", dir.path().join("a/b")).unwrap();
+        let error = format!("{:#}", gate.open(entry(&walk, "a/y.md")).unwrap_err());
+        assert!(error.contains("is a link"), "{error}");
+    }
 }
