@@ -2103,4 +2103,66 @@ pub(crate) mod tests {
             ["claude", "d", "m", "memory", "n", "p", "plans", "projects"]
         );
     }
+
+    /// The folder went to `.claude` and a new one took its place: what was mapped
+    /// there goes as private, but for the plans and the memory of a project.
+    #[tokio::test]
+    async fn rows_of_a_folder_that_became_claude_are_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for file in [
+            "todos/t",
+            "plans/p",
+            "projects/n/memory/m",
+            "projects/n/t",
+            "s",
+        ] {
+            put(root, &format!("d/claude/{file}"), "text");
+        }
+        let backend = InMemory::new();
+        let settings = marked(&["d"], &[]);
+        map_with(&backend, root, &settings).await;
+        std::fs::rename(root.join("d/claude"), root.join(".claude")).unwrap();
+        std::fs::create_dir(root.join("d/claude")).unwrap();
+        let before = backend.model.borrow().stored();
+        backend.applies.borrow_mut().clear();
+        let accepted = Asked {
+            allow_large_removal: true,
+            ..REAL
+        };
+        let seen = walk(root, &settings);
+        run(&backend, &seen, &settings, accepted).await.unwrap();
+        let applies = backend.applies.borrow();
+        let ops = applies
+            .iter()
+            .flat_map(|batch| batch["ops"].as_array().unwrap());
+        let mut said: Vec<(&str, &str)> = ops
+            .filter(|op| op["op"] == "gone")
+            .map(|op| {
+                let row = before
+                    .rows
+                    .iter()
+                    .find(|row| op["key"] == *row.key)
+                    .unwrap();
+                (row.name.as_str(), op["reason"].as_str().unwrap_or(""))
+            })
+            .collect();
+        said.sort_unstable();
+        let private = |name| (name, "private");
+        assert_eq!(
+            said,
+            [
+                ("m", ""),
+                ("memory", ""),
+                ("n", "private"),
+                ("p", ""),
+                ("plans", ""),
+                private("projects"),
+                private("s"),
+                private("t"),
+                private("t"),
+                private("todos"),
+            ]
+        );
+    }
 }

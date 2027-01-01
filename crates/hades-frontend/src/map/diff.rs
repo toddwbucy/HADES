@@ -8,7 +8,7 @@ use std::fmt;
 
 use serde_json::Value;
 
-use super::settings::{KeyWay, Place, Settings, holds_keys};
+use super::settings::{KeyWay, Place, Settings, claude_place, holds_keys};
 use super::walk::{Entry, Kind, Verdict, Walk, goes_only_on, join, on_the_way, verdict};
 use super::wire::{
     ROOT_KEY, RowKind, Stored, StoredRow, add_op, back_op, change_op, gone_op, move_op,
@@ -539,11 +539,14 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
         // Apart from private and closed: a row that only loses its mark counts for
         // the stop, because one misspelled entry of `mapped` does that to a tree.
         let mut unmarked = false;
-        let was = above.and_then(|folder| was_in_hidden(walk, rows, &entry_of, folder));
-        if let Some(hidden) = was {
+        let was = above.and_then(|folder| was_in_hidden(walk, rows, &entry_of, folder, &way));
+        if let Some(was) = was {
             stays = false;
-            by_settings |= hidden;
-            unmarked |= !hidden;
+            by_settings |= was != Was::Unmarked;
+            unmarked |= was == Was::Unmarked;
+            if was == Was::Private {
+                reason = "private";
+            }
         }
         // The folders that the walk met on the way down, and then those of the rows.
         let mut walked_way = Vec::new();
@@ -644,19 +647,33 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
     judged
 }
 
+/// What [`was_in_hidden`] found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Was {
+    Private,
+    Closed,
+    /// A folder of `not_mapped`.
+    Unmarked,
+}
+
 /// Whether what the map holds in the matched row `folder` is now in a private or
 /// closed folder. A new folder that took the place of a renamed one has its row,
 /// and what the row holds went with the renamed one.
 ///
-/// `Some(true)` for a private or closed folder, `Some(false)` for one of
-/// `not_mapped`.
+/// A folder that holds keys counts as a private one. `way` are the rows from the one that is
+/// asked about up to below `folder`, which [`claude_place`] judges by their names
+/// when a folder above them is `.claude` now.
 fn was_in_hidden(
     walk: &Walk,
     rows: &Rows<'_>,
     entry_of: &HashMap<usize, usize>,
     folder: usize,
-) -> Option<bool> {
+    way: &[usize],
+) -> Option<Was> {
     let mut at = Some(folder);
+    // The names below `at`, the deepest first.
+    let name = |row: &usize| rows.rows[*row].name.as_str();
+    let mut below: Vec<&str> = way.iter().map(name).collect();
     // A map with a ring in it is not walked for ever.
     for _ in 0..=rows.rows.len() {
         let folder = at?;
@@ -664,9 +681,17 @@ fn was_in_hidden(
         if let Some((dev, ino, btime)) = stored_identity(row) {
             let marked = &walk.marked;
             let is_in = |list| marked.holds(list, (dev, ino), btime);
-            if is_in(&marked.private) || is_in(&marked.closed) || marked.keys.contains(&(dev, ino))
-            {
-                return Some(true);
+            if is_in(&marked.private) || marked.keys.contains(&(dev, ino)) {
+                return Some(Was::Private);
+            }
+            if is_in(&marked.closed) {
+                return Some(Was::Closed);
+            }
+            if marked.claude.contains(&(dev, ino)) {
+                let down: Vec<&str> = below.iter().rev().copied().collect();
+                if claude_place(&down) != Place::On {
+                    return Some(Was::Private);
+                }
             }
             // The walk met this very folder, so it is in nothing that is hidden.
             let entry = entry_of.get(&folder).map(|entry| &walk.entries[*entry]);
@@ -676,9 +701,10 @@ fn was_in_hidden(
             // Only for one that the walk did not meet: a folder that is not mapped
             // can be the way to a mark, and what was deleted there keeps its text.
             if is_in(&marked.not_mapped) {
-                return Some(false);
+                return Some(Was::Unmarked);
             }
         }
+        below.push(&row.name);
         at = rows.by_key.get(row.parent.as_str()).copied();
     }
     None

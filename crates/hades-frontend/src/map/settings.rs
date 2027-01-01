@@ -301,11 +301,21 @@ pub(crate) fn holds_keys(place: &str) -> bool {
             if rest.len() < parts.len() || rest.iter().zip(&parts).any(|(a, b)| a != b) {
                 return false;
             }
-            let inside: Vec<&str> = rest[parts.len()..].iter().map(String::as_str).collect();
-            *folder != ".claude"
-                || !matches!(inside[..], ["plans", ..] | ["projects", _, "memory", ..])
+            *folder != ".claude" || claude_place(&rest[parts.len()..]) != Place::On
         })
     })
+}
+
+/// What may go in of the place `below` a `.claude` folder, given by its names: the
+/// plans and the memory of a project, and no more than the names on the way to a
+/// memory. The one rule for the walk, the comparison, the gate and choose.
+pub(crate) fn claude_place<S: AsRef<str>>(below: &[S]) -> Place {
+    let names: Vec<&str> = below.iter().map(AsRef::as_ref).collect();
+    match names[..] {
+        ["plans", ..] | ["projects", _, "memory", ..] => Place::On,
+        [] | ["projects"] | ["projects", _] => Place::Way,
+        _ => Place::Off,
+    }
 }
 
 /// The identities of the [`KEY_FOLDERS`] of `root`, with the folder's name in the
@@ -353,18 +363,13 @@ impl KeyWay {
             return (Self::default(), Place::Off);
         }
         if identity.is_some_and(|identity| claude.contains(&identity)) {
-            return (Self(Some(Vec::new())), Place::Way);
+            return (Self(Some(Vec::new())), claude_place::<&str>(&[]));
         }
         let Some(mut below) = self.0.clone() else {
             return (Self::default(), Place::On);
         };
         below.push(name.to_owned());
-        let names: Vec<&str> = below.iter().map(String::as_str).collect();
-        let place = match names[..] {
-            ["plans", ..] | ["projects", _, "memory", ..] => Place::On,
-            ["projects"] | ["projects", _] => Place::Way,
-            _ => Place::Off,
-        };
+        let place = claude_place(&below);
         (Self(Some(below)), place)
     }
 }
