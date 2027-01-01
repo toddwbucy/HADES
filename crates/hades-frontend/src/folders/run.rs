@@ -192,15 +192,89 @@ struct Totals {
     failed_total: u64,
     kept_for_links: u64,
     links_cut: u64,
+    mapped: map_run::Kinds,
     read: u64,
     removed: u64,
+    /// What the question said would go.
+    said: u64,
+    /// Of what the person agreed to: the files that were not removed.
+    stayed: u64,
+    /// Of the files that stay because of a link: the ones the question did not list.
+    new_links: u64,
+}
+
+fn counted(number: u64, one: &str) -> String {
+    match number {
+        1 => format!("1 {one}"),
+        _ => format!("{number} {one}s"),
+    }
 }
 
 fn files(number: u64) -> String {
-    match number {
-        1 => "1 file".into(),
-        _ => format!("{number} files"),
+    counted(number, "file")
+}
+
+/// "2 folders and 1 file", without a part that is zero.
+fn folders_and_files(folders: u64, files: u64) -> Option<String> {
+    let parts: Vec<String> = [(folders, "folder"), (files, "file")]
+        .into_iter()
+        .filter(|(number, _)| *number > 0)
+        .map(|(number, one)| counted(number, one))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" and "))
+}
+
+/// What the run did, and why less was removed than the question said.
+fn summary(totals: &Totals) -> String {
+    let mut lines = Vec::new();
+    let map = &totals.mapped;
+    if let Some(on) = folders_and_files(map.folders_on, map.files_on) {
+        lines.push(format!("Mapped {on}."));
     }
+    if let Some(off) = folders_and_files(map.folders_off, map.files_off) {
+        lines.push(format!("Took {off} off the map."));
+    }
+    if totals.read > 0 {
+        lines.push(format!("Read {}.", files(totals.read)));
+    }
+    if totals.removed > 0 {
+        lines.push(format!(
+            "Removed what was read of {}.",
+            files(totals.removed)
+        ));
+    }
+    let short = totals.said.saturating_sub(totals.removed);
+    if short > 0 {
+        let linked = short.min(totals.new_links);
+        let stayed = (short - linked).min(totals.stayed);
+        let were = |number| if number == 1 { "was" } else { "were" };
+        let mut why = Vec::new();
+        if linked > 0 {
+            let stay = if linked == 1 { "stays" } else { "stay" };
+            why.push(format!("{linked} {stay} because of a link"));
+        }
+        if stayed > 0 {
+            why.push(format!("{stayed} {} not removed", were(stayed)));
+        }
+        let gone = short - linked - stayed;
+        if gone > 0 {
+            why.push(format!("{gone} {} not there any more", were(gone)));
+        }
+        let last = why.pop().unwrap_or_default();
+        let why = match why.is_empty() {
+            true => last,
+            false => format!("{}, and {last}", why.join(", ")),
+        };
+        lines.push(format!("The question said {}: {why}.", totals.said));
+    }
+    if lines.is_empty() {
+        let none = match totals.failed_total {
+            0 => "Nothing had to change.",
+            _ => "No file was read.",
+        };
+        lines.push(none.into());
+    }
+    lines.join(" ")
 }
 
 /// Runs to the end, and leaves in the slot what happened.
@@ -219,15 +293,12 @@ pub async fn execute<B: MapBackend>(folders: Arc<Folders<B>>, computed: Computed
     }
     let failed_total = totals.failed_total.max(totals.failed.len() as u64);
     totals.failed.truncate(MAX_FAILED);
+    let said = summary(&totals);
     folders.slot.change(|run| {
         run.running = false;
         if error.is_none() {
             run.part = "done";
-            run.summary = format!(
-                "Read {} and removed what was read of {}.",
-                files(totals.read),
-                files(totals.removed)
-            );
+            run.summary = said;
         }
         run.error = error;
         run.failed = totals.failed;
@@ -277,6 +348,16 @@ async fn parts<B: MapBackend>(
     };
     let mut mapped = map_run::run(backend, &walk, &settings, asked).await?;
     totals.links_cut += mapped.taken_back.links_cut;
+    totals.removed += mapped.taken_back.readings;
+    totals.mapped = std::mem::take(&mut mapped.sent.kinds);
+    let mapped_left = mapped.readings_left;
+    let planned = &computed.plan.remove;
+    if yes.confirmed {
+        totals.said += planned.unmapped + planned.not_embedded;
+    }
+    if yes.remove_gone {
+        totals.said += planned.gone;
+    }
     // The page shows the deleted files itself, and `kept` names a command for them.
     let gone = std::mem::take(&mut mapped.gone_and_read);
     note(slot, report::kept(&mapped));
@@ -314,7 +395,12 @@ async fn parts<B: MapBackend>(
         part(slot, "read", None);
         let mut read = ReadSummary::default();
         let told = ingest::read(backend, None, &|_| {}, &mut read).await;
-        totals.read = read.documents.read + read.code.read;
+        // A file that the graph held already was read all the same.
+        totals.read = [&read.documents, &read.code]
+            .iter()
+            .map(|half| half.read + half.unchanged)
+            .sum();
+        totals.removed += read.withheld.readings;
         totals.links_cut += read.withheld.links_cut;
         if ingest::name_the_failed(backend, home, &walk, &again, &mut read)
             .await
@@ -344,7 +430,12 @@ async fn parts<B: MapBackend>(
     }
 
     part(slot, "remove", None);
-    remove(backend, computed, yes, totals, slot).await
+    remove(backend, computed, yes, totals, slot).await?;
+    // What the backend could not yet take back is still there.
+    if mapped_left {
+        totals.stayed = totals.said;
+    }
+    Ok(())
 }
 
 /// What `home_forget` would take: by why, and by whether a link ends there. In the
@@ -421,7 +512,7 @@ async fn remove<B: MapBackend>(
             not_chosen,
         };
         let ended = forget::forget(backend, asked, &mut told).await;
-        totals.removed = told.removed;
+        totals.removed += told.removed;
         totals.kept_for_links = if with_links {
             told.kept_for_links
         } else {
@@ -435,6 +526,13 @@ async fn remove<B: MapBackend>(
         }
         ended?;
     }
+    totals.new_links = totals.kept_for_links.saturating_sub(planned.linked);
+    // The two groups without a link.
+    totals.stayed = [0, 2]
+        .into_iter()
+        .filter(|at| agreed[*at] && !removed[*at])
+        .map(|at| found[at])
+        .sum();
     if (0..4).any(|at| found[at] > 0 && agreed[at] && !removed[at]) {
         let why = if gone + gone_linked > 0 && !yes.remove_gone {
             "Not everything was removed: the backend removes what is not embedded only together \

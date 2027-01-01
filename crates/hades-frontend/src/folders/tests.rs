@@ -36,6 +36,8 @@ struct Backend {
     /// The files that have an edge to what a read of them stored, or tried to, with
     /// their names. The backend goes by these edges and not by the rows.
     edges: Mutex<BTreeMap<String, String>>,
+    /// The report of the last job, as `hades-cli`'s `home_read` writes it.
+    report: Mutex<Value>,
     /// The names of the files whose read fails.
     fails: Mutex<HashSet<String>>,
     /// The links that end at what was read of a file.
@@ -54,6 +56,7 @@ impl Default for Backend {
             calls: Mutex::default(),
             held: Mutex::default(),
             edges: Mutex::default(),
+            report: Mutex::default(),
             fails: Mutex::default(),
             links: Mutex::default(),
             gate: Semaphore::new(1_000),
@@ -143,20 +146,32 @@ impl MapBackend for Backend {
         let _open = self.gate.acquire().await.unwrap();
         let revision = arguments["revision"].as_u64().unwrap();
         let ops = arguments["ops"].as_array().unwrap();
-        // An edge of a row that the settings take off leaves with it.
+        // What was read of a row that the settings take off goes with it, and the
+        // reply says of how many files.
+        let read: Vec<String> = self
+            .stored()
+            .rows
+            .into_iter()
+            .filter(|row| row.is_read())
+            .map(|row| row.key)
+            .collect();
+        let mut withheld = 0;
         for op in ops.iter().filter(|op| op.get("reason").is_some()) {
-            self.edges
-                .lock()
-                .unwrap()
-                .remove(op["key"].as_str().unwrap());
+            let key = op["key"].as_str().unwrap();
+            let edge = self.edges.lock().unwrap().remove(key).is_some();
+            withheld += u64::from(edge || read.iter().any(|read| read == key));
         }
         let mut model = self.model.lock().unwrap();
-        model
+        let mut reply = model
             .apply_batch(revision, ops)
             .map_err(|message| ToolError {
                 code: "INVALID_PARAMS".into(),
                 message,
-            })
+            })?;
+        if withheld > 0 {
+            reply["withheld"] = json!({"readings": withheld, "links_cut": 0});
+        }
+        Ok(reply)
     }
 
     async fn choose(&self, arguments: Value) -> Result<Value, ToolError> {
@@ -213,20 +228,44 @@ impl MapBackend for Backend {
         let files = rows
             .iter()
             .filter(|row| row.present && row.kind == RowKind::File);
+        let (mut read, mut failed) = (0, Vec::new());
         for (at, row) in files.enumerate() {
-            if chosen.contains(&row.key) && held.contains(&row.key) {
+            let waits = row.state.as_deref() != Some("current");
+            if waits && chosen.contains(&row.key) && held.contains(&row.key) {
                 let mut edges = self.edges.lock().unwrap();
                 edges.insert(row.key.clone(), row.name.clone());
-                if !self.fails.lock().unwrap().contains(&row.name) {
+                if self.fails.lock().unwrap().contains(&row.name) {
+                    failed.push(json!({"key": row.key, "reason": "unreadable", "detail": ""}));
+                } else {
                     model.set_read_at(at);
+                    read += 1;
                 }
             }
         }
-        Ok(json!({"job_id": null, "status": "nothing_to_read"}))
+        if read == 0 && failed.is_empty() {
+            return Ok(json!({"job_id": null, "status": "nothing_to_read"}));
+        }
+        let outcome = if failed.is_empty() {
+            "completed"
+        } else {
+            "partial"
+        };
+        *self.report.lock().unwrap() = json!({
+            "outcome": outcome, "copies_removed": 0, "analyzers": "in_process",
+            "documents": {"read": read, "unchanged": 0, "failed": failed.len()},
+            "code": {"read": 0, "unchanged": 0, "failed": 0, "roots": 0},
+            "needs_bytes": 0, "left": 0, "drifted": 0, "kept_for_links": 0,
+            "withheld": {"readings": 0, "links_cut": 0}, "not_read": [],
+            "failed_total": failed.len(), "failed": failed, "names_left": false,
+        });
+        Ok(json!({"job_id": "00000000000000000000000000000001", "status": "running"}))
     }
 
-    async fn job(&self, _: &str) -> Result<Value, ToolError> {
-        unreachable!("no job is started")
+    async fn job(&self, job: &str) -> Result<Value, ToolError> {
+        let data = self.report.lock().unwrap().clone();
+        let status = data["outcome"].clone();
+        Ok(json!({"job_id": job, "status": status,
+                  "result": {"success": status == "completed", "data": data}}))
     }
 
     async fn forget(&self, arguments: Value) -> Result<Value, ToolError> {
@@ -724,10 +763,7 @@ async fn two_marks_are_run_and_a_folder_without_one_is_in_no_request() {
     assert!(screen.backend.places().is_empty());
     let run = screen.ingest(&plan, [false; 3]).await;
     assert_eq!(run["part"], "done", "{run}");
-    assert_eq!(
-        run["summary"],
-        "Read 0 files and removed what was read of 0 files."
-    );
+    assert_eq!(run["summary"], "Mapped 5 folders and 3 files. Read 1 file.");
     assert_eq!(screen.backend.state("Docs/a.md"), Some("current".into()));
     assert_eq!(screen.backend.state("Code/main.rs"), Some("mapped".into()));
     for name in ["Photosecret", "holidaysecret", "othersecret"] {
@@ -1464,4 +1500,67 @@ async fn a_mark_on_a_locked_folder_stays_in_the_file() {
     let settings = screen.folders.settings().unwrap();
     assert_eq!(settings.mapped.unwrap(), ["Docs", "Shut"]);
     assert_eq!(screen.backend.places(), ["Docs", "Docs/a.md", "Shut"]);
+}
+
+/// The summary says what the question said, and what came of it.
+#[tokio::test]
+async fn the_summary_says_what_the_map_and_the_readings_did() {
+    let screen = screen(&["Docs/a.md", "Docs/old/b.md", "Docs/old/c.md"]).await;
+    let embedded = marks(&["Docs"], &["Docs"]);
+    let run = screen.take(&embedded).await;
+    assert_eq!(
+        run["summary"],
+        "Mapped 2 folders and 3 files. Read 3 files."
+    );
+    let run = screen.take(&embedded).await;
+    assert_eq!(run["summary"], "Nothing had to change.");
+
+    // Two go with their folder in the map pass, and one with the removal.
+    let mut one = marks(&["Docs"], &[]);
+    one["not_mapped"] = json!(["Docs/old"]);
+    let plan = screen.plan(&one).await;
+    assert_eq!(plan["remove"]["unmapped"], 2, "{plan}");
+    assert_eq!(plan["remove"]["not_embedded"], 1, "{plan}");
+    let run = screen.ingest(&plan, [true, false, false]).await;
+    assert_eq!(
+        run["summary"],
+        "Took 1 folder off the map. Removed what was read of 3 files."
+    );
+
+    std::fs::remove_file(screen.path("Docs/a.md")).unwrap();
+    let run = screen.take(&one).await;
+    assert_eq!(run["summary"], "Took 1 file off the map.");
+}
+
+#[tokio::test]
+async fn the_summary_says_why_fewer_went_than_the_question_said() {
+    let screen = screen(&["Docs/a.md", "Docs/b.md", "Docs/c.md"]).await;
+    let embedded = marks(&["Docs"], &["Docs"]);
+    screen.take(&embedded).await;
+    // A link is made, and a reading leaves by another way, after the question.
+    let mapped = marks(&["Docs"], &[]);
+    let run = screen
+        .run_after(&mapped, |screen| {
+            let linked = screen.backend.key("Docs/a.md");
+            screen.backend.links.lock().unwrap().insert(linked, 1);
+            let gone = screen.backend.key("Docs/b.md");
+            screen.backend.edges.lock().unwrap().remove(&gone);
+            screen.backend.model.lock().unwrap().unread(&gone);
+        })
+        .await;
+    assert_eq!(
+        run["summary"],
+        "Removed what was read of 1 file. The question said 3: 1 stays because of a link, \
+         and 1 was not there any more."
+    );
+}
+
+#[tokio::test]
+async fn the_summary_says_when_no_file_could_be_read() {
+    let screen = screen(&["Docs/bad.md"]).await;
+    screen.backend.fails.lock().unwrap().insert("bad.md".into());
+    let run = screen.take(&marks(&["Docs"], &["Docs"])).await;
+    assert_eq!(run["summary"], "Mapped 1 folder and 1 file.");
+    let run = screen.take(&marks(&["Docs"], &["Docs"])).await;
+    assert_eq!(run["summary"], "No file was read.");
 }

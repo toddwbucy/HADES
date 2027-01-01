@@ -80,7 +80,7 @@
     if (row.lock) list.push(LOCKS[row.lock] || 'cannot be marked');
     if (row.files) list.push(M.count(row.files, 'file'));
     if (row.other_disk) list.push('another disk');
-    if (row.hidden) list.push('hidden, needs its own mark');
+    if (row.hidden && !row.lock) list.push('hidden, needs its own mark');
     if (row.waiting) list.push(many(row.waiting, 'file waits', 'files wait'));
     if (row.failed) list.push(`${M.count(row.failed, 'file')} could not be read`);
     if (row.lock) return list;

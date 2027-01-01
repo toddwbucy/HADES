@@ -12,7 +12,7 @@ use super::open::{open_entry, open_root};
 use super::settings::Settings;
 use super::upload::hash;
 use super::walk::{Kind, Skipped, Walk};
-use super::wire::{Stored, read_page};
+use super::wire::{RowKind, Stored, StoredRow, read_page};
 use crate::mcp_client::{McpClient, ToolError};
 
 /// Rows in one page: the most that `home_list` gives.
@@ -263,6 +263,36 @@ impl Ops {
     }
 }
 
+/// Folders and files of the applied ops. A file that the settings take off goes
+/// with a folder or with a rule, and is not counted.
+#[derive(Debug, Default, PartialEq)]
+pub struct Kinds {
+    pub folders_on: u64,
+    pub files_on: u64,
+    pub folders_off: u64,
+    pub files_off: u64,
+}
+
+impl Kinds {
+    fn count(&mut self, ops: &[Value], rows: &HashMap<&str, &StoredRow>) {
+        for op in ops {
+            let row = op["key"].as_str().and_then(|key| rows.get(key));
+            let folder = row.map(|row| row.kind == RowKind::Folder);
+            let count = match op["op"].as_str() {
+                Some("add") if op["node"]["kind"] == "folder" => &mut self.folders_on,
+                Some("add") => &mut self.files_on,
+                Some("back") if folder == Some(true) => &mut self.folders_on,
+                Some("back") => &mut self.files_on,
+                Some("gone") if !row.is_some_and(|row| row.present) => continue,
+                Some("gone") if folder == Some(true) => &mut self.folders_off,
+                Some("gone") if op.get("reason").is_none() => &mut self.files_off,
+                _ => continue,
+            };
+            *count += 1;
+        }
+    }
+}
+
 /// The ops of the batches that were applied.
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct Sent {
@@ -271,6 +301,9 @@ pub struct Sent {
     pub batches: u64,
     /// The arguments of every `home_apply`, a refused one included.
     pub bytes: u64,
+    /// What came on the map and left it, which the folder screen says.
+    #[serde(skip)]
+    pub kinds: Kinds,
 }
 
 impl Walked {
@@ -573,6 +606,11 @@ async fn send<B: MapBackend>(
 ) -> anyhow::Result<Outcome> {
     let mut revision = stored.revision;
     let sent = &mut summary.sent;
+    let rows: HashMap<&str, &StoredRow> = stored
+        .rows
+        .iter()
+        .map(|row| (row.key.as_str(), row))
+        .collect();
     for batch in ops.chunks(stored.batch_ops) {
         let arguments = json!({"revision": revision, "ops": batch});
         sent.bytes += arguments.to_string().len() as u64;
@@ -583,6 +621,7 @@ async fn send<B: MapBackend>(
         };
         sent.batches += 1;
         sent.ops.count(batch);
+        sent.kinds.count(batch, &rows);
         summary.copies_left |= reply["copies_left"] == true;
         summary.readings_left |= reply["readings_left"] == true;
         summary.names_left |= reply["names_left"] == true;

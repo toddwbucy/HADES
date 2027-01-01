@@ -83,6 +83,7 @@ Where this differs from the text above, this counts.
 18. An `ingest` whose answer cannot reach the page does not start: nothing is written and nothing sent. At most one plan is worked out at a time. A newer request stops an older one, which is answered `PLAN_STOPPED` (409).
 19. On the first Ingest, a folder at the top that the settings list as `closed` and whose name the map shows gets an entry of `mapped`, and stays as a closed row.
 20. More than 500 choices are refused by `plan` with `TOO_MANY_CHOICES` (400), before anything is sent.
+21. `summary` names only what is not zero: the folders and files that came on the map, the ones that left it (a file that the settings take off is not counted), the files that were read (`read` and `unchanged` of the job), and the files whose reading was removed, by the map pass, by the job and by `home_forget` together. When fewer were removed than the question said, it adds `The question said N:` with the reason: stays because of a link, not removed, or not there any more. With nothing to name it says `Nothing had to change.`, or `No file was read.` when files failed.
 
 ---
 

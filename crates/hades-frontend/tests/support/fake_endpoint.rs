@@ -233,7 +233,7 @@ async fn respond(
             let failed = refused.is_some();
             let text = refused.unwrap_or_else(|| {
                 json!({"request_id": null, "success": true, "error": null, "error_code": null,
-                "data": if tool.starts_with("home_") {
+                "data": if tool.starts_with("home_") || tool == "ingest_status" {
                     home.lock().unwrap().reply(tool, &params["arguments"])
                 } else {
                     reply(tool, &params["arguments"])

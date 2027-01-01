@@ -18,6 +18,8 @@ pub struct Home {
     /// The files that have an edge to what was read of them. `home_forget` goes by
     /// these and by the gone rows, as in `hades-core/src/home/forget.rs`.
     edges: BTreeSet<String>,
+    /// The report of the last job, as `hades-cli`'s `home_read` writes it.
+    report: Value,
 }
 
 fn text(value: &Value) -> String {
@@ -98,6 +100,7 @@ impl Home {
     fn apply(&mut self, arguments: &Value) -> Value {
         let mut applied =
             BTreeMap::from(["add", "move", "change", "gone", "back"].map(|op| (op, 0)));
+        let mut withheld = 0;
         for op in arguments["ops"].as_array().unwrap() {
             let key = text(&op["key"]);
             let name = op["op"].as_str().unwrap();
@@ -115,7 +118,7 @@ impl Home {
                 }
                 // With a reason the edge leaves with the row, and its reading too.
                 if op.get("reason").is_some() {
-                    self.edges.remove(&key);
+                    withheld += u64::from(self.edges.remove(&key));
                 }
                 continue;
             }
@@ -139,7 +142,11 @@ impl Home {
             }
         }
         self.revision += 1;
-        json!({"revision": self.revision, "applied": applied, "unchanged": 0})
+        let mut reply = json!({"revision": self.revision, "applied": applied, "unchanged": 0});
+        if withheld > 0 {
+            reply["withheld"] = json!({"readings": withheld, "links_cut": 0});
+        }
+        reply
     }
 
     fn choose(&mut self, arguments: &Value) -> Value {
@@ -162,20 +169,33 @@ impl Home {
         json!({"choices": choices, "more": false})
     }
 
-    /// Every chosen file whose bytes are held is read.
+    /// Every chosen file that waits and whose bytes are held is read, in a job: the
+    /// reply names it, and `ingest_status` gives its report.
     fn ingest(&mut self) -> Value {
         let read: Vec<String> = self
             .held
             .iter()
             .filter(|key| self.present(key) && self.chosen(key))
+            .filter(|key| self.rows[*key]["state"] != "current")
             .cloned()
             .collect();
+        if read.is_empty() {
+            return json!({"job_id": null, "status": "nothing_to_read"});
+        }
+        self.report = json!({
+            "outcome": "completed", "copies_removed": 0, "analyzers": "in_process",
+            "documents": {"read": read.len(), "unchanged": 0, "failed": 0},
+            "code": {"read": 0, "unchanged": 0, "failed": 0, "roots": 0},
+            "needs_bytes": 0, "left": 0, "drifted": 0, "kept_for_links": 0,
+            "withheld": {"readings": 0, "links_cut": 0}, "not_read": [],
+            "failed_total": 0, "failed": [], "names_left": false,
+        });
         for key in read {
             self.edges.insert(key.clone());
             let row = self.rows.get_mut(&key).unwrap();
             row.insert("state".into(), json!("current"));
         }
-        json!({"job_id": null, "status": "nothing_to_read"})
+        json!({"job_id": "00000000000000000000000000000001", "status": "running"})
     }
 
     /// Which files are listed, and why: those with an edge and the rows of gone
@@ -235,6 +255,10 @@ impl Home {
                        "part_bytes": 8 << 20})
             }
             "home_ingest" => self.ingest(),
+            "ingest_status" => {
+                json!({"job_id": arguments["job_id"], "status": "completed",
+                       "result": {"success": true, "data": self.report}})
+            }
             "home_forget" => self.forget(arguments),
             other => panic!("the stand-in has no tool named {other}"),
         }

@@ -329,13 +329,19 @@ test('the checkboxes show what is inherited, and the words say what waits', asyn
 
 test('hidden folders are asked for only when the box is ticked', async () => {
   const page = await load({list:({at, hidden}) => ({at, files:0, left_out:0,
-    rows:hidden ? [row('Documents'), row('.notes', {hidden:true})] : [row('Documents')]})});
+    rows:hidden ? [row('Documents'), row('.notes', {hidden:true}),
+      row('.ssh', {hidden:true, lock:'keys'})] : [row('Documents')]})});
   await page.tick('Map Documents');
   page.$('show-hidden').checked = true; page.$('show-hidden').onchange(); await page.settle();
   assert.deepEqual(page.sent('list').at(-1).body, {at:'', hidden:true});
   assert.equal(page.box('Map .notes').checked, false);
   assert.equal(page.box('Map Documents').checked, true);
   assert.match(page.rowOf('.notes').textContent, /hidden, needs its own mark/);
+  // A folder that cannot be marked has no use for that.
+  // It has no checkbox, so it is the third line of the list.
+  const ssh = page.rowOf('.notes').parentElement.parentElement.children[2];
+  assert.match(ssh.textContent, /\.ssh.*holds keys, cannot be marked/);
+  assert.doesNotMatch(ssh.textContent, /needs its own mark/);
 });
 
 test('a plan is asked at most once in 400 ms, and an old answer is dropped', async () => {

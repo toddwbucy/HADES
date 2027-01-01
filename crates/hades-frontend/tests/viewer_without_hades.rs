@@ -328,8 +328,8 @@ impl Page {
         reply.json()
     }
 
-    /// Starts the run of a plan and waits for its end.
-    async fn ingest(&self, plan: &serde_json::Value, confirmed: bool) {
+    /// Starts the run of a plan, waits for its end and gives its summary.
+    async fn ingest(&self, plan: &serde_json::Value, confirmed: bool) -> String {
         let body = json!({"plan": plan["plan"], "confirmed": confirmed, "remove_gone": false});
         self.ok("ingest", body).await;
         let start = Instant::now();
@@ -337,7 +337,7 @@ impl Page {
             let run = self.ok("run", json!({})).await["run"].clone();
             if run["running"] == false {
                 assert_eq!(run["error"], serde_json::Value::Null, "{run}");
-                return;
+                return run["summary"].as_str().unwrap().to_owned();
             }
             assert!(start.elapsed() < LIMIT, "the run does not end: {run}");
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -615,7 +615,8 @@ async fn the_folder_screen_marks_plans_ingests_and_takes_off() {
     assert_eq!(plan["map"]["files"], 3, "{plan}");
     assert_eq!(plan["embed"]["files"], 2, "{plan}");
     assert!(endpoint.places().is_empty());
-    page.ingest(&plan, false).await;
+    let summary = page.ingest(&plan, false).await;
+    assert_eq!(summary, "Mapped 3 folders and 3 files. Read 2 files.");
     let places = endpoint.places();
     assert_eq!(places["Docs/a.md"].as_deref(), Some("current"));
     assert_eq!(places["Docs/old/b.md"].as_deref(), Some("current"));
@@ -632,7 +633,11 @@ async fn the_folder_screen_marks_plans_ingests_and_takes_off() {
     let refused = page.post("ingest", body).await;
     assert_eq!(refused.json()["code"], "CONFIRM", "{}", refused.body);
     assert_eq!(endpoint.places(), places);
-    page.ingest(&plan, true).await;
+    let summary = page.ingest(&plan, true).await;
+    assert_eq!(
+        summary,
+        "Took 2 folders off the map. Removed what was read of 2 files."
+    );
     let left: Vec<String> = endpoint.places().into_keys().collect();
     assert_eq!(left, ["Pictures", "Pictures/c.md"]);
 

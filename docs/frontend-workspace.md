@@ -215,6 +215,11 @@ You can close the page while Ingest runs. It goes on while the viewer runs.
 If the viewer is stopped in the middle, look at the **Embed** marks again before
 the next Ingest.
 
+**At the end**
+
+A line says what happened, for example: **Mapped 12 folders and 6 files. Read 3
+files.** When less was removed than the question said, the line says why.
+
 **Marks that changed somewhere else**
 
 The page may say **The marks were changed somewhere else**. Another tab, a command or
