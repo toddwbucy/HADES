@@ -41,7 +41,7 @@ use crate::mcp_client::{check_not_writable, check_owner, effective_user};
 #[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    /// Hidden folders to map all the same.
+    /// Hidden folders, and folders on another file system, to map all the same.
     pub open: Vec<String>,
     /// Folders to record as closed, with nothing from inside.
     pub closed: Vec<String>,

@@ -49,6 +49,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `hades-viewer map`: an entry of `open` in the settings file also opens a folder on
+  another file system, such as a second disk below the home folder. It was always one
+  closed row. Below it the map stays on that disk.
 - `hades-viewer conversations` (g16): the talk of the user's Claude Code sessions goes into
   the user's own database, as documents that a search finds, with links to the files of
   the home map and to pull requests. Private paths and recognized secrets are taken out
