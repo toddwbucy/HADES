@@ -1,0 +1,16 @@
+/* The colors and the typeface of every page. Dark and light hold the same names.
+   The graph is drawn by viewer.js, which holds its own colors for both. */
+@font-face { font-family:"Atkinson Hyperlegible Next"; font-weight:200 800; font-display:swap;
+  src:url("/fonts/atkinson-hyperlegible-next.woff2") format("woff2"); }
+:root {
+  color-scheme:dark;
+  --bg:#0f0f0f; --panel:#191919; --raise:#262626; --edge:#4a4a4a; --fg:#ececec; --muted:#bdbdbd;
+  --accent:#7cc4ff; --accent-dim:#7cc4ff24; --on:#ececec; --on-text:#0f0f0f; --warn:#f0c674;
+  --map:#0f0f0f; --font:"Atkinson Hyperlegible Next",system-ui,-apple-system,sans-serif;
+}
+:root.light {
+  color-scheme:light;
+  --bg:#f3f3f1; --panel:#ffffff; --raise:#ebebe8; --edge:#b9b9b3; --fg:#161616; --muted:#3f3f3f;
+  --accent:#0f439f; --accent-dim:#0f439f1c; --on:#161616; --on-text:#ffffff; --warn:#643b00;
+  --map:#ffffff;
+}

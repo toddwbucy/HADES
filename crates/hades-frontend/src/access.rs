@@ -107,8 +107,8 @@ fn opened_page(page_key: &str) -> String {
 /// inline style block and the layout library starts its worker from a blob:
 /// those are the only two openings.
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-                      img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; \
-                      base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+                      img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; \
+                      worker-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 /// The secrets and names one run of the viewer answers to. It has no `Debug`,
 /// so that no secret can reach a log or an error text by way of it.
@@ -1204,7 +1204,7 @@ mod tests {
 
     /// Every reply has each of these once, whatever its status.
     fn assert_reply_headers(status: StatusCode, headers: &axum::http::HeaderMap) {
-        const EXPECTED: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+        const EXPECTED: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
         for (name, value) in [
             ("cache-control", "no-store"),
             ("x-content-type-options", "nosniff"),

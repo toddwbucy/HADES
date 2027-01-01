@@ -344,25 +344,58 @@ const contrast = (...colors) => {
     .map(([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b).sort((a, b) => b - a);
   return (light + 0.05) / (dark + 0.05);
 };
-const MAP_LIGHTEST = '#1b2a31';
+const file = name => require('node:fs').readFileSync(require('node:path').join(__dirname, '..', name), 'utf8');
 
-test('every dot and line is easy to see on the map', async () => {
-  const page = await load({answer:library()});
-  assert.match(require('node:fs').readFileSync(require('node:path').join(__dirname, '../workspace.css'), 'utf8'),
-    new RegExp(`#canvas \\{[^}]*radial-gradient\\(ellipse at center,${MAP_LIGHTEST},`), 'the background that is measured');
-  await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling'); await page.button('start-list', 'paper_b');
-  await page.doubleClick('documents/paper_a');
-  // With a node selected the others step back, and with an emphasis the other lines do.
-  for (const set of ['selectNode(null)', 'selectNode("documents/paper_b")', 'selectNode(null); state.edgeVal = "another"']) {
-    await page.run(set); await page.settle();
-    const drawn = page.run(`[...graph.mapNodes((id, data) => nodeReducer(id, data)), ...graph.mapEdges((id, data) => edgeReducer(id, data))]
-      .filter(one => !one.hidden).map(one => one.color)`);
-    assert.ok(drawn.length >= 2);
-    for (const color of drawn) assert.ok(contrast(color, MAP_LIGHTEST) >= 3, `${set}: ${color}`);
+test('every dot, line and name is easy to see on the map, in both themes', async () => {
+  const css = file('theme.css');
+  for (const [theme, rule] of [['dark', /:root \{([^}]*)\}/], ['light', /:root\.light \{([^}]*)\}/]]) {
+    const named = Object.fromEntries([...css.match(rule)[1].matchAll(/--([\w-]+):(#[0-9a-f]{6});/g)].map(([, name, color]) => [name, color]));
+    const page = await load({answer:library()});
+    if (page.run('HadesTheme.name()') !== theme) await page.click(page.$('theme'));
+    assert.equal(page.run('HadesTheme.name()'), theme);
+    const map = page.run('colors.map');
+    assert.equal(named.map, map, 'the page paints the background that is measured');
+    for (const color of page.run('[...colors.kinds]')) assert.ok(contrast(color, map) >= 3, `${theme}: ${color}`);
+    assert.ok(contrast(page.run('colors.name'), map) >= 7);
+    for (const back of ['bg', 'panel', 'raise']) {
+      for (const text of ['fg', 'muted', 'accent', 'warn']) assert.ok(contrast(named[text], named[back]) >= 7, `${theme}: ${text} on ${back}`);
+    }
+    assert.ok(contrast(named.on, named['on-text']) >= 7);
+    await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling'); await page.button('start-list', 'paper_b');
+    await page.doubleClick('documents/paper_a');
+    // With a node selected the others step back, and with an emphasis the other lines do.
+    for (const set of ['selectNode(null)', 'selectNode("documents/paper_b")', 'selectNode(null); state.edgeVal = "another"']) {
+      await page.run(set); await page.settle();
+      const drawn = page.run(`[...graph.mapNodes((id, data) => nodeReducer(id, data)), ...graph.mapEdges((id, data) => edgeReducer(id, data))]
+        .filter(one => !one.hidden).map(one => one.color)`);
+      assert.ok(drawn.length >= 2);
+      for (const color of drawn) assert.ok(contrast(color, map) >= 3, `${theme}, ${set}: ${color}`);
+    }
   }
 });
 
-test('the name of a picked node stands on a dark box of its own', async () => {
+test('the page starts light, and the button changes the map that is open', async () => {
+  const page = await load({answer:library()});
+  assert.equal(page.run('HadesTheme.name()'), 'light'); assert.equal(page.text('theme'), 'Dark');
+  assert.ok(page.root.classList.contains('light'));
+  await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling');
+  const color = () => page.run('nodeReducer("documents/paper_a", graph.getNodeAttributes("documents/paper_a")).color');
+  const before = color(), nodes = page.run('graph.order'), asked = page.requests.length;
+  await page.click(page.$('theme'));
+  assert.equal(page.root.classList.contains('light'), false); assert.equal(page.text('theme'), 'Light');
+  assert.notEqual(color(), before);
+  assert.equal(page.run('Sigma.last.set.labelColor.color'), page.run('colors.name'));
+  assert.ok(page.$('legend').textContent.includes('documents'));
+  assert.equal(page.run('graph.order'), nodes); assert.equal(page.requests.length, asked, 'nothing is asked again');
+});
+
+test('no style of the page brings a color of its own', () => {
+  for (const name of ['index.html', 'workspace.css', 'folders.html', 'folders.css']) {
+    assert.deepEqual(file(name).match(/(?<![&\w"])#[0-9a-f]{6}(?:[0-9a-f]{2})?\b/gi) || [], [], name);
+  }
+});
+
+test('the name of a picked node stands on a box of its own', async () => {
   const page = await load({answer:library()});
   const drawn = [];
   const context = {measureText:text => ({width:text.length * 8}), beginPath() {}, arc() {}, stroke() { drawn.push(['ring', this.strokeStyle]); },
@@ -389,4 +422,15 @@ test('a long name is cut on the map until its node is picked', async () => {
   await page.run('selectNode(null)'); await page.settle();
   assert.equal(shown(), 'A very long title of a pape\u2026');
   assert.equal(page.run('graph.getNodeAttribute("documents/paper_a", "label")'), name);
+});
+
+test('one click folds a column, and the next one opens it', async () => {
+  const page = await load({answer:library()});
+  for (const side of ['left', 'right']) {
+    const button = page.$(`fold-${side}`), folded = () => page.document.body.classList.contains(`fold-${side}`);
+    assert.equal(folded(), false); assert.match(button.getAttribute('aria-label'), /^Fold /);
+    await page.click(button); assert.equal(folded(), true); assert.match(button.getAttribute('aria-label'), /^Open /);
+    assert.equal(JSON.parse(page.run(`localStorage.getItem('hades.viewer.columns')`))[`fold-${side}`], true);
+    await page.click(button); assert.equal(folded(), false);
+  }
 });

@@ -1,8 +1,7 @@
-/* Large type, left aligned, short lines, room between rows. The colors are
-   those of the viewer. Every meaning is also in words. */
-:root { color-scheme:dark; --bg:#10161b; --panel:#171e24; --edge:#3a4851; --fg:#e4ebee; --muted:#b4c2ca; --accent:#8ac8b7; --warn:#e6cf95; }
+/* Large type, left aligned, short lines, room between rows. The colors
+   are in theme.css. Every meaning is also in words. */
 * { box-sizing:border-box; }
-body { margin:0; background:var(--bg); color:var(--fg); font:18px/1.6 system-ui,-apple-system,sans-serif; text-align:left; }
+body { margin:0; background:var(--bg); color:var(--fg); font:18px/1.6 var(--font); text-align:left; }
 header { display:flex; flex-wrap:wrap; align-items:center; gap:24px; padding:12px 24px; border-bottom:1px solid var(--edge); }
 header img { display:block; width:150px; height:40px; object-fit:cover; border-radius:4px; }
 a { color:var(--accent); }
@@ -28,7 +27,7 @@ button:disabled { opacity:.45; cursor:default; }
 button:focus-visible, input:focus-visible, a:focus-visible { outline:3px solid var(--accent); outline-offset:3px; }
 .quiet { color:var(--muted); padding:8px 0; }
 footer { position:sticky; bottom:0; max-height:70vh; overflow-y:auto; background:var(--panel); border-top:2px solid var(--edge); }
-#ingest, #answer-yes { background:var(--accent); border-color:var(--accent); color:#0f241e; font-weight:700; }
+#ingest, #answer-yes { background:var(--on); border-color:var(--on); color:var(--on-text); font-weight:700; }
 #answer-no { margin-right:24px; }
 #todo { font-weight:600; } #todo .also { display:block; font-weight:400; }
 #first { font-weight:600; }
@@ -40,3 +39,4 @@ footer { position:sticky; bottom:0; max-height:70vh; overflow-y:auto; background
 .summary { white-space:pre-wrap; overflow-wrap:anywhere; }
 .unseen { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
 #links-list { max-height:25vh; overflow-y:auto; margin-bottom:8px; }
+#theme { margin-left:auto; }

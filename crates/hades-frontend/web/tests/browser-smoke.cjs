@@ -77,6 +77,7 @@ function devtools(child) {
         await ask('Input.dispatchMouseEvent', {type:'mouseMoved', x, y});
         for (const type of ['mousePressed', 'mouseReleased']) await ask('Input.dispatchMouseEvent', {type, x, y, button:'left', clickCount});
       };
+      const mouse = (type, x, y) => ask('Input.dispatchMouseEvent', {type, x, y, button:type === 'mouseMoved' ? 'none' : 'left', buttons:type === 'mouseReleased' ? 0 : 1, clickCount:type === 'mouseMoved' ? 0 : 1});
       const click = async selector => press(await run(`(() => { const e = document.querySelector(${JSON.stringify(selector)});
         e.scrollIntoView({block:'nearest'}); const r = e.getBoundingClientRect(); return {x:r.x + r.width / 2, y:r.y + r.height / 2}; })()`));
       const size = (width, height) => ask('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor:1, mobile:false});
@@ -86,7 +87,7 @@ function devtools(child) {
         fs.writeFileSync(path.join(BROWSER_SHOTS, `${name}.png`), Buffer.from(data, 'base64'));
       };
       await ask('Page.navigate', {url});
-      return {run, until, press, click, size, shot};
+      return {run, until, press, mouse, click, size, shot, front:() => ask('Page.bringToFront')};
     }
 
     // --- the link, and the empty page ---
@@ -149,6 +150,39 @@ function devtools(child) {
       assert.equal(method, 'GET');
     }
     assert.ok(requests.some(({url}) => url.includes('/api/neighbors')));
+
+    // --- the columns: a drag, a double click, a fold, and a reload ---
+    await page.front();
+    const edge = id => run(`(() => { const r = document.getElementById('${id}').getBoundingClientRect(); return {x:r.left, y:r.top, width:r.width, height:r.height}; })()`);
+    const drag = async (id, dx, dy = 0) => {
+      const r = await edge(id), x = r.x + r.width / 2, y = r.y + r.height * 0.8;
+      await page.mouse('mousePressed', x, y); await page.mouse('mouseMoved', x + dx, y + dy); await page.mouse('mouseReleased', x + dx, y + dy); await wait(150);
+    };
+    for (const [bar, column, dx] of [['gap-left', 'controls', 120], ['gap-right', 'inspector', -120]]) {
+      const before = (await edge(column)).width, map = (await edge('canvas')).width;
+      await drag(bar, dx);
+      const now = (await edge(column)).width;
+      assert.ok(Math.abs(now - before - 120) < 2, `${column} grows by the drag: from ${before} to ${now}`);
+      assert.ok((await edge('canvas')).width < map);
+      assert.equal(await run("document.querySelector('#graph canvas').clientWidth === document.getElementById('graph').clientWidth"), true, 'the map is drawn at its new size');
+    }
+    // The arrow keys start from what is seen, in each layout and with no share kept.
+    const key = name => run(`document.getElementById('gap-map').onkeydown({key:'${name}', target:document.getElementById('gap-map'), preventDefault() {}})`);
+    const reader = (await edge('reader')).height;
+    await key('ArrowDown'); assert.ok((await edge('reader')).height > reader + 10, 'down gives the reader more');
+    await key('ArrowUp'); assert.ok(Math.abs((await edge('reader')).height - reader) < 8, 'up takes it back');
+    const high = (await edge('canvas')).height; await drag('gap-map', 0, -100);
+    assert.ok((await edge('canvas')).height > high + 60, 'the map takes what the reader gives');
+    const roomy = (await edge('canvas')).width;
+    await click('#fold-left'); await click('#fold-right'); await wait(150);
+    assert.equal((await edge('controls')).width + (await edge('inspector')).width, 0);
+    assert.ok((await edge('canvas')).width > roomy + 400, 'both columns give their room to the map');
+    await page.shot('3-folded');
+    await run('location.reload()'); await wait(300); await until("typeof graph === 'object' && document.body.classList.contains('fold-left')", 'the fold is kept');
+    await click('#fold-left'); await click('#fold-right'); await wait(150);
+    const given = (await edge('controls')).width;
+    const at = await edge('gap-left'); await page.press({x:at.x + 16, y:at.y + at.height * 0.8}, 1); await page.press({x:at.x + 16, y:at.y + at.height * 0.8}, 2); await wait(150);
+    assert.ok((await edge('controls')).width < given - 80, 'a double click puts the width back');
 
     // --- the layouts ---
     const box = id => run(`(() => { const r = document.getElementById('${id}').getBoundingClientRect(); return {left:r.left, right:r.right, top:r.top, bottom:r.bottom}; })()`);

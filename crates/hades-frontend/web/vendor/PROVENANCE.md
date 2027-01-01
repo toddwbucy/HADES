@@ -39,3 +39,11 @@ viewer assets from `pdfjs-dist` 5.4.296 (Apache-2.0). See `pdfjs-LICENSE`. They
 are served locally, with no runtime CDN dependency. Re-vendor from the pinned
 package's `build/` and `web/` directories. The source version and selection
 serialization are recorded in `docs/guided-reading.md`.
+
+## Typeface
+
+`fonts/atkinson-hyperlegible-next-latin-wght-normal.woff2` is the Latin part of
+Atkinson Hyperlegible Next, a typeface made to be easy to read, under the SIL Open
+Font License 1.1. See `fonts/atkinson-hyperlegible-next-LICENSE.txt`. SHA-256:
+`18b2a1a39a2fa298b0ba5390aca68462669826c90925656f1c1f6796e0e1bbaf`. Letters outside
+it come from a font of the system.
