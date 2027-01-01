@@ -39,6 +39,9 @@ serde_yaml.workspace = true
 rustix.workspace = true
 sha2.workspace = true
 
+# Finding secrets and private paths in a conversation (g16).
+regex.workspace = true
+
 [dev-dependencies]
 # A paused clock, for the deadline of a route and the waits of an upload.
 tokio = { workspace = true, features = ["test-util"] }

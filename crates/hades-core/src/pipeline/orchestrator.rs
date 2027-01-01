@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
+use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use tracing::{debug, error, info, instrument};
 
@@ -164,7 +165,8 @@ pub const FIGURE_BATCH_GROUP: usize = 4;
 /// Orchestrates extraction, chunking, embedding, and storage for
 /// documents flowing through the HADES knowledge graph system.
 pub struct Pipeline {
-    extractor: ExtractionClient,
+    /// Absent in a pipeline that only gets text ([`Pipeline::for_text`]).
+    extractor: Option<ExtractionClient>,
     embedder: EmbeddingClient,
     db: ArangoPool,
     config: PipelineConfig,
@@ -179,11 +181,68 @@ impl Pipeline {
         config: PipelineConfig,
     ) -> Self {
         Self {
-            extractor,
+            extractor: Some(extractor),
             embedder,
             db,
             config,
         }
+    }
+
+    /// A pipeline for [`Self::process_text`] alone. It needs no extraction service.
+    pub fn for_text(embedder: EmbeddingClient, db: ArangoPool, config: PipelineConfig) -> Self {
+        Self {
+            extractor: None,
+            embedder,
+            db,
+            config,
+        }
+    }
+
+    async fn extract(
+        &self,
+        path: &Path,
+        options: ExtractOptions,
+    ) -> Result<ExtractResult, PipelineError> {
+        let extractor = self.extractor.as_ref().ok_or_else(|| {
+            PipelineError::Other("this pipeline takes text and extracts no file".into())
+        })?;
+        Ok(extractor.extract_file(path, options).await?)
+    }
+
+    /// Text that is already there: chunk, embed and store it, with no extractor and no
+    /// pictures (g16). Gives the number of chunks.
+    ///
+    /// The embedding comes first. One transaction then replaces the document with its
+    /// chunks and vectors, and does the work of `beside`. So a call that ends on the way
+    /// leaves the old document or the new one, whole.
+    pub async fn process_text(
+        &self,
+        text: &str,
+        doc_key: &str,
+        beside: Beside,
+        chunker: &(dyn ChunkingStrategy + Send + Sync),
+    ) -> Result<usize, PipelineError> {
+        if let Err(refusal) = crate::db::segment::key_segment(doc_key) {
+            return Err(PipelineError::Other(refusal.to_string()));
+        }
+        crate::embedding_profile::admission::require_legacy(&self.db, "document ingestion").await?;
+        let content = ExtractResult {
+            full_text: text.to_owned(),
+            ..no_content()
+        };
+        let embedded = self.embed_text(&content, chunker).await?;
+        let embedded = embedded.ok_or(PipelineError::EmptyChunks)?;
+        self.store(
+            doc_key,
+            &content,
+            Some(&embedded),
+            Vec::new(),
+            &embedded.embed_result.model,
+            embedded.embed_result.dimension,
+            Some(beside),
+        )
+        .await?;
+        Ok(embedded.chunks.len())
     }
 
     /// Process a single document through the full pipeline.
@@ -389,11 +448,7 @@ impl Pipeline {
                 extractions.push(None);
                 continue;
             }
-            match self
-                .extractor
-                .extract_file(path, self.document_options().await)
-                .await
-            {
+            match self.extract(path, self.document_options().await).await {
                 Ok(result) => {
                     let extraction_ms = extract_start.elapsed().as_millis() as u64;
                     debug!(
@@ -415,7 +470,10 @@ impl Pipeline {
                         figures_skipped: 0,
                         figures_skipped_reasons: BTreeMap::new(),
                         duration_ms: extraction_ms,
-                        error: Some(format!("extraction: {e}")),
+                        error: Some(match e {
+                            PipelineError::Extraction(e) => format!("extraction: {e}"),
+                            e => e.to_string(),
+                        }),
                     });
                     extractions.push(None);
                 }
@@ -489,8 +547,7 @@ impl Pipeline {
         }
         // 1. Extract
         let extract_result = self
-            .extractor
-            .extract_file(file_path, self.document_options().await)
+            .extract(file_path, self.document_options().await)
             .await?;
 
         // 2-4. Chunk, embed, store
@@ -538,18 +595,10 @@ impl Pipeline {
             extract_images: true,
             ..self.config.extract_options.clone()
         };
-        let extract_result = match self.extractor.extract_file(file_path, options).await {
+        let extract_result = match self.extract(file_path, options).await {
             Ok(result) => result,
-            Err(ExtractionError::NoContent) => ExtractResult {
-                reading_document_json: String::new(),
-                full_text: String::new(),
-                tables: Vec::new(),
-                equations: Vec::new(),
-                images: Vec::new(),
-                metadata: Default::default(),
-                source_type: hades_proto::extraction::SourceType::Unknown,
-            },
-            Err(e) => return Err(e.into()),
+            Err(PipelineError::Extraction(ExtractionError::NoContent)) => no_content(),
+            Err(e) => return Err(e),
         };
 
         // The picture first: a text-only backend refuses it by name before any
@@ -605,6 +654,7 @@ impl Pipeline {
             vec![rows],
             model,
             dimension,
+            None,
         )
         .await?;
         Ok(Stored {
@@ -686,6 +736,7 @@ impl Pipeline {
             pictures.rows,
             &model,
             dimension,
+            None,
         )
         .await?;
 
@@ -745,7 +796,10 @@ impl Pipeline {
     ///
     /// `text` is absent for an image file with no text. `figure_rows` pairs a
     /// `figures` row with its `figure_embeddings` row. `embedding_model` and
-    /// `embedding_dimension` describe whichever embedding ran, text first.
+    /// `embedding_dimension` describe whichever embedding ran, text first. With
+    /// `beside` the document is a text without pictures, and the figure collections
+    /// are left alone.
+    #[allow(clippy::too_many_arguments)]
     async fn store(
         &self,
         doc_key: &str,
@@ -754,8 +808,11 @@ impl Pipeline {
         figure_rows: Vec<(Value, Value)>,
         embedding_model: &str,
         embedding_dimension: u32,
+        beside: Option<Beside>,
     ) -> Result<(), PipelineError> {
         let profile = self.config.profile;
+        let is_text = beside.is_some();
+        let beside = beside.unwrap_or_default();
         let (chunks, parents, window_tokens, window_plan): (&[TextChunk], &[usize], u32, _) =
             match text {
                 Some(t) => (
@@ -785,6 +842,13 @@ impl Pipeline {
             if let Some(told) = metadata_doc["extractor_metadata"].as_object_mut() {
                 told.remove("source");
             }
+        }
+        if is_text && let Some(row) = metadata_doc.as_object_mut() {
+            // Nothing was extracted, so there is nothing to say about it.
+            for field in ["tables", "equations", "images", "extractor_metadata"] {
+                row.remove(field);
+            }
+            row.extend(beside.fields);
         }
 
         // -- Chunk documents -----------------------------------------------
@@ -837,10 +901,12 @@ impl Pipeline {
         // for, not only an image's, because the overwrite delete below clears
         // them for every document: a re-ingested PDF must not keep a figure
         // its new version no longer has (s15 ruling 3).
+        // A text beside other rows has no pictures and never had one.
         let figure_collections: Vec<&'static str> = profile
             .figures
             .into_iter()
             .chain(profile.figure_embeddings)
+            .filter(|_| !is_text)
             .collect();
         if let [figures, figure_embeddings] = figure_collections[..] {
             let (figure_docs, figure_embedding_docs) = figure_rows.into_iter().unzip();
@@ -853,14 +919,18 @@ impl Pipeline {
                 figure_rows.len()
             )));
         }
-        let collections = batches.iter().map(|(name, _)| name.to_string()).collect();
+        let mut collections: Vec<String> =
+            batches.iter().map(|(name, _)| name.to_string()).collect();
+        collections.extend(beside.written.iter().map(|name| name.to_string()));
+        let read = beside.read.iter().map(|name| name.to_string()).collect();
+        let work = beside.work;
         let overwrite = self.config.overwrite;
         // The key can be one the caller chose, so it is checked before the
         // transaction opens rather than by ArangoDB inside it (s37).
         let stored_path = crate::db::segment::document_path(profile.metadata, doc_key)?;
         let doc_key = doc_key.to_owned();
         let reextract_fallback = self.config.reextract_fallback;
-        transaction::run(&self.db, collections, move |client| async move {
+        transaction::run_with_reads(&self.db, collections, read, move |client| async move {
             if overwrite && !reextract_fallback {
                 match client.get(&stored_path).await {
                     Ok(stored) if is_fallback_document(&stored) => {
@@ -903,9 +973,41 @@ impl Pipeline {
                     }
                 }
             }
+            if let Some(work) = work {
+                work(ArangoPool::new(client.clone(), client)).await?;
+            }
             Ok(())
         }).await?;
         Ok(())
+    }
+}
+
+/// The work that a [`Beside`] does. Both sides of its pool are the client of the
+/// transaction.
+pub type BesideWork =
+    Box<dyn FnOnce(ArangoPool) -> BoxFuture<'static, Result<(), ArangoError>> + Send>;
+
+/// What [`Pipeline::process_text`] writes beside the text, in the same transaction.
+#[derive(Default)]
+pub struct Beside {
+    /// More fields of the document's row. One of the same name wins.
+    pub fields: serde_json::Map<String, Value>,
+    /// The collections that `work` writes, and the ones that it only reads.
+    pub written: Vec<&'static str>,
+    pub read: Vec<&'static str>,
+    /// Runs after the document is stored and before the commit.
+    pub work: Option<BesideWork>,
+}
+
+fn no_content() -> ExtractResult {
+    ExtractResult {
+        reading_document_json: String::new(),
+        full_text: String::new(),
+        tables: Vec::new(),
+        equations: Vec::new(),
+        images: Vec::new(),
+        metadata: Default::default(),
+        source_type: hades_proto::extraction::SourceType::Unknown,
     }
 }
 
@@ -1326,7 +1428,8 @@ mod tests {
             metadata: Default::default(),
             source_type: hades_proto::extraction::SourceType::Unknown,
         };
-        let store = |key: &'static str| pipeline.store(key, &extracted, None, Vec::new(), "m", 1);
+        let store =
+            |key: &'static str| pipeline.store(key, &extracted, None, Vec::new(), "m", 1, None);
         for key in ["my paper", "what?", ".."] {
             let error = store(key).await.unwrap_err();
             assert!(

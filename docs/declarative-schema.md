@@ -160,6 +160,18 @@ The codebase universal layer (`codebase_files`, etc.) does **not** count
 as "in-use" — those collections may exist from prior `codebase ingest`
 runs and shouldn't block schema bootstrap.
 
+A named graph that exists is not created again. With `--force`, `schema apply`
+adds the edge definitions that the file lists for it and that it lacks. It never
+removes or changes an edge definition or a vertex collection of that graph. A
+definition with the same edge collection and other vertex collections is left as
+it is, and is named in `named_graph_edges_differing`. The ArangoDB proxy of a
+proxy-only deployment refuses the adding of a definition; the apply then passes,
+names it in `named_graph_edges_missing` and warns that a walk by the graph does
+not follow that edge. Without `--force`, the
+graph is left alone, and `named_graph_edges_missing` names what it lacks. Both
+lists, and `named_graph_edges_added`, hold entries as `graph/collection` and are
+left out of the output when empty.
+
 ## 5. YAML Schema
 
 ### 5.1 Structure
@@ -645,7 +657,10 @@ $ hades --db my_project_db schema export > my-project/snapshot.yaml
 
 ## Lookup indexes (`lookup_fields`)
 
-A collection may declare fields for Agent-tier `db.lookup` / MCP `db_lookup`:
+A collection may declare fields for Agent-tier `db.lookup` / MCP `db_lookup`. The same
+declaration makes a field of `documents` or `codebase_files` usable in the `filter` of
+`db.query`. A new field needs a line here and `hades schema apply`, and no new code. A
+field that holds a list is declared as `tags[*]`: the index then holds each value.
 
 ```yaml
 collections:
@@ -660,8 +675,11 @@ reuses equivalent indexes; `--dry-run` reports `ensure_lookup_index` operations
 without writing. Existing in-use guards still apply. No live database is migrated
 by editing the reference YAML.
 
-Dot-separated nested paths are supported; empty paths, array-expansion syntax,
-and duplicate declarations are rejected before writes. The WeaverTools reference
+Dot-separated nested paths are supported. The one form of array expansion is a
+`[*]` at the end of a path, as in `tags[*]`. Empty paths, every other form of array
+expansion, and duplicate declarations are rejected before writes. `tags` and
+`tags[*]` in one collection count as a duplicate. Where two schema files made both
+indexes, a `filter` reads the field as a list. The WeaverTools reference
 schema declares `ident` on all eight declared-node collections; `wt_ingest_report`
 is an operational report, not a declared-node collection.
 

@@ -50,6 +50,7 @@ use tokio_util::task::TaskTracker;
 
 use hades_core::config::HadesConfig;
 use hades_core::db::ArangoPool;
+use hades_core::db::search_filter::Filter;
 use hades_core::db::vector_rank::Ranking;
 use hades_core::dispatch::{
     DaemonCommand, DaemonResponse, DbCountParams, DbCreateDatabaseParams, DbFigureParams,
@@ -1329,6 +1330,12 @@ struct DbQueryArgs {
                        (`index` or `exact`) and `ranking_reason` says why."
     )]
     ranking: Option<String>,
+    #[schemars(
+        description = "Conditions on declared fields of the collection, such as \
+                       `{\"project\": \"HADES\"}`. A field is declared by an index in the \
+                       database's schema, and a refusal names the declared ones."
+    )]
+    filter: Option<Filter>,
 }
 
 /// `db_query`'s `ranking` argument.
@@ -1893,6 +1900,59 @@ impl schemars::JsonSchema for HomePutArgs {
     }
 }
 
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ConversationPutFields {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = "Key of the conversation, 32 lowercase hex characters")]
+    conversation: String,
+    #[schemars(
+        description = "Name of the part: `t0001` and on for the talk, `h0001` and on for reports of helper agents"
+    )]
+    part: String,
+    #[schemars(description = "SHA-256 of `body` as JSON with sorted keys and no spaces")]
+    sha256: String,
+    #[schemars(
+        description = "The part. Omitted: the call asks whether a part with this hash is held."
+    )]
+    body: Option<hades_core::conversations::model::PartBody>,
+}
+
+/// The arguments of `conversation_put`, with a parse of their own as
+/// [`HomePutArgs`]: what was sent can be the text of a conversation (g16).
+struct ConversationPutArgs(ConversationPutFields);
+
+impl<'de> serde::Deserialize<'de> for ConversationPutArgs {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        ConversationPutFields::deserialize(from)
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom(hades_core::conversations::model::PUT_SHAPE))
+    }
+}
+
+impl schemars::JsonSchema for ConversationPutArgs {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        ConversationPutFields::schema_name()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        ConversationPutFields::json_schema(generator)
+    }
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ConversationForgetArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = "Key of the conversation, 32 lowercase hex characters")]
+    conversation: String,
+    #[schemars(description = "Names of 1 to 1000 parts. Omitted: the whole conversation.")]
+    parts: Option<Vec<String>>,
+    #[schemars(description = "True counts what would go and removes nothing. Default false.")]
+    dry_run: Option<bool>,
+}
+
 // A field that is dropped without a word would start a read, or a removal, that was
 // only to be counted: `dryrun` for `dry_run` (g13 step 3).
 
@@ -2377,7 +2437,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection. Vectors are ranked through a vector index where the database has one, and by exact scan otherwise. A hit read from a file of the home map carries `home_file`, the row key of that file, and `source_rel`, its place in the home folder now."
+        description = "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection. Vectors are ranked through a vector index where the database has one, and by exact scan otherwise. A hit read from a file of the home map carries `home_file`, the row key of that file, and `source_rel`, its place in the home folder now. A hit with `kind: conversation` is a record of what was said on its date."
     )]
     async fn db_query(
         &self,
@@ -2402,6 +2462,7 @@ impl HadesMcpServer {
                 structural: a.structural.unwrap_or(false),
                 figure_limit: a.figure_limit,
                 ranking,
+                filter: a.filter,
             },
         )
         .await
@@ -2819,6 +2880,49 @@ impl HadesMcpServer {
         .await
     }
 
+    #[tool(
+        description = "Store one part of a conversation that a person had with an agent. The front end sends it, after it took secrets and private paths out on the person's own machine. Without `body`, the reply says whether a part with this hash is held. With it, the part replaces the one of the same name, and its passages are embedded for `db_query`. A part holds at most 512 KiB of JSON. Its links run to files of the home map by row key and to pull requests, and a file that is not in the map gets no link and is counted in `not_on_map`. Requires provisioning, and writes only into the client's own database."
+    )]
+    async fn conversation_put(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(ConversationPutArgs(a)): Parameters<ConversationPutArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "conversation_put",
+            &parts,
+            a.db,
+            DaemonCommand::ConversationPut(hades_core::conversations::model::PutParams {
+                conversation: a.conversation,
+                part: a.part,
+                sha256: a.sha256,
+                body: a.body,
+            }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Remove a conversation from the database, or some of its parts: the text, the passages, the vectors and the links that were stored with them. `dry_run: true` changes nothing. The reply names the parts, and counts in `links`, by collection, the authored links that end at them. Those links are never removed, and point at nothing once their part is gone. The removal is final: the text comes back only when the front end sends it again. Requires provisioning, and writes only into the client's own database."
+    )]
+    async fn conversation_forget(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<ConversationForgetArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "conversation_forget",
+            &parts,
+            a.db,
+            DaemonCommand::ConversationForget(hades_core::conversations::model::ForgetParams {
+                conversation: a.conversation,
+                parts: a.parts,
+                dry_run: a.dry_run.unwrap_or(false),
+            }),
+        )
+        .await
+    }
+
     // One tool for each workspace operation (g8). Which credential may call
     // which is the service's to say, so every client is shown all eleven.
 
@@ -3148,7 +3252,10 @@ impl ServerHandler for HadesMcpServer {
              `home_apply` writes it. `home_choose` holds which folders and files are chosen \
              for reading, and `home_put` takes the front end's copy of a chosen file. \
              `home_ingest` reads the chosen files, and `home_forget` removes readings on \
-             request. All five need provisioning.\n\n\
+             request. All five need provisioning. `conversation_put` and \
+             `conversation_forget` store and remove parts of the client's own \
+             conversations with an agent, and need provisioning too. A stored part is found \
+             by `db_query` beside the documents, with `kind: conversation`.\n\n\
              Ownership: `ingest_start` rewrites rows and edges its files own. \
              `kg_add_node` and `kg_add_edge` write into separate authored \
              collections, so re-ingest does not replace those rows. An authored \
@@ -5113,7 +5220,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 42);
+        assert_eq!(listed.len(), 44);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -5140,6 +5247,8 @@ mod tests {
                 // prefixes and roots. Advertised rather than hidden so a client
                 // learns why it cannot provision instead of concluding the
                 // capability does not exist.
+                "conversation_forget",
+                "conversation_put",
                 "create_database",
                 "db_collections",
                 "db_count",
@@ -5511,7 +5620,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 42);
+        assert_eq!(tools.len(), 44);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);
