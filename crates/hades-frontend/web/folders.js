@@ -18,7 +18,7 @@
     read:'Reading files', remove:'Removing', done:'Done'};
 
   const state = {
-    db:null, marks:null, saved:null, missing:[], byType:[], run:null, plan:null,
+    db:null, marks:null, saved:null, missing:[], byType:[], first:false, apart:new Set(), run:null, plan:null,
     asked:0, timer:null, pollTimer:null, starting:false, mine:false, dead:false, hidden:false,
     open:new Set(), rows:[], tree:0,
   };
@@ -55,6 +55,7 @@
     throw error;
   }
   const post = (route, body = {}) => api(`/api/folders/${route}`, body);
+  const many = (n, one, more) => `${n} ${n === 1 ? one : more}`;
 
   let noticeFrom = '';
   function notice(text, from = '') {
@@ -78,18 +79,20 @@
     if (row.files) list.push(M.count(row.files, 'file'));
     if (row.other_disk) list.push('another disk');
     if (row.hidden) list.push('hidden, needs its own mark');
+    if (row.waiting) list.push(many(row.waiting, 'file waits', 'files wait'));
+    if (row.failed) list.push(`${M.count(row.failed, 'file')} could not be read`);
     if (row.lock) return list;
-    const byType = state.byType.includes(row.place);
+    const apart = [...state.apart];
+    const mark = M.effective(state.marks, row.place, apart);
+    const byType = mark.map && state.byType.includes(row.place);
     if (byType) list.push('by type');
-    const mark = M.effective(state.marks, row.place, row.hidden);
-    const way = !mark.map && M.isWay(state.marks, row.place);
+    const way = !mark.map && M.isWay(state.marks, row.place, apart);
     const want = mark.embed ? 'embedded' : mark.map ? 'mapped' : way ? 'way' : null;
     if (way) list.push('only the name goes in');
     // With a choice by type the marks do not say how much is embedded.
     const differs = byType ? !want !== !row.stored : want !== row.stored;
     if (differs) list.push('waits for Ingest');
     else if (want) list.push(way ? 'name is in the graph' : 'in the graph');
-    if (row.waiting) list.push(`${M.count(row.waiting, 'file')} ${row.waiting === 1 ? 'waits' : 'wait'}`);
     return list;
   }
 
@@ -97,13 +100,13 @@
     const {row, boxes, said} = entry;
     said.replaceChildren(...words(row).map(text => el('span', 'word', text)));
     if (!boxes) return;
-    const mark = M.effective(state.marks, row.place, row.hidden);
-    const byType = state.byType.includes(row.place);
+    const mark = M.effective(state.marks, row.place, [...state.apart]);
+    const typed = state.byType.includes(row.place);
     boxes.map.checked = mark.map;
     boxes.map.disabled = locked();
     boxes.embed.checked = mark.embed;
-    boxes.embed.indeterminate = byType;
-    boxes.embed.disabled = locked() || byType;
+    boxes.embed.indeterminate = typed && mark.map;
+    boxes.embed.disabled = locked() || typed;
   }
 
   function checkbox(row, kind, word) {
@@ -112,7 +115,7 @@
     box.setAttribute('aria-label', `${word} ${label(row.place)}`);
     box.onchange = () => {
       notice('');
-      change(M.setMark(state.marks, row.place, kind, box.checked, state.byType));
+      change(M.setMark(state.marks, row.place, kind, box.checked, {typed:state.byType, apart:[...state.apart]}));
     };
     const wrap = el('label', 'mark');
     wrap.append(box, el('span', '', word));
@@ -120,6 +123,7 @@
   }
 
   function folder(row) {
+    if (row.other_disk) state.apart.add(row.place); else state.apart.delete(row.place);
     const line = el('div', 'row'), item = el('li', 'folder'), inside = el('ul');
     inside.hidden = true;
     const private_ = row.lock === 'private';
@@ -215,6 +219,7 @@
       if (noticeFrom === 'plan') notice('');
     } catch (error) {
       if (asked !== state.asked) return;
+      if (error.code === 'RUNNING') return running();
       notice(error.message, 'plan');
     }
     renderBar();
@@ -234,16 +239,22 @@
     }));
   }
 
+  /// The first Ingest writes the marks, also when they look as the map does.
+  const unsaved = () => !!state.marks
+    && ((state.first && state.marks.mapped.length > 0) || !M.same(state.marks, state.saved));
+
   function renderBar() {
     const plan = state.plan;
-    const changed = !!state.marks && !M.same(state.marks, state.saved);
+    const changed = unsaved();
     const todo = $('todo');
     if (state.run?.running) todo.textContent = 'The marks are locked while Ingest runs.';
     else if (!plan) todo.textContent = state.marks && !state.dead && noticeFrom !== 'plan' ? 'Working out what to do…' : '';
     else {
       todo.replaceChildren(el('span', '', M.todo(plan, changed)));
       const gone = plan.remove.gone;
-      if (gone) todo.append(el('span', 'gone', `${M.count(gone, 'file')} ${gone === 1 ? 'is' : 'are'} gone from your disk and still in the database.`));
+      if (gone) todo.append(el('span', 'also', `${many(gone, 'file is', 'files are')} gone from your disk and still in the database.`));
+      const linked = plan.remove.linked;
+      if (linked) todo.append(el('span', 'also', `${many(linked, 'document stays', 'documents stay')} because of a link.`));
     }
     const way = plan?.way || [];
     $('way').hidden = !way.length;
@@ -251,13 +262,14 @@
     list.append(...way.map(place => { const item = el('li'); item.append(name(place)); return item; }));
     $('way').replaceChildren(el('p', '', 'The names of these folders go in too, and nothing else of them:'), list);
     $('notes').replaceChildren(...(plan?.notes || []).map(text => el('p', '', text)));
-    $('ingest').disabled = locked() || !plan || !(M.hasWork(plan) || changed || plan.remove.gone);
+    $('ingest').disabled = locked() || !plan || !(M.hasWork(plan) || changed || plan.remove.gone || plan.remove.linked);
   }
 
   function render() {
     if (!state.marks) return;
     state.rows.forEach(refreshRow);
     $('show-hidden').disabled = state.dead;
+    $('first').hidden = !state.first;
     renderMissing();
     renderBar();
   }
@@ -266,25 +278,48 @@
 
   function closeQuestion() { $('question').hidden = true; }
 
+  /// Whether the plan takes anything off the map or out of the database.
+  const removes = plan => plan.map.take_off + M.removed(plan) > 0;
+
   function ask(plan) {
-    const files = M.removed(plan), gone = plan.remove.gone;
+    const files = M.removed(plan), off = plan.map.take_off, {gone, linked} = plan.remove;
     const lines = [];
-    $('question-title').textContent = files
-      ? `Remove what was read of ${M.count(files, 'file')}?`
-      : 'Some files are gone from your disk.';
-    if (plan.remove.not_embedded) lines.push('A document that you made a link to stays when you only take Embed off.');
-    if (plan.remove.unmapped) lines.push('With Map off it goes, also with a link to it. The link is cut.');
+    let title = gone ? 'Some files are gone from your disk.' : 'Some documents stay because of a link.';
+    if (files) {
+      title = `Remove what was read of ${M.count(files, 'file')}?`;
+      if (off) lines.push(`${many(off, 'folder comes', 'folders come')} off the map.`);
+    } else if (off) title = `Take ${M.count(off, 'folder')} off the map?`;
+    lines.push('A document that somebody linked to stays, and is listed here afterwards. Taking a folder off the map removes it with its links.');
+    $('question-title').textContent = title;
     $('question-lines').replaceChildren(...lines.map(text => el('p', '', text)));
     $('gone-part').hidden = !gone;
     $('gone-box').checked = false;
     $('gone-text').textContent = gone
-      ? `${M.count(gone, 'file')} ${gone === 1 ? 'is' : 'are'} gone from your disk. The text is still in the database.` : '';
-    $('answer-yes').textContent = files ? 'Yes, ingest and remove' : 'Ingest';
+      ? `${many(gone, 'file is', 'files are')} gone from your disk. The text is still in the database.` : '';
+    $('links-part').hidden = !linked;
+    $('links-box').checked = false;
+    $('links-text').textContent = linked ? `${many(linked, 'document stays', 'documents stay')} because of a link.` : '';
+    $('answer-yes').textContent = removes(plan) ? 'Yes, ingest and remove' : 'Ingest';
     $('question').hidden = false;
     $('answer-no').focus();
   }
 
-  async function send(confirmed, removeGone) {
+  /// Another Ingest holds the run: show it. What this page marked is not saved.
+  async function running() {
+    notice(unsaved() ? 'Another Ingest was running. Your marks here were not saved.' : 'Another Ingest is running.');
+    state.asked += 1;
+    state.plan = null;
+    state.mine = false;
+    let run;
+    try { ({run} = await post('run')); } catch (error) { notice(error.message); return; }
+    if (run?.running) return follow(run);
+    // It ended in between.
+    state.run = run;
+    showRun(run);
+    await finished(run);
+  }
+
+  async function send(removeGone, withLinks) {
     const plan = state.plan;
     if (!plan || locked()) return;
     closeQuestion();
@@ -292,7 +327,8 @@
     state.starting = true;
     render();
     try {
-      const {run} = await post('ingest', {plan:plan.plan, confirmed, remove_gone:removeGone});
+      const {run} = await post('ingest', {plan:plan.plan, confirmed:removes(plan) || removeGone || withLinks,
+        remove_gone:removeGone, with_links:withLinks});
       state.starting = false;
       state.mine = true;
       const followed = follow(run);
@@ -306,6 +342,8 @@
         reload();
         replan(400);
         render();
+      } else if (error.code === 'RUNNING') {
+        await running();
       } else {
         notice(error.message);
         render();
@@ -346,6 +384,7 @@
     const kept = run.kept_for_links, cut = run.links_cut;
     if (kept) parts.push(el('p', '', kept === 1 ? '1 document stays because of a link.' : `${kept} documents stay because of links.`));
     if (cut) parts.push(el('p', '', cut === 1 ? '1 link was cut.' : `${cut} links were cut.`));
+    parts.push(...run.notes.map(text => el('p', '', text)));
     if (run.summary) parts.push(el('p', 'summary', run.summary));
     box.replaceChildren(...parts);
   }
@@ -395,6 +434,7 @@
     if (!keep) state.marks = answer.marks;
     state.missing = answer.missing;
     state.byType = answer.by_type;
+    state.first = answer.first;
     return answer.run;
   }
 
@@ -404,10 +444,11 @@
     $('ingest').onclick = () => {
       const plan = state.plan;
       if (!plan) return;
-      if (M.removed(plan) || plan.remove.gone) ask(plan); else send(false, false);
+      if (removes(plan) || plan.remove.gone || plan.remove.linked) ask(plan); else send(false, false);
     };
     $('answer-no').onclick = () => { closeQuestion(); $('ingest').focus(); };
-    $('answer-yes').onclick = () => send(true, !!state.plan?.remove.gone && !!$('gone-box').checked);
+    $('answer-yes').onclick = () => send(!!state.plan?.remove.gone && !!$('gone-box').checked,
+      !!state.plan?.remove.linked && !!$('links-box').checked);
     $('question').onkeydown = event => {
       if (event.key !== 'Escape') return;
       event.preventDefault();

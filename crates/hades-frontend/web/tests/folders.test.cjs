@@ -11,7 +11,7 @@ const M = require('../folders-model.js');
 // ---------- the model ----------
 
 const marks = (more = {}) => ({mapped:[], not_mapped:[], embedded:[], not_embedded:[], ...more});
-const state = (m, place, hidden) => { const e = M.effective(m, place, hidden); return [e.map, e.embed]; };
+const state = (m, place, apart) => { const e = M.effective(m, place, apart); return [e.map, e.embed]; };
 
 test('the nearest mark at or above a place decides, and with none it is off', () => {
   const m = marks({mapped:['Documents', 'Documents/a/b'], not_mapped:['Documents/a'], embedded:['Documents'], not_embedded:['Documents/papers']});
@@ -32,10 +32,10 @@ test('Embed is on only where Map is', () => {
 
 test('a hidden folder takes no mark from above', () => {
   const m = marks({mapped:['a'], embedded:['a']});
-  assert.deepEqual(state(m, 'a/.cache', true), [false, false]);
+  assert.deepEqual(state(m, 'a/.cache'), [false, false]);
   assert.deepEqual(state(m, 'a/.cache/x'), [false, false]);
   const own = marks({mapped:['a', 'a/.cache']});
-  assert.deepEqual(state(own, 'a/.cache', true), [true, false]);
+  assert.deepEqual(state(own, 'a/.cache'), [true, false]);
   assert.deepEqual(state(own, 'a/.cache/x'), [true, false]);
 });
 
@@ -76,14 +76,28 @@ test('Map on a folder deep below one without a mark does not embed it', () => {
 test('a mark on a hidden folder stays when the folder above is turned on, and goes when it is turned off', () => {
   const m = marks({mapped:['a/.x'], embedded:['a/.x']});
   const on = M.setMark(m, 'a', 'embed', true);
-  assert.deepEqual(state(on, 'a/.x', true), [true, true]);
+  assert.deepEqual(state(on, 'a/.x'), [true, true]);
   assert.deepEqual(M.setMark(on, 'a', 'map', false), marks());
 });
 
-test('a choice by type is left as it is', () => {
-  const m = marks({mapped:['a'], embedded:['a/b']});
-  assert.deepEqual(M.setMark(m, 'a', 'embed', false, ['a/b']).embedded, ['a/b']);
-  assert.deepEqual(M.setMark(m, 'a', 'map', false, ['a/b']), marks(), 'Map off takes all of it');
+test('a folder with a choice by type gets no entry in the embed lists', () => {
+  const m = marks({mapped:['a'], embedded:['a'], not_mapped:['a/b']});
+  const on = M.setMark(m, 'a/b/c', 'map', true, {typed:['a/b/c']});
+  assert.deepEqual(on.not_embedded, []);
+  assert.deepEqual(M.setMark(marks({embedded:['x']}), 'x', 'map', true, {typed:['x']}).not_embedded, []);
+});
+
+test('a folder on another disk takes no mark from above, and keeps its own', () => {
+  const m = marks({mapped:['a', 'a/disk'], embedded:['a']});
+  const apart = ['a/disk'];
+  assert.deepEqual(state(marks({mapped:['a'], embedded:['a']}), 'a/disk', apart), [false, false]);
+  assert.deepEqual(state(m, 'a/disk/x', apart), [true, false]);
+  assert.deepEqual(M.setMark(marks({mapped:['a']}), 'a/disk', 'map', true, {apart}).mapped, ['a', 'a/disk']);
+  assert.deepEqual(M.setMark(m, 'a', 'embed', true, {apart}).mapped, ['a', 'a/disk']);
+  assert.deepEqual(M.setMark(marks({mapped:['a/disk']}), 'a', 'map', true, {apart}).mapped, ['a/disk', 'a']);
+  assert.deepEqual(M.setMark(m, 'a', 'map', false, {apart}), marks());
+  assert.deepEqual(M.setMark(m, 'a/disk', 'map', false, {apart}), marks({mapped:['a'], embedded:['a']}));
+  assert.equal(M.isWay(marks({mapped:['a/disk/x']}), 'a', apart), true);
 });
 
 test('a way is a folder without a mark with a mark below it', () => {
@@ -93,7 +107,7 @@ test('a way is a folder without a mark with a mark below it', () => {
 });
 
 const plan = (more = {}) => ({plan:'p1', map:{add:0, take_off:0}, embed:{files:0, bytes:0},
-  remove:{unmapped:0, not_embedded:0, gone:0}, way:[], notes:[], ...more});
+  remove:{unmapped:0, not_embedded:0, gone:0, linked:0}, way:[], notes:[], ...more});
 
 test('the line To do', () => {
   assert.equal(M.todo(plan({map:{add:3, take_off:0}, embed:{files:45, bytes:54e6}}), true),
@@ -107,7 +121,7 @@ test('the line To do', () => {
 // ---------- the page ----------
 
 const row = (place, more = {}) => ({name:place.split('/').pop(), place, lock:null, hidden:false, other_disk:false,
-  has_folders:false, files:0, stored:null, waiting:0, ...more});
+  has_folders:false, files:0, stored:null, waiting:0, failed:0, ...more});
 const HOSTILE = '<img src=x onerror=alert(1)> "q" \'s\'\nsecond \u202Eline';
 const TREE = {
   '': [row('Documents', {has_folders:true, files:2}), row('Pictures'), row('Projects', {other_disk:true}),
@@ -116,7 +130,7 @@ const TREE = {
   [HOSTILE]: [row(`${HOSTILE}/in`)],
 };
 const run = (more = {}) => ({running:true, part:'send', done:1, total:4, failed:[], failed_total:0,
-  kept_for_links:0, links_cut:0, error:null, summary:'', ...more});
+  kept_for_links:0, links_cut:0, error:null, summary:'', notes:[], ...more});
 
 class PageElement extends Element {
   set innerHTML(_) { throw new Error('innerHTML is not allowed on this page'); }
@@ -139,7 +153,7 @@ async function load(server = {}, {key = 'k'.repeat(64)} = {}) {
   const location = {origin:'http://127.0.0.1:4321', pathname:'/folders', search:''};
   const routes = {
     start:() => ({database:'notes_kb', graphs:[], collections:[]}),
-    marks:() => ({marks:marks(), missing:[], by_type:[], run:null}),
+    marks:() => ({marks:marks(), missing:[], by_type:[], first:false, run:null}),
     list:({at}) => ({at, rows:TREE[at] || [], files:at ? 1 : 7, left_out:0}),
     plan:() => plan(),
     ingest:() => ({run:run()}),
@@ -257,7 +271,7 @@ test('the tree loads a folder when it is opened, once', async () => {
 test('a row with a lock has a word and no checkbox', async () => {
   const locks = ['private', 'keys', 'closed', 'skipped', 'unreadable'];
   const page = await load({list:({at}) => ({at, rows:locks.map(lock => row(`f-${lock}`, {lock})), files:0, left_out:0})});
-  assert.deepEqual(page.root.all().filter(n => n.tag === 'input').map(n => n.id), ['show-hidden', 'gone-box']);
+  assert.deepEqual(page.root.all().filter(n => n.tag === 'input').map(n => n.id), ['show-hidden', 'gone-box', 'links-box']);
   for (const word of [/private in your settings/, /holds keys/, /closed in your settings/, /build output or ignored/, /cannot be read/]) {
     assert.match(page.text('tree'), word);
   }
@@ -333,7 +347,7 @@ test('a plan is asked at most once in 400 ms, and an old answer is dropped', asy
   answers[1](plan({plan:'old', map:{add:2, take_off:0}})); await page.settle();
   assert.match(page.text('todo'), /map 3 folders/);
   await page.press('ingest');
-  assert.deepEqual(page.sent('ingest')[0].body, {plan:'new', confirmed:false, remove_gone:false});
+  assert.deepEqual(page.sent('ingest')[0].body, {plan:'new', confirmed:false, remove_gone:false, with_links:false});
 });
 
 test('an old answer that comes between two changes is dropped too', async () => {
@@ -358,18 +372,23 @@ test('the names on the way and the notes of the plan are shown', async () => {
   assert.match(page.text('notes'), /A note from the walk/);
 });
 
-const removing = () => plan({plan:'p9', map:{add:0, take_off:1}, remove:{unmapped:2, not_embedded:3, gone:4}});
+const removing = () => plan({plan:'p9', map:{add:0, take_off:1}, remove:{unmapped:2, not_embedded:3, gone:4, linked:5}});
+const LINKS = 'A document that somebody linked to stays, and is listed here afterwards. Taking a folder off the map removes it with its links.';
+const answered = page => page.sent('ingest')[0].body;
 
-test('a removal is asked about in the page, and gone files have their own box', async () => {
+test('a removal is asked about in the page, and gone and linked have their own boxes', async () => {
   const page = await load({plan:removing});
   assert.equal(page.$('question').hidden, true);
   await page.press('ingest');
   assert.equal(page.$('question').hidden, false);
   assert.match(page.text('question'), /5 files/);
+  assert.match(page.text('question'), /1 folder comes off the map/);
   assert.match(page.text('question'), /This is permanent\. Only a backup brings it back\./);
   assert.match(page.text('question'), /4 files are gone from your disk/);
-  assert.match(page.text('question'), /link/);
+  assert.match(page.text('question'), /5 documents stay because of a link/);
+  assert.ok(page.text('question').includes(LINKS));
   assert.equal(page.$('gone-box').checked, false);
+  assert.equal(page.$('links-box').checked, false);
   assert.equal(page.document.activeElement, page.$('answer-no'));
   assert.equal(page.sent('ingest').length, 0);
   await page.press('answer-no');
@@ -377,28 +396,117 @@ test('a removal is asked about in the page, and gone files have their own box', 
   assert.equal(page.document.activeElement, page.$('ingest'));
   assert.equal(page.sent('ingest').length, 0);
   await page.press('ingest'); await page.press('answer-yes');
-  assert.deepEqual(page.sent('ingest')[0].body, {plan:'p9', confirmed:true, remove_gone:false});
+  assert.deepEqual(answered(page), {plan:'p9', confirmed:true, remove_gone:false, with_links:false});
 });
 
-test('Escape closes the question, and a ticked box removes the gone files', async () => {
+test('Escape closes the question, and ticked boxes are sent', async () => {
   const page = await load({plan:removing});
   await page.press('ingest');
   page.$('question').onkeydown({key:'Escape', preventDefault() {}});
   assert.equal(page.$('question').hidden, true);
   await page.press('ingest');
-  page.$('gone-box').checked = true;
+  page.$('gone-box').checked = true; page.$('links-box').checked = true;
   await page.press('answer-yes');
-  assert.deepEqual(page.sent('ingest')[0].body, {plan:'p9', confirmed:true, remove_gone:true});
+  assert.deepEqual(answered(page), {plan:'p9', confirmed:true, remove_gone:true, with_links:true});
 });
 
-test('gone files alone can be removed too', async () => {
-  const page = await load({plan:() => plan({remove:{unmapped:0, not_embedded:0, gone:1}})});
-  assert.match(page.text('todo'), /1 file is gone from your disk/);
+test('a folder that comes off the map is asked about, with no file removed', async () => {
+  const page = await load({plan:() => plan({map:{add:0, take_off:2}})});
   await page.press('ingest');
-  assert.doesNotMatch(page.text('question'), /permanent.*0 files/);
-  page.$('gone-box').checked = true;
+  assert.equal(page.sent('ingest').length, 0);
+  assert.match(page.text('question-title'), /Take 2 folders off the map\?/);
+  assert.equal(page.$('gone-part').hidden, true);
+  assert.equal(page.$('links-part').hidden, true);
   await page.press('answer-yes');
-  assert.deepEqual(page.sent('ingest')[0].body, {plan:'p1', confirmed:true, remove_gone:true});
+  assert.deepEqual(answered(page), {plan:'p1', confirmed:true, remove_gone:false, with_links:false});
+});
+
+for (const [what, field, box, sent] of [['gone files', 'gone', 'gone-box', 'remove_gone'], ['linked documents', 'linked', 'links-box', 'with_links']]) {
+  test(`${what} alone make Ingest available`, async () => {
+    const page = await load({plan:() => plan({remove:{unmapped:0, not_embedded:0, gone:0, linked:0, [field]:1}})});
+    assert.match(page.text('todo'), field === 'gone' ? /1 file is gone from your disk/ : /1 document stays because of a link/);
+    await page.press('ingest');
+    await page.press('answer-yes');
+    assert.deepEqual(answered(page), {plan:'p1', confirmed:false, remove_gone:false, with_links:false});
+    await page.wait(1000);
+    const again = await load({plan:() => plan({remove:{unmapped:0, not_embedded:0, gone:0, linked:0, [field]:1}})});
+    await again.press('ingest');
+    again.$(box).checked = true;
+    await again.press('answer-yes');
+    assert.deepEqual(answered(again), {plan:'p1', confirmed:true, remove_gone:false, with_links:false, [sent]:true});
+  });
+}
+
+test('the first Ingest is announced, and saves the marks even with nothing to count', async () => {
+  let first = true;
+  const page = await load({
+    marks:() => ({marks:marks({mapped:['Documents']}), missing:[], by_type:[], first, run:null}),
+    ingest:() => { first = false; return {run:run({running:false, part:'done'})}; },
+  });
+  assert.equal(page.$('first').hidden, false);
+  assert.equal(page.text('first'), 'Your first Ingest here makes the map follow these marks.');
+  assert.match(page.text('todo'), /save your marks/);
+  await page.press('ingest'); await page.wait(400);
+  assert.equal(page.$('first').hidden, true);
+  assert.equal(page.$('ingest').disabled, true);
+});
+
+test('a later visit says nothing of a first Ingest', async () => {
+  const page = await load();
+  assert.equal(page.$('first').hidden, true);
+});
+
+test('a folder on another disk is not ticked by the folder above, and keeps its own mark', async () => {
+  const page = await load({list:({at}) => ({at, files:0, left_out:0,
+    rows:at ? [row('Documents/disk', {other_disk:true})] : [row('Documents', {has_folders:true})]})});
+  await page.tick('Map Documents');
+  await page.open('Documents');
+  assert.equal(page.box('Map disk, inside Documents').checked, false);
+  await page.tick('Map disk, inside Documents');
+  await page.wait(400);
+  assert.deepEqual(page.sent('plan').at(-1).body.marks.mapped, ['Documents', 'Documents/disk']);
+});
+
+test('files that could not be read are counted on the row', async () => {
+  const page = await load({list:({at}) => ({at, files:0, left_out:0, rows:[row('Documents', {failed:3}), row('Pictures', {failed:1})]})});
+  assert.match(page.rowOf('Documents').textContent, /3 files could not be read/);
+  assert.match(page.rowOf('Pictures').textContent, /1 file could not be read/);
+});
+
+test('the notes of a run are shown as text', async () => {
+  const page = await load({marks:() => ({marks:marks(), missing:[], by_type:[], first:false,
+    run:run({running:false, part:'done', notes:['<b>2 files</b> were skipped.']})})});
+  assert.match(page.text('run'), /<b>2 files<\/b> were skipped\./);
+});
+
+test('a refused Ingest during another one shows the running job', async () => {
+  let saved = marks();
+  const steps = [run({part:'read'}), run({running:false, part:'done'})];
+  const page = await load({
+    marks:() => ({marks:saved, missing:[], by_type:[], first:false, run:null}),
+    plan:() => plan({map:{add:1, take_off:0}}),
+    ingest:() => ({status:409, body:{code:'RUNNING', error:'one is running'}}),
+    run:() => ({run:steps.shift()}),
+  });
+  await page.tick('Map Documents'); await page.wait(400);
+  await page.press('ingest');
+  assert.match(page.text('run'), /Reading files/);
+  assert.match(page.text('notice'), /Another Ingest.*not saved/s);
+  assert.equal(page.box('Map Documents').disabled, true);
+  saved = marks({mapped:['Pictures']});
+  await page.wait(1000);
+  assert.equal(page.box('Map Documents').checked, false);
+  assert.equal(page.box('Map Pictures').checked, true);
+});
+
+test('a refused plan during a run shows the job, also when it has just ended', async () => {
+  const page = await load({
+    plan:() => ({status:409, body:{code:'RUNNING', error:'one is running'}}),
+    run:() => ({run:run({running:false, part:'done', summary:'All done.'})}),
+  });
+  assert.equal(page.sent('run').length, 1);
+  assert.match(page.text('run'), /All done\./);
+  assert.equal(page.sent('marks').length, 2);
 });
 
 test('a change of a mark closes the question', async () => {

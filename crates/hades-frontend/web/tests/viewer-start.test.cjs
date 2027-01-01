@@ -41,6 +41,13 @@ test('the page starts empty and asks one route', async () => {
   assert.match(page.text('collections'), /chunks · 3/);
 });
 
+test('the link to the folder screen shows only when the viewer has it', async () => {
+  for (const [folders, hidden] of [[true, false], [false, true], [undefined, true]]) {
+    const page = await load({answer:library({'/api/start':() => ({...START, folders})})});
+    assert.equal(page.$('folders-link').hidden, hidden, String(folders));
+  }
+});
+
 test('every request names the database it was opened on', async () => {
   const page = await load({answer:library()});
   await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling');

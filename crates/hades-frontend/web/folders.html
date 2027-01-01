@@ -18,6 +18,7 @@
   <p><b>Map</b> puts the names of a folder, and of all in it, into the graph.<br>
     <b>Embed</b> also reads the files, so that search finds them.</p>
   <p>Nothing happens until you press Ingest. Your marks are saved then.</p>
+  <p id="first" hidden>Your first Ingest here makes the map follow these marks.</p>
   <div id="notice" role="alert" hidden></div>
   <p id="said" class="unseen" role="status"></p>
   <section id="run" tabindex="-1" aria-label="Ingest" hidden></section>
@@ -31,7 +32,11 @@
     <div id="question-lines"></div>
     <div id="gone-part" hidden>
       <p id="gone-text"></p>
-      <label class="mark" for="gone-box"><input type="checkbox" id="gone-box"><span>Remove these too</span></label>
+      <label class="mark" for="gone-box"><input type="checkbox" id="gone-box"><span>Remove the gone files too</span></label>
+    </div>
+    <div id="links-part" hidden>
+      <p id="links-text"></p>
+      <label class="mark" for="links-box"><input type="checkbox" id="links-box"><span>Remove these documents too, with their links</span></label>
     </div>
     <p id="question-warning"><b>This is permanent. Only a backup brings it back.</b></p>
     <button type="button" id="answer-no">No, go back</button>

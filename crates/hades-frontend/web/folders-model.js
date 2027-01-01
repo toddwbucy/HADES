@@ -2,7 +2,9 @@
  *
  * A place is a path below the home folder, with `/` and no leading slash. The
  * nearest entry at or above it decides, for Map and for Embed on their own,
- * and Embed is on only where Map is. */
+ * and Embed is on only where Map is. A hidden folder and one on another disk
+ * take nothing from above. `apart` names the folders on another disk; a hidden
+ * one shows by its name. */
 (function (root) {
   const LISTS = {map:['mapped', 'not_mapped'], embed:['embedded', 'not_embedded']};
   const ALL = [...LISTS.map, ...LISTS.embed];
@@ -10,72 +12,72 @@
   const parentOf = place => place.includes('/') ? place.slice(0, place.lastIndexOf('/')) : null;
   const hiddenName = name => name.startsWith('.');
 
-  /// What the entries say. A hidden folder takes nothing from above, so the
-  /// search stops at the deepest hidden folder on the way.
-  function chain(marks, place, kind, hidden) {
-    const parts = place.split('/');
-    const deepest = hidden ? parts.length - 1 : parts.findLastIndex(hiddenName);
+  /// Whether the last folder of the place takes nothing from above.
+  const own = (place, apart) => hiddenName(place.slice(place.lastIndexOf('/') + 1)) || apart.includes(place);
+
+  /// What the entries say. The search stops at the deepest folder on the way
+  /// that takes nothing from above.
+  function chain(marks, place, kind, apart) {
     const [on, off] = LISTS[kind];
-    for (let n = parts.length; n > Math.max(deepest, 0); n--) {
-      const at = parts.slice(0, n).join('/');
+    for (let at = place; at !== null; at = own(at, apart) ? null : parentOf(at)) {
       if (marks[off].includes(at)) return false;
       if (marks[on].includes(at)) return true;
     }
     return false;
   }
 
-  function effective(marks, place, hidden = false) {
-    const map = chain(marks, place, 'map', hidden);
-    return {map, embed:map && chain(marks, place, 'embed', hidden), own:ALL.some(list => marks[list].includes(place))};
+  function effective(marks, place, apart = []) {
+    const map = chain(marks, place, 'map', apart);
+    return {map, embed:map && chain(marks, place, 'embed', apart), own:ALL.some(list => marks[list].includes(place))};
   }
 
   const copy = marks => Object.fromEntries(ALL.map(list => [list, [...marks[list]]]));
 
   /// What the place takes from above when it has no entry of its own.
-  function above(marks, place, kind) {
+  function above(marks, place, kind, apart) {
     const parent = parentOf(place);
-    const hidden = hiddenName(place.slice((parent?.length ?? -1) + 1));
-    return parent !== null && !hidden && chain(marks, parent, kind, false);
+    return parent !== null && !own(place, apart) && chain(marks, parent, kind, apart);
   }
 
-  /// The entry of the place itself, and none when the place above says the same.
-  function enter(marks, place, kind, on) {
+  /// The entry of the place itself, and none when it says what comes from above.
+  function enter(marks, place, kind, on, apart) {
     const [yes, no] = LISTS[kind];
     for (const list of LISTS[kind]) marks[list] = marks[list].filter(at => at !== place);
-    if (above(marks, place, kind) !== on) marks[on ? yes : no].push(place);
+    if (above(marks, place, kind, apart) !== on) marks[on ? yes : no].push(place);
   }
 
-  /// Takes out the entries below the place. A mark on a hidden folder, or below
-  /// one, does not come from above: it goes only when the place is turned off.
-  /// `keep` holds the places whose choice the page must not change.
-  function clear(marks, place, kind, on, keep) {
-    const depth = place.split('/').length;
-    const apart = at => at.split('/').slice(depth).some(hiddenName);
+  /// Takes out the entries below the place. A mark on a folder that takes
+  /// nothing from above, or below one, goes only when the place is turned off.
+  function clear(marks, place, kind, on, apart) {
+    const separate = at => {
+      for (let up = at; up !== place; up = parentOf(up)) if (own(up, apart)) return true;
+      return false;
+    };
     for (const list of LISTS[kind]) {
-      marks[list] = marks[list].filter(at => !below(at, place) || keep.includes(at) || (on && apart(at)));
+      marks[list] = marks[list].filter(at => !below(at, place) || (on && separate(at)));
     }
   }
 
-  function setMark(marks, place, kind, on, keep = []) {
+  /// `typed`: folders with a choice by type. They get no entry in the embed lists.
+  function setMark(marks, place, kind, on, {typed = [], apart = []} = {}) {
     const next = copy(marks);
-    // A choice by type is left as it is by an Embed mark above it. Map off takes
-    // all of it, as no trace of the folder may stay.
-    const kept = kind === 'embed' ? keep : [];
-    const set = (which, value) => { clear(next, place, which, value, kept); enter(next, place, which, value); };
+    const set = (which, value) => { clear(next, place, which, value, apart); enter(next, place, which, value, apart); };
     if (kind === 'map') {
-      const was = effective(marks, place).map;
+      const was = effective(marks, place, apart).map;
       set('map', on);
       if (!on) {
-        clear(next, place, 'embed', false, kept);
+        clear(next, place, 'embed', false, apart);
         for (const list of LISTS.embed) next[list] = next[list].filter(at => at !== place);
-      } else if (!was && !keep.includes(place)) {
+      } else if (!was && !typed.includes(place)) {
         // A folder that comes on from under one without a mark gets its names
         // only. Nobody asked for its files to be read.
         const parent = parentOf(place);
-        if (parent === null || !effective(next, parent).map) enter(next, place, 'embed', false);
+        if (parent === null || own(place, apart) || !effective(next, parent, apart).map) {
+          enter(next, place, 'embed', false, apart);
+        }
       }
     } else {
-      if (on && !effective(next, place).map) set('map', true);
+      if (on && !effective(next, place, apart).map) set('map', true);
       set('embed', on);
     }
     return next;
@@ -87,8 +89,9 @@
   }
 
   /// A folder without a mark whose name goes in, because of a mark below it.
-  function isWay(marks, place) {
-    return !effective(marks, place).map && marks.mapped.some(at => below(at, place) && effective(marks, at).map);
+  function isWay(marks, place, apart = []) {
+    return !effective(marks, place, apart).map
+      && marks.mapped.some(at => below(at, place) && effective(marks, at, apart).map);
   }
 
   const same = (a, b) => ALL.every(list =>

@@ -30,7 +30,8 @@ button:focus-visible, input:focus-visible, a:focus-visible { outline:3px solid v
 footer { position:sticky; bottom:0; max-height:70vh; overflow-y:auto; background:var(--panel); border-top:2px solid var(--edge); }
 #ingest, #answer-yes { background:var(--accent); border-color:var(--accent); color:#0f241e; font-weight:700; }
 #answer-no { margin-right:24px; }
-#todo { font-weight:600; } #todo .gone { display:block; font-weight:400; }
+#todo { font-weight:600; } #todo .also { display:block; font-weight:400; }
+#first { font-weight:600; }
 #notice, #missing, #question, #run { border:2px solid var(--edge); border-radius:8px; padding:8px 20px; margin:16px 0; }
 #notice { border-color:var(--warn); color:var(--warn); }
 .problem { color:var(--warn); font-weight:600; }
