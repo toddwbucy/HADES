@@ -12,7 +12,7 @@
 
 use std::ffi::OsString;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use axum::Router;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderName, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -33,6 +33,7 @@ use crate::folders::{self, Folders};
 use crate::map::run::MapBackend;
 use crate::map::walk::Git;
 use crate::mcp_client::{McpClient, load_identity};
+use crate::original;
 use crate::payload::BoundedJson;
 use crate::shutdown::shutdown_requested;
 use crate::transport_limits::{AdmittedListener, CONNECTION_LIFETIME};
@@ -66,6 +67,17 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     ("/viewer.js", JS, include_bytes!("../web/viewer.js")),
     ("/workspace.js", JS, include_bytes!("../web/workspace.js")),
     ("/columns.js", JS, include_bytes!("../web/columns.js")),
+    ("/original.js", JS, include_bytes!("../web/original.js")),
+    (
+        "/vendor/pdf.mjs",
+        JS,
+        include_bytes!("../web/vendor/pdf.mjs"),
+    ),
+    (
+        "/vendor/pdf.worker.mjs",
+        JS,
+        include_bytes!("../web/vendor/pdf.worker.mjs"),
+    ),
     (
         "/workspace-model.js",
         JS,
@@ -151,12 +163,16 @@ async fn run<E: Endpoint, B: MapBackend + Send + Sync + 'static>(
         .local_addr()
         .context("failed to read the bound address")?;
     let access = Arc::new(Access::new(addr, calls.database().to_owned()));
-    let screen = folders.clone().map(folders::routes);
+    let calls = Arc::new(calls);
+    let screen = folders.clone().map(|folders| {
+        let original = original_route(calls.clone(), folders.home().into());
+        folders::routes(folders).merge(original)
+    });
     let lifetime = match screen {
         Some(_) => folders::ROUTE_TIME + Duration::from_secs(60),
         None => CONNECTION_LIFETIME,
     };
-    let app = router(Arc::new(calls), access.clone(), screen);
+    let app = router(calls, access.clone(), screen);
     tracing::info!(%addr, "hades-viewer serving");
     announce(&format!(
         "hades-viewer is ready. Open this link once: {}",
@@ -221,6 +237,49 @@ pub fn router<E: Endpoint>(
         routes = routes.merge(folders);
     }
     guard(routes, access)
+}
+
+/// The original of a document, which only a viewer with a home folder can open.
+pub fn original_route<E: Endpoint>(calls: Arc<Calls<E>>, home: PathBuf) -> Router {
+    let home: Arc<Path> = home.into();
+    Router::new()
+        .route(
+            "/api/original",
+            get(move |state: Held<E>, asked| original::<E>(state, home.clone(), asked)),
+        )
+        .route_layer(middleware::from_fn(route_deadline))
+        .with_state(calls)
+}
+
+#[derive(Deserialize)]
+struct OriginalQuery {
+    parent: String,
+}
+
+/// The bytes of the PDF. Its name goes along in a header, as percent codes.
+async fn original<E: Endpoint>(
+    State(calls): Held<E>,
+    home: Arc<Path>,
+    asked: Asked<OriginalQuery>,
+) -> Response {
+    let work = async {
+        let found = calls.original(&read(asked)?.parent).await?;
+        let name = found.names.last().cloned().unwrap_or_default();
+        let bytes = tokio::task::spawn_blocking(move || original::read(&home, &found)).await;
+        let bytes = bytes.map_err(|_| original::none())??;
+        Ok::<_, CallError>((name, bytes))
+    };
+    match work.await {
+        Ok((name, bytes)) => {
+            let name: String = name.bytes().map(|b| format!("%{b:02X}")).collect();
+            let kind = (header::CONTENT_TYPE, "application/pdf".to_owned());
+            let named = (HeaderName::from_static("x-hades-file-name"), name);
+            ([kind, named], bytes).into_response()
+        }
+        // Most documents have none, and that is no error.
+        Err(error) if error.code == original::NONE => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => refused(error.status, &error.code, &error.message),
+    }
 }
 
 fn refused(status: StatusCode, code: &str, error: &str) -> Response {
@@ -494,7 +553,7 @@ mod tests {
             "/reading.css",
             "/reading-chat.js",
             "/workspace-chat.js",
-            "/vendor/pdf.mjs",
+            "/api/original?parent=paper_a",
         ] {
             let (status, value) = viewer.get(uri).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {value}");

@@ -280,6 +280,11 @@ impl<B: MapBackend> Folders<B> {
         })
     }
 
+    /// The real path of the home folder.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     pub fn running(&self) -> bool {
         self.slot.running()
     }

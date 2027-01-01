@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use fake_endpoint::FakeEndpoint;
+use fake_endpoint::{FakeEndpoint, made_up_pdf};
 use rustls_pki_types::CertificateDer;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -551,6 +551,28 @@ async fn a_link_that_cannot_be_written_stops_the_start() {
     );
 }
 
+/// The original comes from the home folder, by its place in the map, and only while it
+/// is the file that was read.
+#[tokio::test]
+async fn the_original_pdf_is_given_while_it_is_the_one_that_was_read() {
+    let machine = Machine::new();
+    let endpoint = machine.endpoint().await;
+    let (_viewer, page) = machine.open(&endpoint).await;
+    let ask = || page.get("/api/original?parent=made_up");
+    assert_eq!(ask().await.json()["code"], "ORIGINAL_GONE");
+    let file = machine.path("home/papers/Made up.pdf");
+    std::fs::create_dir(machine.path("home/papers")).unwrap();
+    std::fs::write(&file, made_up_pdf()).unwrap();
+    assert_eq!(ask().await.status, 200);
+    std::fs::write(&file, b"%PDF another").unwrap();
+    let reply = ask().await;
+    assert_eq!(reply.status, 410);
+    assert_eq!(reply.json()["code"], "ORIGINAL_CHANGED");
+    // A document that did not come from the home folder has none.
+    let reply = page.get("/api/original?parent=paper_a").await;
+    assert_eq!(reply.status, 204);
+}
+
 /// The page in a real browser, with a profile folder of its own. It needs Node
 /// 22 or later and a Chromium, so CI does not run it.
 #[tokio::test(flavor = "multi_thread")]
@@ -559,6 +581,8 @@ async fn the_page_works_in_a_browser() {
     let chromium = std::env::var("CHROMIUM_PATH").expect("CHROMIUM_PATH");
     let machine = Machine::new();
     let endpoint = machine.endpoint().await;
+    std::fs::create_dir(machine.path("home/papers")).unwrap();
+    std::fs::write(machine.path("home/papers/Made up.pdf"), made_up_pdf()).unwrap();
     let mut viewer = machine.start(&endpoint, &[]);
     let link = viewer.link().await;
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/web/tests/browser-smoke.cjs");

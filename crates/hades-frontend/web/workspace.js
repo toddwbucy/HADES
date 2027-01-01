@@ -90,14 +90,86 @@
     overlap ? "Some passages may overlap, so words can be here twice." : "",
     spacing ? "Blank lines and spaces between passages may differ from the original." : "",
   ].filter(Boolean).join(" ");
+  // --- the original PDF, which the reader shows in the place of the text ---
+  // What is open: the document's key, and the PDF once it is there.
+  let pdf = {key:null, shown:null}, pdfSequence = 0, asText = false, atItem = null;
+  // Documents that have no PDF here, and why, when a person should know.
+  const without = new Map();
+  function closePdf() {
+    pdfSequence++; pdf.shown?.close(); pdf = {key:null, shown:null}; atItem = null;
+    $("reader-pdf").hidden = true; $("reader-body").hidden = false; $("reader").classList.toggle("as-pdf", false);
+  }
+  function facePdf() {
+    $("reader-pdf").hidden = false; $("reader-body").hidden = !asText; $("pdf-pages").hidden = asText;
+    $("reader").classList.toggle("as-pdf", !asText);
+    $("pdf-toggle").textContent = asText ? "Show the PDF" : "Show the text that the agent sees";
+    if (asText) $("pdf-place").textContent = "";
+  }
+  async function placePdf(item, parent) {
+    if (!pdf.shown || asText || atItem === item.id) return;
+    atItem = item.id;
+    const passage = parent && (item.attrs?.text || item.attrs?.body), of = `of ${pdf.shown.pages}`, at = pdfSequence;
+    $("pdf-place").textContent = `${pdf.shown.pages} pages`;
+    if (!passage) return;
+    $("pdf-place").textContent = "Looking for the passage…";
+    const page = await pdf.shown.find(passage).catch(() => null);
+    if (at !== pdfSequence || atItem !== item.id || asText) return;
+    $("pdf-place").textContent = page ? `The passage is on page ${page} ${of}.` : `The page of the passage was not found. ${pdf.shown.pages} pages.`;
+    if (page) pdf.shown.go(page);
+  }
+  /// The PDF of this document, or of the one that this passage is part of.
+  async function showPdf(kind, item) {
+    const parent = kind === "node" ? parentOf(item) : null, id = parent?.id || item.id;
+    const key = kind === "node" && state.folders && window.HadesOriginal && corpusOf(id) === "default" ? keyOf(id) : null;
+    if (!key || without.has(key)) {
+      closePdf();
+      if (key && without.get(key)) { $("reader-note").textContent = [without.get(key), $("reader-note").textContent].filter(Boolean).join(" "); }
+      return;
+    }
+    if (pdf.key !== key) {
+      closePdf(); pdf.key = key;
+      const at = pdfSequence;
+      try {
+        let name = "";
+        const bytes = await api("/api/original", {parent:key}, response => {
+          name = decodeURIComponent(response.headers.get("x-hades-file-name") || ""); return response.arrayBuffer();
+        });
+        if (at !== pdfSequence) return;
+        if (!bytes.byteLength) { closePdf(); without.set(key, ""); return; }
+        facePdf(); $("pdf-place").textContent = "Opening the PDF…";
+        const shown = await HadesOriginal.open($("pdf-pages"), new Uint8Array(bytes));
+        if (at !== pdfSequence) { shown.close(); return; }
+        pdf.shown = shown; pdf.name = name;
+      } catch (error) {
+        if (at !== pdfSequence) return;
+        closePdf();
+        // Anything but these two can go well next time.
+        const why = error.code?.startsWith("ORIGINAL_") ? error.message : `The PDF cannot be shown. ${error.message}`;
+        if (error.code?.startsWith("ORIGINAL_")) without.set(key, why);
+        $("reader-note").textContent = why;
+        if (!parent && !texts.has(id)) readText(id);
+        return;
+      }
+    }
+    if (!pdf.shown) return;
+    if (pdf.name) { $("reader-title").textContent = pdf.name; $("view-title").textContent = pdf.name; }
+    facePdf(); await placePdf(selected.item, parentOf(selected.item));
+  }
+  $("pdf-toggle").onclick = () => {
+    asText = !asText; facePdf(); atItem = null;
+    if (!selected) return;
+    const {item} = selected;
+    if (!asText) { placePdf(item, parentOf(item)); return; }
+    if (corpusOf(item.id) && !texts.has(item.id)) readText(item.id);
+  };
   function renderActions(kind, item) {
     const actions = $("reader-actions"); actions.replaceChildren();
     $("reader-note").textContent = item.sourceNote || "";
     if (kind !== "node") return;
-    const act = (name, run) => { const button = el("button", name); button.onclick = run; actions.append(button); };
+    const act = (name, run, kind) => { const button = el("button", name, kind); button.onclick = run; actions.append(button); };
     const parent = parentOf(item);
-    if (corpusOf(item.id) && !texts.has(item.id)) act("Read the text", () => readText(item.id));
-    if (parent) act(`Read the whole ${parent.one}`, () => readText(parent.id));
+    if (corpusOf(item.id) && !texts.has(item.id)) act("Read the text", () => readText(item.id), "for-text");
+    if (parent) act(`Read the whole ${parent.one}`, () => readText(parent.id), "for-text");
     if (!grown.has(item.id)) act("Show what it connects to", () => expandNode(item.id));
   }
   function show(kind, item) {
@@ -123,6 +195,7 @@
       : corpusOf(item.id) ? "The text is not loaded yet."
       : "This object has no text of its own. Its fields are under Object details.");
     renderActions(kind, item);
+    showPdf(kind, item);
     if (kind === "edge" && a.evidence) {
       $("reader-body").append(el("p", "Source evidence\n" + JSON.stringify(a.evidence, null, 2), "derived-text"));
     }
@@ -267,7 +340,7 @@
     } catch (error) { if (request === searchSequence) $("search-status").textContent = error.message; }
   };
   function nothingOpened() {
-    selected = null; $("add-context").disabled = true;
+    selected = null; closePdf(); $("add-context").disabled = true;
     $("reader-kind").textContent = "A shared point of reference"; $("reader-title").textContent = "Knowledge, in context.";
     $("view-title").textContent = "Explore your knowledge";
     $("reader-body").textContent = START;

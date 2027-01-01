@@ -19,6 +19,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- The reader of the viewer shows the original PDF of a document that came from the home folder,
+  opens it at the page that holds the passage of a search hit, and names it by its file name.
+  A button shows the text that an agent sees. The PDF is read from the home folder of the same
+  machine, and only while it has the hash of the file that was read. When it was moved or
+  changed, the viewer says so and shows the text.
 - The viewer has new colors on the map, the lists and the folder screen: a light theme, which
   comes first, and a dark one behind a button. Every dot and line has a contrast of 3 or more
   on the map, and every color is checked by a test. Text is larger, and is set in Atkinson

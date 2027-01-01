@@ -143,6 +143,25 @@ function devtools(child) {
     const second = await tab(await run('location.href'));
     await second.until("document.getElementById('reader-kind').textContent === 'Relationship'");
 
+    // --- the original PDF, at the page of a passage, and the text in its place ---
+    const paper = await tab(`${new URL(VIEWER_LINK).origin}/?db=laptop_kb&node=chunks/made_up_chunk_1`);
+    await paper.front();
+    await paper.until("document.getElementById('pdf-place').textContent === 'The passage is on page 2 of 3.'", 'the page of the passage');
+    assert.equal(await paper.run("document.getElementById('reader-title').textContent"), 'Made up.pdf');
+    await paper.until("document.querySelector('.pdf-page[data-page=\"2\"] .textLayer')?.textContent.includes('river carries')", 'the words of page 2');
+    assert.ok(await paper.run(`(() => { const c = document.querySelector('.pdf-page[data-page="2"] canvas');
+      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; for (let i = 0; i < d.length; i += 4) if (d[i] < 90 && d[i + 3] > 200) return true; return false; })()`), 'page 2 is drawn');
+    await wait(200);
+    assert.ok(await paper.run(`(() => { const p = document.querySelector('.pdf-page[data-page="2"]').getBoundingClientRect(), r = document.getElementById('reader').getBoundingClientRect();
+      return p.top >= r.top && p.top < r.top + 120; })()`), 'page 2 is at the top of the reader');
+    assert.equal(await paper.run("document.getElementById('reader-body').offsetHeight"), 0);
+    assert.ok(await paper.run('document.documentElement.scrollHeight <= innerHeight + 1'), 'the PDF scrolls in the reader alone');
+    await paper.shot('5-pdf');
+    await paper.click('#pdf-toggle');
+    assert.ok(await paper.run("document.getElementById('reader-body').offsetHeight > 0 && document.getElementById('reader-body').textContent.includes('small stones') && !document.getElementById('pdf-pages').offsetHeight"));
+    await paper.click('#pdf-toggle');
+    await paper.until("document.getElementById('pdf-place').textContent === 'The passage is on page 2 of 3.'");
+
     // --- every request went to this machine's viewer ---
     const origin = new URL(VIEWER_LINK).origin;
     for (const {url, method} of requests) {
@@ -202,7 +221,7 @@ function devtools(child) {
     const stranger = await tab(`${origin}/`, {browserContextId});
     await stranger.until("location.href !== 'about:blank' && document.body.innerText", 'the refusal page');
     assert.equal(await stranger.run('document.body.innerText'), 'Open the link that hades-viewer printed when it started.');
-    console.log('Browser checks passed: link, empty start, list, double click, layout worker, text, quotation, search, deep link, one origin, layouts, no page errors.');
+    console.log('Browser checks passed: link, empty start, list, double click, layout worker, text, quotation, search, deep link, original PDF, one origin, layouts, no page errors.');
   } finally {
     child.kill();
     // A browser that hangs does not end on the first signal.

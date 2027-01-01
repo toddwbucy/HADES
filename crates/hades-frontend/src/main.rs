@@ -21,6 +21,7 @@ mod conversations;
 mod folders;
 mod map;
 mod mcp_client;
+mod original;
 mod passages;
 mod payload;
 mod server;

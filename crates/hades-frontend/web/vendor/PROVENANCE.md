@@ -32,7 +32,7 @@ npx esbuild entry.js --bundle --format=iife --global-name=HadesFA2 --minify \
     --outfile=fa2.bundle.min.js
 ```
 
-## Guided-reading PDF renderer
+## PDF renderer
 
 `pdf.mjs`, `pdf.worker.mjs`, and `pdf_viewer.css` are the unmodified build and
 viewer assets from `pdfjs-dist` 5.4.296 (Apache-2.0). See `pdfjs-LICENSE`. They
