@@ -96,3 +96,11 @@ The folder is the unpacked export. The reader takes one conversation at a time i
 - Whether each message with the sender `human` was typed by the person. Some follow each other directly and can come from a program. The build looks at that first.
 - The time to embed everything. The dry run counts the text.
 - No reviewer other than me has read this design.
+
+## Added after the approval
+
+2026-12-31, from the review of the pull request. The text above is unchanged.
+
+- **A new title.** Ids decide which conversation it is. The title is part of what is compared. So a conversation that got another title is sent again whole, in place of the old one, and a search shows the new title. The rules of the list look at the new title too.
+- **A check more for the build:** the same conversation with another title replaces its parts, and the old title is in no collection.
+- **Not verified:** whether claude.ai changes titles or dates by itself between two exports. If it does, each export sends those conversations again. The comparison with a second export counts them.
