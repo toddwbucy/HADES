@@ -1826,8 +1826,8 @@ nothing else. `conversation.put` refuses a marked conversation with
 }
 ```
 
-`forgotten` says whether the conversation is marked after the call. It is false for a
-call that names parts. A database from before the marks has no collection for them: it
+`forgotten` says whether the conversation is marked after the call, also for one that
+names parts. A dry run says what is there now. A database from before the marks has no collection for them: it
 removes as before, `mark` changes nothing and `forgotten` is false, until the schema file
 is applied. A backend from before the marks refuses a call with `mark`.
 

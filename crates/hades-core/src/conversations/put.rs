@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use super::model::{PartBody, PutParams, check, hex, invalid};
 use super::{
     CONVERSATIONS, FORGOTTEN, KIND, PART_FILES, PART_PULLS, PARTS, PULLS, SOURCE, busy_is_conflict,
-    database_error, document_key, is_marked, marked,
+    database_error, document_key, has_no_collection, is_marked, marked,
 };
 use crate::chunking::TokenChunking;
 use crate::config::HadesConfig;
@@ -74,6 +74,7 @@ async fn put_part(
     // Looked for again under the locks, because a forget can have come in between.
     let refused = std::sync::Arc::new(AtomicBool::new(false));
     let refuse = refused.clone();
+    let outside = pool.clone();
     let mut written = vec![CONVERSATIONS, PULLS, PARTS, PART_FILES, PART_PULLS];
     // Also written, so that its lock keeps a forget out until this part is committed.
     written.extend(has_marks.then_some(FORGOTTEN));
@@ -83,7 +84,7 @@ async fn put_part(
         read: vec![FILES],
         work: Some(Box::new(move |db| {
             Box::pin(async move {
-                if has_marks && is_marked(&db, &conversation).await? {
+                if is_marked_by_now(&db, &outside, has_marks, &conversation).await? {
                     refuse.store(true, Ordering::Relaxed);
                     // Any error ends the transaction, and nothing of the part stays.
                     return Err(ArangoError::Request("the conversation is forgotten".into()));
@@ -105,6 +106,26 @@ async fn put_part(
         "held": false, "stored": true, "chunks": chunks, "links": links,
         "not_on_map": asked - links,
     }))
+}
+
+/// Whether the conversation is marked when its part is written. Without a collection of
+/// marks at the start of the call, the transaction `db` did not name it and cannot read
+/// it. A schema file can have made it since. Then the look goes `outside`: a forget
+/// writes the collections that this transaction holds, so its mark is committed by now,
+/// or comes after this part and takes the part with it.
+async fn is_marked_by_now(
+    db: &ArangoPool,
+    outside: &ArangoPool,
+    has_marks: bool,
+    conversation: &str,
+) -> Result<bool, ArangoError> {
+    if has_marks {
+        return is_marked(db, conversation).await;
+    }
+    match is_marked(outside, conversation).await {
+        Err(error) if has_no_collection(&error) => Ok(false),
+        other => other,
+    }
 }
 
 /// What a search can filter by and what a hit shows.
@@ -384,6 +405,27 @@ mod tests {
         let mock = Mock::new(vec![missing, answer(json!([true]))]).await;
         let reply = put(&mock.pool, &HadesConfig::default(), call()).await;
         assert_eq!(reply.unwrap()["held"], true);
+    }
+
+    /// The collection of marks, and a mark in it, can be made while the part is embedded.
+    #[tokio::test]
+    async fn a_mark_that_came_during_the_call_is_seen() {
+        let missing = || Reply {
+            status: 404,
+            body: json!({"error": true, "code": 404, "errorNum": 1203,
+                "errorMessage": "collection or view not found"}),
+            gate: None,
+        };
+        for (reply, expected) in [
+            (missing(), false),
+            (answer(json!([false])), false),
+            (answer(json!([true])), true),
+        ] {
+            let inside = Mock::new(vec![]).await;
+            let outside = Mock::new(vec![reply]).await;
+            let found = is_marked_by_now(&inside.pool, &outside.pool, false, "c").await;
+            assert_eq!(found.unwrap(), expected);
+        }
     }
 
     #[tokio::test]

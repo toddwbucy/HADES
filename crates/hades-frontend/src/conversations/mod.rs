@@ -95,7 +95,9 @@ pub async fn command(args: ConversationsArgs, home: Option<&OsStr>) -> anyhow::R
             .unwrap_or(".claude/projects"),
     );
     let told = match (&args.task, &args.show) {
-        (Some(Task::Forget(asked)), _) => forgotten(&args, asked, &sessions, &safe).await,
+        (Some(Task::Forget(asked)), _) => {
+            forgotten(&args, asked, &root, &sessions, &settings, &safe).await
+        }
         (None, Some(id)) => shown(&args, id, &root, &sessions, &settings),
         (None, None) => {
             for line in in_force(&source, &settings) {
@@ -316,7 +318,9 @@ fn as_shown(part: &Part) -> String {
 async fn forgotten(
     args: &ConversationsArgs,
     asked: &ForgetArgs,
+    root: &Path,
     sessions: &Path,
+    settings: &Settings,
     safe: &dyn Fn(&str) -> String,
 ) -> anyhow::Result<()> {
     let key = key_named(&asked.id)?;
@@ -324,6 +328,7 @@ async fn forgotten(
     let folder = absolute(folder)?;
     let client = McpClient::connect(endpoint, load_identity(&folder)?).await?;
     eprintln!("Database: {}.", plain(client.database()));
+    let mut private = false;
     let reply = if asked.yes {
         let file = StateFile::lock(&folder)?;
         let mut state = state::read(&folder, client.database())?;
@@ -339,11 +344,25 @@ async fn forgotten(
                 )
             );
         }
-        send::forget(&client, &key, &found, Some((&mut state, &file))).await?
+        // Without the files of secrets: one that cannot be read must not stop a removal.
+        let folders = Settings {
+            private: settings.private.clone(),
+            closed: settings.closed.clone(),
+            open: settings.open.clone(),
+            ..Settings::default()
+        };
+        let clean = Cleaner::new(root, &folders)?;
+        private = send::is_private(&key, &found, &state, &clean);
+        send::forget(&client, &key, &found, private, Some((&mut state, &file))).await?
     } else {
-        send::forget(&client, &key, &[], None).await?
+        send::forget(&client, &key, &[], false, None).await?
     };
-    if asked.yes && reply["forgotten"] != true {
+    if private {
+        eprintln!(
+            "Your settings keep this conversation on this computer, so the database gets no mark \
+             of it. It stays out as long as the settings say so, or this record is here."
+        );
+    } else if asked.yes && reply["forgotten"] != true {
         eprintln!("{}", send::NO_MARK);
     }
     let parts = reply["parts"].as_u64().unwrap_or(0);

@@ -795,7 +795,8 @@ conversations: ~/.claude/projects
   has at most 64 KiB. A file in JSON form is refused.
 - A named file that cannot be read stops the run. So does a value of fewer than 8
   characters, because it would take ordinary words out, and a value that is only a word
-  such as `password`, because it cannot be protected. The message names the line and not
+  such as `password`, or in a list the name of a secret such as `DB_PASSWORD`, because it
+  cannot be protected. The message names the line and not
   the value.
 
 ### What goes in, and what stays out
@@ -941,7 +942,8 @@ text, title, project or date of yours. (The database gives every row a revision 
 its own, from which the time of writing can be worked out.) HADES refuses the
 conversation as long as the row is there, also when
 [the record on your computer](#the-record-on-this-computer) is lost, and `--again`
-removes the row before it sends. What your settings take out leaves no row. A database
+removes the row before it sends. What your settings take out leaves no row, and
+neither does `forget` for a conversation that your settings keep on this computer. A database
 from before this has no place for the mark: the command says so, and then
 `hades --db <database> schema apply config/schemas/home.yaml --force` on the backend
 host and `conversations --recheck` write it.

@@ -40,11 +40,8 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
 async fn forget_parts(pool: &ArangoPool, params: ForgetParams) -> Result<Value, HandlerError> {
     check_forget(&params)?;
     let conversation = params.conversation;
-    // Only a whole conversation has a mark. `None` in a database that holds no marks.
-    let mark = match params.parts {
-        None => marked(pool, &conversation).await?,
-        Some(_) => None,
-    };
+    // `None` in a database that holds no marks.
+    let mark = marked(pool, &conversation).await?;
     if params.mark == Some(ForgetMark::Lift) {
         if mark.is_some() && !params.dry_run {
             let aql = format!("REMOVE @key IN {FORGOTTEN} OPTIONS {{ignoreErrors: true}}");
@@ -210,6 +207,17 @@ mod tests {
             assert!(!error.contains("planted"), "{error}");
         }
         assert!(mock.events.try_recv().is_err());
+    }
+
+    /// The reply tells of the mark also when the call names parts.
+    #[tokio::test]
+    async fn a_removal_of_named_parts_tells_of_the_mark() {
+        for is_marked in [false, true] {
+            let mock = Mock::new(vec![page(json!(is_marked)), page(json!([]))]).await;
+            let call = json!({"conversation": "0".repeat(32), "parts": ["t0001"]});
+            let reply = forget(&mock.pool, params(call)).await.unwrap();
+            assert_eq!(reply["forgotten"], is_marked);
+        }
     }
 
     fn page(rows: Value) -> Reply {

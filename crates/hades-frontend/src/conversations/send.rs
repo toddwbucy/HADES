@@ -710,13 +710,23 @@ impl<B: TalkBackend> Run<'_, B> {
             if goes_on {
                 continue;
             }
-            let alone = files.parts_of(session, &|_| false, clean, known);
-            let Some(part) = alone.first() else { continue };
-            match self.is_stored(part).await {
-                Ok(true) => claim(self.state, &[(key.clone(), *session)]),
-                Ok(false) => {}
-                Err(why) if is_refused(&why) => self.refused(session),
-                Err(why) => self.failed(why, &session.id)?,
+            // Part by part: one that is not stored shows nothing of its messages.
+            for part in &files.parts_of(session, &|_| false, clean, known) {
+                if !part.uuids.iter().any(|uuid| uuids.contains(uuid)) {
+                    continue;
+                }
+                match self.is_stored(part).await {
+                    Ok(true) => claim_messages(self.state, &[(key.clone(), part.uuids.clone())]),
+                    Ok(false) => {}
+                    Err(why) if is_refused(&why) => {
+                        self.refused(session);
+                        break;
+                    }
+                    Err(why) => {
+                        self.failed(why, &session.id)?;
+                        break;
+                    }
+                }
             }
         }
         claim(self.state, &taken);
@@ -1487,6 +1497,18 @@ fn private_ones(state: &State, built: &Built, clean: &Cleaner) -> BTreeSet<Strin
     here.chain(before.map(|(key, _)| key.clone())).collect()
 }
 
+/// Whether the settings keep this one conversation on this computer, by the folders of
+/// its session file and those that the record knows.
+pub(crate) fn is_private(key: &str, sessions: &[Session], state: &State, clean: &Cleaner) -> bool {
+    let here = sessions
+        .iter()
+        .filter(|one| conversation_key(&one.id) == key);
+    let known = state.conversations.get(key).map(|known| &known.cwd);
+    here.map(|one| &one.cwds)
+        .chain(known)
+        .any(|cwds| is_kept_back(cwds, clean))
+}
+
 fn as_error(why: Ended) -> anyhow::Error {
     let (Ended::Failed(error) | Ended::Run(error)) = why;
     anyhow::Error::new(error).context("conversation_forget")
@@ -1537,18 +1559,28 @@ pub(crate) fn links_in(reply: &Value) -> u64 {
 /// Note the messages of each session as the ones of its conversation, without those that
 /// another one has already.
 fn claim(state: &mut State, sessions: &[(String, &Session)]) {
+    let of = |(key, session): &(String, &Session)| {
+        let uuids = session.messages.iter().map(|message| message.uuid.clone());
+        (key.clone(), uuids.collect())
+    };
+    let messages: Vec<(String, Vec<String>)> = sessions.iter().map(of).collect();
+    claim_messages(state, &messages);
+}
+
+/// The same for the named messages of each conversation.
+fn claim_messages(state: &mut State, messages: &[(String, Vec<String>)]) {
     let mut owners: HashMap<String, String> = HashMap::new();
     for (key, known) in &state.conversations {
         for uuid in &known.uuids {
             owners.insert(uuid.clone(), key.clone());
         }
     }
-    for (key, session) in sessions {
+    for (key, uuids) in messages {
         let known = state.known(key);
-        for message in &session.messages {
-            let owner = owners.entry(message.uuid.clone());
+        for uuid in uuids {
+            let owner = owners.entry(uuid.clone());
             if owner.or_insert_with(|| key.clone()) == key {
-                known.uuids.insert(message.uuid.clone());
+                known.uuids.insert(uuid.clone());
             }
         }
     }
@@ -1596,14 +1628,18 @@ async fn that_stay<'a, B: TalkBackend>(
 ///
 /// The mark that it stays out comes before the removal. A run that ends between the two
 /// is finished by the next one, and never brings the conversation back.
+///
+/// One that the settings hold as `private` leaves no mark in the database, as in a run.
 pub(crate) async fn forget<B: TalkBackend>(
     backend: &B,
     key: &str,
     sessions: &[Session],
+    private: bool,
     write: Option<(&mut State, &StateFile)>,
 ) -> anyhow::Result<Value> {
     // A look carries no field that an older backend does not know.
     let call = match write {
+        Some(_) if private => json!({"conversation": key, "dry_run": false}),
         Some(_) => json!({"conversation": key, "mark": "keep", "dry_run": false}),
         None => json!({"conversation": key, "dry_run": true}),
     };
@@ -2292,7 +2328,7 @@ mod tests {
         home.run().await;
         home.backend.told();
         let key = conversation_key(ONE);
-        let reply = forget(&home.backend, &key, &[], None).await.unwrap();
+        let reply = forget(&home.backend, &key, &[], false, None).await.unwrap();
         assert_eq!(
             (&reply["parts"], &reply["removed"]),
             (&json!(3), &json!(false))
@@ -2306,10 +2342,12 @@ mod tests {
         let mut state = home.state();
         let sessions = read_sessions(&home.root().join("sessions")).unwrap();
         let key = conversation_key(id);
+        let clean = Cleaner::new(home.root(), &home.settings).unwrap();
         forget(
             &home.backend,
             &key,
             &sessions.sessions,
+            is_private(&key, &sessions.sessions, &state, &clean),
             Some((&mut state, &file)),
         )
         .await
@@ -3519,6 +3557,22 @@ mod tests {
         assert_eq!(marked(&home), [conversation_key(ONE)]);
     }
 
+    /// Private comes first: the id of such a conversation stays nowhere but here.
+    #[tokio::test]
+    async fn a_forget_of_a_private_conversation_leaves_no_mark() {
+        let mut home = Home::new();
+        long_talk(&home, ONE);
+        home.run().await;
+        home.make_private("demo");
+        take_out(&home, ONE).await.unwrap();
+        home.run().await;
+        assert_eq!((home.backend.parts(ONE), marked(&home)), (0, vec![]));
+        assert_eq!(
+            home.state().conversations[&conversation_key(ONE)].mark,
+            Mark::Forgotten
+        );
+    }
+
     /// A session that goes on from a forgotten one goes with it, and gets a mark too,
     /// unless the settings hold it as private.
     #[tokio::test]
@@ -3597,6 +3651,26 @@ mod tests {
             text.contains("It grew") && !text.contains("First"),
             "{text}"
         );
+    }
+
+    /// Only the first part of it is stored, which shows nothing of what came later.
+    #[tokio::test]
+    async fn after_a_lost_state_a_part_that_is_not_stored_keeps_no_forgotten_message() {
+        let home = Home::new();
+        long_talk(&home, ONE);
+        let long = "x ".repeat(LONG);
+        let own = (20, "user", "demo", long.as_str());
+        home.session(TWO, &[own]);
+        home.run().await;
+        take_out(&home, ONE).await.unwrap();
+        home.lose_the_state();
+        let old = (1, "user", "demo", "First question");
+        home.session(TWO, &[own, old, (21, "user", "demo", "Something new")]);
+        home.run().await;
+        let parts = home.backend.parts(TWO);
+        let texts = (1..=parts).map(|n| home.backend.text(TWO, &format!("t{n:04}")));
+        let text: String = texts.collect();
+        assert!(text.contains("Something new") && !text.contains("First question"));
     }
 
     #[tokio::test]

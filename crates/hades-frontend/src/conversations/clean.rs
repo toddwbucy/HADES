@@ -876,8 +876,14 @@ fn values_of(path: &Path) -> anyhow::Result<Vec<String>> {
         let decoded: Vec<String> = cores.iter().filter_map(|core| from_percent(core)).collect();
         // A word such as `password` has to stay: the rules behind this one look for it.
         more.retain(|value| !short(value) && !names_a_secret(value.trim_matches([':', '='])));
-        // Nor is the name of a secret, which those rules look for too.
-        listed.retain(|value| !short(value) && !has_the_form_of_a_name(value));
+        // The name of a secret, such as `DB_PASSWORD`, has to stay too. But here it can be
+        // the secret itself, so the line is refused and no value is left out in silence.
+        listed.retain(|value| !short(value));
+        anyhow::ensure!(
+            !listed.iter().any(|value| has_the_form_of_a_name(value)),
+            "{}",
+            names_only(number)
+        );
         values.extend(cores.into_iter().chain(decoded).chain(listed).chain(more));
     }
     anyhow::ensure!(!values.is_empty(), "it holds no value");
@@ -3177,8 +3183,18 @@ mod tests {
     /// The name of a secret in a list is no value. Taken out, it would leave the rule
     /// that looks for what stands behind it with nothing to hold on to.
     #[test]
-    fn a_name_in_a_list_stays() {
-        let cleaner = knowing("KEYS=[\"DB_PASSWORD\", \"madeupvalue123\"]").unwrap();
+    fn a_name_in_a_list_is_refused() {
+        for name in ["DB_PASSWORD", "XJ9_TOKEN"] {
+            let text = format!("KEYS=[\"{name}\", \"madeupvalue123\"]");
+            let error = format!("{:#}", knowing(&text).err().unwrap());
+            assert!(
+                error.contains("line 1 holds as its value a word"),
+                "{error}"
+            );
+            assert!(!error.contains(name), "{error}");
+        }
+        // Without it the name stays, and the value behind it goes.
+        let cleaner = knowing("KEYS=[\"madeupvalue123\"]").unwrap();
         let (cleaned, _) = cleaner.clean("DB_PASSWORD=Zq8vT3mKp9xW and madeupvalue123");
         assert_eq!(cleaned, format!("DB_PASSWORD={REMOVED} and {REMOVED}"));
     }
