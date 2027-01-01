@@ -2866,4 +2866,21 @@ mod tests {
         assert_eq!(paths(&walk), ["a", "a/b"]);
         assert_eq!(closed(&walk, "a/b"), Some("unreadable"));
     }
+
+    #[test]
+    fn a_mark_above_a_key_folder_does_not_reach_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [
+            ".config/hades/map.yaml",
+            ".config/fish/a",
+            ".config/Hades2/b",
+        ] {
+            put(dir.path(), file, "x");
+        }
+        let walk = try_map(dir.path(), &marks(&[".config"], &[])).unwrap();
+        let found = paths(&walk);
+        assert!(!found.iter().any(|path| path.starts_with(".config/hades/")));
+        assert!(!found.contains(&".config/hades".to_owned()), "{found:?}");
+        assert!(found.contains(&".config/fish/a".to_owned()), "{found:?}");
+    }
 }

@@ -40,8 +40,8 @@ use crate::mcp_client::{check_not_writable, check_owner, effective_user};
 ///   something that is there, and not a link. If not, the run stops, as for
 ///   `private`: a renamed or moved folder would go on the map under a marked
 ///   parent. Any entry of `mapped` above it counts. One that names a file keeps
-///   that file here. A line that ends with [`KEY_COMMENT`] is the viewer's and
-///   stops nothing.
+///   that file here.
+/// - With `mapped`, no mark reaches a folder that holds keys ([`holds_keys`]).
 /// - A `.git` folder is not taken in `private` or `closed`, and neither is its
 ///   `info`. The folder that holds the `.git` is.
 /// - A comment stands on a line of its own, or after a value in quotes. A name
@@ -78,10 +78,6 @@ pub struct Settings {
     /// them here.
     #[serde(skip)]
     pub(crate) apart: Vec<String>,
-    /// Not of the file: the entries of `not_mapped` that the viewer added for key
-    /// folders, as their lines say.
-    #[serde(skip)]
-    pub(crate) added: Vec<String>,
 }
 
 /// Reads the settings file, or gives the empty settings when none is named.
@@ -220,23 +216,7 @@ pub(crate) fn parse_settings(text: &str, path: &Path) -> anyhow::Result<Settings
         *folder = literal_place(folder)
             .with_context(|| format!("the settings file {at}: the folder conversations"))?;
     }
-    settings.added = added_by_the_viewer(text);
     Ok(settings)
-}
-
-/// What the line of an entry of `not_mapped` ends with when the viewer added it for
-/// a key folder. The parser drops comments, so the lines are read for it.
-pub(crate) const KEY_COMMENT: &str = "  # key folder, added by the viewer";
-
-/// The entries of the lines that end with [`KEY_COMMENT`], as the viewer writes
-/// them: one quoted text each.
-fn added_by_the_viewer(text: &str) -> Vec<String> {
-    let of = |line: &str| {
-        let value = line.strip_suffix(KEY_COMMENT)?.trim_start();
-        let value = serde_json::from_str::<String>(value.strip_prefix("- ")?).ok()?;
-        literal_path(&value).ok()
-    };
-    text.lines().filter_map(of).collect()
 }
 
 /// [`literal_path`], which may also start at `/` or with `~/`. Joined to the home
@@ -289,6 +269,39 @@ fn literal_path(entry: &str) -> anyhow::Result<String> {
 /// Characters that patterns use.
 const PATTERN: &[char] = &['*', '?', '[', ']', '{', '}'];
 
+/// The folders that hold keys. With `mapped` none of them goes on the map, whatever
+/// the lists say.
+pub(crate) const KEY_FOLDERS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".password-store",
+    ".local/share/keyrings",
+    ".mozilla",
+    ".config/hades",
+    ".claude",
+];
+
+/// Whether the place is one of [`KEY_FOLDERS`] or inside one, by its names, at
+/// whatever depth. Letter case is ignored, because some file systems ignore it.
+/// The plans of `.claude` and the memory of a project are no such place.
+pub(crate) fn holds_keys(place: &str) -> bool {
+    let names: Vec<String> = place.split('/').map(str::to_ascii_lowercase).collect();
+    (0..names.len()).any(|at| {
+        let rest = &names[at..];
+        KEY_FOLDERS.iter().any(|folder| {
+            let parts: Vec<&str> = folder.split('/').collect();
+            if rest.len() < parts.len() || rest.iter().zip(&parts).any(|(a, b)| a != b) {
+                return false;
+            }
+            let inside: Vec<&str> = rest[parts.len()..].iter().map(String::as_str).collect();
+            *folder != ".claude"
+                || !matches!(inside[..], ["plans", ..] | ["projects", _, "memory", ..])
+        })
+    })
+}
+
 /// What the lists `mapped` and `not_mapped` say of a folder. Without `mapped` every
 /// folder is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,7 +338,8 @@ impl Settings {
                 on = true;
             }
         }
-        if on {
+        // A mark that may be set lies below `.claude`, and the way there is open.
+        if on && !holds_keys(rel) {
             Place::On
         } else if self.marks_below(rel).next().is_some() {
             Place::Way
@@ -340,7 +354,8 @@ impl Settings {
         mapped.into_iter().any(|entry| entry == rel)
     }
 
-    /// The marked folders below `rel` that count: not one that `not_mapped` names too,
+    /// The marked folders below `rel` that count: not one in a folder that holds
+    /// keys, not one that `not_mapped` names too,
     /// and none at or below a private one, because that would send the names of the
     /// way for a mark that `private` takes back.
     pub(super) fn marks_below<'a>(&'a self, rel: &'a str) -> impl Iterator<Item = &'a str> {
@@ -355,7 +370,9 @@ impl Settings {
                 let rest = entry.strip_prefix(folder.as_str());
                 rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
             };
-            !self.not_mapped.contains(*entry) && !self.private.iter().any(private)
+            !self.not_mapped.contains(*entry)
+                && !self.private.iter().any(private)
+                && !holds_keys(entry)
         };
         let mapped = self.mapped.iter().flatten();
         mapped.filter(below).filter(counts).map(String::as_str)
@@ -412,11 +429,6 @@ impl Settings {
     pub(crate) fn not_mapped_in_doubt(&self, root: &Path) -> io::Result<Vec<(usize, Stale)>> {
         let mut doubt = Vec::new();
         for (index, entry) in self.not_mapped.iter().enumerate() {
-            // The person's own line of the same place counts beside an added one.
-            let times = |list: &[String]| list.iter().filter(|other| *other == entry).count();
-            if times(&self.added) >= times(&self.not_mapped) {
-                continue;
-            }
             // Any mark above: a renamed folder goes on the map through it. With
             // none of them there, there is nothing to hide.
             let mut marked = false;
@@ -507,10 +519,17 @@ impl Settings {
         };
         let root_dev = root.symlink_metadata();
         let root_dev = root_dev.context("the folder to map cannot be read")?.dev();
+        // By identity too, for a key folder that has another name somewhere.
+        let mut keys = Vec::new();
+        let folders = self.mapped.iter().flat_map(|_| KEY_FOLDERS);
+        for folder in folders {
+            let found = folder_if_there(root, folder);
+            keys.extend(found.context("a folder that holds keys cannot be looked at")?);
+        }
         Ok(Marked {
             closed,
             private,
-            not_mapped: Vec::new(),
+            not_mapped: keys.iter().map(|(identity, _)| *identity).collect(),
             apart: self.disks_on_the_way(root_dev, &dev_of),
             born,
         })
@@ -1376,26 +1395,63 @@ mod tests {
         assert!(error.contains("the real folder"), "{error}");
     }
 
-    /// The viewer writes these lines itself, from what is on the disk, and makes
-    /// them again at each write. The walk follows no link.
+    /// With `mapped` no mark reaches a folder that holds keys, whoever wrote the file.
     #[test]
-    fn a_line_that_the_viewer_added_for_a_key_folder_stops_nothing() {
+    fn a_key_folder_is_off_whatever_the_lists_say() {
+        let lists = marks(
+            &[
+                ".local",
+                ".config",
+                ".ssh",
+                ".ssh/sub",
+                "Backups",
+                "Backups/.AWS",
+                ".claude/plans",
+                ".claude/projects/p/memory",
+            ],
+            &[],
+        );
+        for (place, is) in [
+            (".local", Place::On),
+            (".local/share", Place::On),
+            (".local/share/keyrings", Place::Off),
+            (".local/share/keyrings/login", Place::Off),
+            (".config/hades", Place::Off),
+            (".config/fish", Place::On),
+            (".ssh", Place::Off),
+            (".ssh/sub", Place::Off),
+            ("Backups/.AWS", Place::Off),
+            (".claude", Place::Way),
+            (".claude/plans", Place::On),
+            (".claude/plans/old", Place::On),
+            (".claude/projects", Place::Way),
+            (".claude/projects/p", Place::Way),
+            (".claude/projects/p/memory", Place::On),
+            (".claude/projects/p/todos", Place::Off),
+            (".claude/todos", Place::Off),
+        ] {
+            assert_eq!(lists.place(place), is, "{place}");
+        }
+        // Without `mapped` the lists are as before.
+        assert_eq!(Settings::default().place(".ssh"), Place::On);
+    }
+
+    /// A key folder can be met under another name, through a bind mount.
+    #[test]
+    fn the_key_folders_are_known_by_their_identity_too() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("a/real")).unwrap();
-        std::os::unix::fs::symlink("real", dir.path().join("a/link")).unwrap();
-        let text = |comment: &str| {
-            format!("mapped:\n- a\nnot_mapped:\n- \"a/link\"{comment}\n- \"a/gone\"{comment}\n")
-        };
-        let read = |comment| {
-            let settings = parse_settings(&text(comment), Path::new("map.yaml")).unwrap();
-            settings.check_folders(dir.path())
-        };
-        read(KEY_COMMENT).unwrap();
-        read("").unwrap_err();
-        // The person's own line of the same place still counts.
-        let own = format!("{}- a/gone\n", text(KEY_COMMENT));
-        let settings = parse_settings(&own, Path::new("map.yaml")).unwrap();
-        settings.check_folders(dir.path()).unwrap_err();
+        std::fs::create_dir_all(dir.path().join(".config/hades")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".ssh")).unwrap();
+        let identities = [".ssh", ".config/hades"].map(|folder| {
+            let found = folder_if_there(dir.path(), folder).unwrap();
+            found.unwrap().0
+        });
+        let marked = marks(&["a"], &[]).check_folders(dir.path()).unwrap();
+        for identity in identities {
+            assert!(marked.not_mapped.contains(&identity));
+        }
+        let marked = Settings::default().check_folders(dir.path()).unwrap();
+        assert!(marked.not_mapped.is_empty());
     }
 
     /// A disk that a mark goes through takes no mark from above, so only the way goes.
