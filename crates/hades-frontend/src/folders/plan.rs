@@ -95,6 +95,8 @@ pub struct Computed {
     pub removal: Removal,
     /// How many ops the map pass sends.
     pub ops: u64,
+    /// The keys of the files whose readings the plan counted. No other is removed.
+    pub reviewed: HashSet<String>,
 }
 
 /// A stored row as it is after the map pass.
@@ -377,11 +379,22 @@ pub async fn compute<B: MapBackend>(
     let mut compared =
         diff(&walk, &settings, &stored, &hashes, &mut new_key).map_err(anyhow::Error::from)?;
     let candidates = hash_candidates(&walk, &compared, &stored);
-    if hash_all(&walk, &candidates, &mut hashes, &mut Hashed::default())? {
+    let hashed = hash_all(
+        &walk,
+        &candidates,
+        &mut hashes,
+        &mut Hashed::default(),
+        stop,
+    )?;
+    // Half of the hashes would say that a moved file is a new one.
+    if stop() {
+        return Err(Refused::stopped());
+    }
+    if hashed {
         compared =
             diff(&walk, &settings, &stored, &hashes, &mut new_key).map_err(anyhow::Error::from)?;
     }
-    let mut plan = count(
+    let (mut plan, reviewed) = count(
         backend, marks, &settings, &walk, &stored, &compared, &choices,
     )
     .await?;
@@ -437,6 +450,7 @@ pub async fn compute<B: MapBackend>(
     print.update(said.to_string());
     plan.plan = new_key();
     Ok(Computed {
+        reviewed,
         plan,
         marks: marks.clone(),
         print: print.finalize().into(),
@@ -455,7 +469,7 @@ async fn count<B: MapBackend>(
     stored: &Stored,
     compared: &diff::Plan,
     choices: &Choices,
-) -> Result<Plan, Refused> {
+) -> Result<(Plan, HashSet<String>), Refused> {
     let settings = &*settings.with_marked(&walk.marked);
     let mut plan = Plan {
         notes: report::notices(walk),
@@ -563,6 +577,12 @@ async fn count<B: MapBackend>(
         }
     }
     plan.remove.not_embedded = unchosen.len() as u64;
+    // The files behind the numbers of the question, which alone may lose a reading.
+    let reviewed = [&gone, &unchosen, &linked]
+        .into_iter()
+        .flatten()
+        .map(|key| (*key).to_owned())
+        .collect();
 
     let (never, max_file) = never_taken(backend).await?;
     let rows = places(&after);
@@ -598,5 +618,5 @@ async fn count<B: MapBackend>(
         }
     }
     plan.way.sort();
-    Ok(plan)
+    Ok((plan, reviewed))
 }

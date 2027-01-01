@@ -21,7 +21,7 @@
 
   const state = {
     db:null, marks:null, saved:null, from:null, missing:[], byType:[], first:false, apart:new Set(), run:null, plan:null,
-    asked:0, timer:null, pollTimer:null, starting:false, mine:false, dead:false, hidden:false,
+    asked:0, timer:null, pollTimer:null, starting:false, syncing:false, mine:false, dead:false, hidden:false,
     open:new Set(), rows:[], tree:0,
   };
 
@@ -66,7 +66,7 @@
     $('notice').hidden = !text;
   }
 
-  const locked = () => !state.marks || state.starting || !!state.run?.running || state.dead;
+  const locked = () => !state.marks || state.starting || state.syncing || !!state.run?.running || state.dead;
 
   // ---------- the tree ----------
 
@@ -81,7 +81,9 @@
     if (row.files) list.push(M.count(row.files, 'file'));
     if (row.other_disk) list.push('another disk');
     if (row.hidden && !row.lock) list.push('hidden, needs its own mark');
-    if (row.waiting) list.push(many(row.waiting, 'file waits', 'files wait'));
+    // While a run goes, what waits is being worked on.
+    const going = !!state.run?.running;
+    if (row.waiting && !going) list.push(many(row.waiting, 'file waits', 'files wait'));
     if (row.failed) list.push(`${M.count(row.failed, 'file')} could not be read`);
     if (row.lock) return list;
     const apart = [...state.apart];
@@ -93,7 +95,8 @@
     if (way) list.push('only the name goes in');
     // With a choice by type the marks do not say how much is embedded.
     const differs = byType ? !want !== !row.stored : want !== row.stored;
-    if (differs) list.push('waits for Ingest');
+    if (going && (differs || row.waiting)) list.push('in this Ingest');
+    else if (differs) list.push('waits for Ingest');
     else if (want) list.push(way ? 'name is in the graph' : 'in the graph');
     return list;
   }
@@ -302,7 +305,9 @@
     if (!state.marks) return;
     state.rows.forEach(refreshRow);
     $('show-hidden').disabled = state.dead;
-    $('first').hidden = !state.first;
+    const going = !!state.run?.running;
+    $('calm').hidden = going;
+    $('first').hidden = !state.first || going;
     renderMissing();
     renderBar();
   }
@@ -350,8 +355,30 @@
     state.asked += 1;
     state.plan = null;
     state.mine = false;
+    await find($('notice').textContent);
+  }
+
+  /// Looks up the run that holds the Ingest, until the answer comes. `said` is the
+  /// line about it, which a failed question takes the place of for a while.
+  async function find(said) {
+    // Locked until it is known what goes on.
+    state.starting = true;
+    clearTimeout(state.timer);
+    render();
     let run;
-    try { ({run} = await post('run')); } catch (error) { notice(error.message); return; }
+    try { ({run} = await post('run')); } catch (error) {
+      if (state.dead) {
+        state.starting = false;
+        notice(error.message);
+      } else {
+        notice(`${error.message}. Asking again.`);
+        state.pollTimer = setTimeout(() => find(said), 1000);
+      }
+      render();
+      return;
+    }
+    state.starting = false;
+    notice(said);
     if (run?.running) return follow(run);
     // It ended in between.
     state.run = run;
@@ -436,6 +463,8 @@
   async function follow(run) {
     const was = state.run?.running || state.mine;
     state.run = run;
+    // Locked until the saved marks are here, which would else take a new tick away.
+    if (!run?.running && was) state.syncing = true;
     showRun(run);
     render();
     if (run?.running) {
@@ -466,11 +495,14 @@
     // the saved marks have changed: they can be its own, already written.
     const keep = state.mine && run?.error;
     state.mine = false;
+    state.syncing = true;
+    render();
     try {
       const sent = state.marks;
       const {moved} = await loadMarks(keep);
       if (moved && !M.same(state.marks, sent)) notice(STOPPED);
     } catch (error) { notice(error.message); }
+    state.syncing = false;
     reload();
     render();
     replan(400);

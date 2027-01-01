@@ -329,7 +329,14 @@ async fn mapped(
         return Ok(());
     }
     let mut read = ingest::ReadSummary::default();
-    let told = ingest::read(&client, again, &|line| eprintln!("{line}"), &mut read).await;
+    let told = ingest::read(
+        &client,
+        again,
+        &|line| eprintln!("{line}"),
+        &|_| {},
+        &mut read,
+    )
+    .await;
     let now = || settings_now(from.0, from.1, from.2);
     // Without their places the files are still told by their keys.
     if let Err(error) = ingest::name_the_failed(&client, root, &walk, &now, &mut read).await {

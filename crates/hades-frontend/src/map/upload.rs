@@ -422,7 +422,7 @@ impl<B: MapBackend> Sending<'_, B> {
         let Kind::File { size, mtime, .. } = &walk.entries[self.entry].kind else {
             return Ok(Outcome::NotOpened(NotOpened::Changed));
         };
-        let sha256 = match hash(&mut file, *size) {
+        let sha256 = match hash(&mut file, *size, &|| false) {
             Ok(Some(sha256)) => sha256,
             Ok(None) => return Ok(Outcome::NotOpened(NotOpened::Changed)),
             Err(_) => return Ok(Outcome::NotOpened(NotOpened::Unreadable)),
@@ -568,11 +568,18 @@ fn other_shape() -> anyhow::Error {
 
 /// The SHA-256 of a file as lowercase hex, or `None` when it does not hold this many
 /// bytes.
-pub(super) fn hash(file: &mut File, size: u64) -> io::Result<Option<String>> {
+pub(super) fn hash(
+    file: &mut File,
+    size: u64,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<Option<String>> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; MIB / 4];
     let mut held = 0;
     loop {
+        if stop() {
+            return Ok(None);
+        }
         let read = match file.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
@@ -1215,5 +1222,21 @@ mod tests {
         let now = || Ok(settings(&["Dairy"]));
         assert!(try_run(&backend, dir.path(), &now).await.is_err());
         assert!(backend.puts.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_large_file_is_left_in_the_middle_when_the_hashing_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big");
+        std::fs::write(&path, vec![0; 3 * MIB]).unwrap();
+        let mut file = File::open(&path).unwrap();
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 2
+        };
+        let told = hash(&mut file, 3 * MIB as u64, &stop).unwrap();
+        assert_eq!(told, None);
+        assert!(std::io::Seek::stream_position(&mut file).unwrap() < MIB as u64);
     }
 }

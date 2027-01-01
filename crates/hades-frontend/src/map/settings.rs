@@ -293,7 +293,8 @@ pub(crate) const KEY_FOLDERS: &[&str] = &[
 /// whatever depth. Letter case is ignored, because some file systems ignore it.
 /// The plans of `.claude` and the memory of a project are no such place.
 pub(crate) fn holds_keys(place: &str) -> bool {
-    let names: Vec<String> = place.split('/').map(str::to_ascii_lowercase).collect();
+    let named: Vec<&str> = place.split('/').collect();
+    let names: Vec<String> = named.iter().map(|name| name.to_ascii_lowercase()).collect();
     (0..names.len()).any(|at| {
         let rest = &names[at..];
         KEY_FOLDERS.iter().any(|folder| {
@@ -301,7 +302,8 @@ pub(crate) fn holds_keys(place: &str) -> bool {
             if rest.len() < parts.len() || rest.iter().zip(&parts).any(|(a, b)| a != b) {
                 return false;
             }
-            *folder != ".claude" || claude_place(&rest[parts.len()..]) != Place::On
+            // The exceptions are these very names, as a walk knows them by identity.
+            *folder != ".claude" || claude_place(&named[at + parts.len()..]) != Place::On
         })
     })
 }
@@ -467,6 +469,7 @@ impl Settings {
     /// one does. One in doubt is an error ([`Settings::not_mapped_in_doubt`]).
     pub(crate) fn check_folders(&self, root: &Path) -> anyhow::Result<Marked> {
         let mut marked = self.check_private_and_closed(root)?;
+        self.mark_keys(root, &mut marked)?;
         let doubt = self.not_mapped_in_doubt(root);
         let doubt = doubt.context("the settings: an entry of not_mapped cannot be read")?;
         match doubt.first() {
@@ -562,8 +565,24 @@ impl Settings {
         place
     }
 
-    /// [`Settings::check_folders`] without the marks of the map, which the reader of
-    /// conversations does not look at.
+    /// Adds the key folders and `.claude` to what was found, with `mapped`.
+    pub(crate) fn mark_keys(&self, root: &Path, marked: &mut Marked) -> anyhow::Result<()> {
+        if self.mapped.is_none() {
+            return Ok(());
+        }
+        for (identity, folder) in key_identities(root)? {
+            let list = if folder == ".claude" {
+                &mut marked.claude
+            } else {
+                &mut marked.keys
+            };
+            list.push(identity);
+        }
+        Ok(())
+    }
+
+    /// [`Settings::check_folders`] without the marks of the map and the key folders,
+    /// which the reader of conversations does not look at.
     pub(crate) fn check_private_and_closed(&self, root: &Path) -> anyhow::Result<Marked> {
         let mut born = Vec::new();
         let mut identities = |list: &str, entries: &[String]| {
@@ -587,23 +606,12 @@ impl Settings {
         };
         let closed = identities("closed", &self.closed)?;
         let private = identities("private", &self.private)?;
-        let (mut keys, mut claude) = (Vec::new(), Vec::new());
-        if self.mapped.is_some() {
-            for (identity, folder) in key_identities(root)? {
-                let list = if folder == ".claude" {
-                    &mut claude
-                } else {
-                    &mut keys
-                };
-                list.push(identity);
-            }
-        }
         Ok(Marked {
             closed,
             private,
             not_mapped: Vec::new(),
-            keys,
-            claude,
+            keys: Vec::new(),
+            claude: Vec::new(),
             apart: self.separate_disks(&|rel| starts_a_disk(root, rel)),
             born,
         })
@@ -1703,5 +1711,35 @@ mod tests {
         std::os::unix::fs::symlink("real", dir.path().join("a/way")).unwrap();
         let error = marks(&["a"], &["a/way/out"]).check_folders(dir.path());
         assert!(format!("{:#}", error.unwrap_err()).contains("entry 1 of not_mapped"));
+    }
+
+    /// The plans and the memory are these names and no others, by name as by identity.
+    #[test]
+    fn the_exceptions_of_claude_are_exact_names() {
+        for place in [
+            ".claude/Plans",
+            ".claude/Projects/p/memory",
+            ".claude/projects/p/Memory",
+        ] {
+            assert!(holds_keys(place), "{place}");
+        }
+        for place in [
+            ".claude/plans",
+            ".Claude/plans",
+            ".claude/projects/P/memory",
+        ] {
+            assert!(!holds_keys(place), "{place}");
+        }
+    }
+
+    /// The reader of conversations looks at private and closed entries only.
+    #[test]
+    fn a_key_folder_that_cannot_be_looked_at_stops_no_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        std::os::unix::fs::symlink(".aws", dir.path().join(".aws")).unwrap();
+        let settings = marks(&["a"], &[]);
+        assert!(settings.check_folders(dir.path()).is_err());
+        crate::map::check_marked(&settings, dir.path()).unwrap();
     }
 }

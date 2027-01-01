@@ -186,7 +186,9 @@ Each folder has two boxes.
 
 A mark counts for all that is inside the folder. You can take one folder out again:
 untick its box. A hidden folder, and a folder on another disk, takes no mark from
-above. Tick it on its own. Without its own tick, not even its name goes in.
+above. Tick it on its own. Without its own tick, and with no tick inside it, not
+even its name goes in. With a tick only inside it, its name goes in, and not the
+files directly in it.
 
 Nothing happens while you tick. The line at the bottom, **To do**, says what would
 happen.
@@ -215,6 +217,8 @@ The question can have two more boxes. Both are off until you tick them.
   tick **both** boxes.
 
 You can close the page while Ingest runs. It goes on while the viewer runs.
+While the files are read, it shows how many are done, such as **12 of 38**. A file
+that cannot be read is counted only at the end.
 If the viewer is stopped in the middle, look at the **Embed** marks again before
 the next Ingest.
 

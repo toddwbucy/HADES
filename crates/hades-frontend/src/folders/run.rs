@@ -12,7 +12,8 @@ use serde_json::Value;
 use super::Folders;
 use super::marks;
 use super::plan::{self, Computed};
-use crate::map::forget::{self, Forgotten};
+use super::progress;
+use crate::map::forget::{self, Forgotten, Only, Reading};
 use crate::map::ingest::{self, ReadSummary};
 use crate::map::report;
 use crate::map::run::{self as map_run, Asked, MapBackend, read_whole_map};
@@ -394,7 +395,7 @@ async fn parts<B: MapBackend>(
 
         part(slot, "read", None);
         let mut read = ReadSummary::default();
-        let told = ingest::read(backend, None, &|_| {}, &mut read).await;
+        let told = progress::read(backend, slot, &mut read).await;
         // A file that the graph held already was read all the same.
         totals.read = [&read.documents, &read.code]
             .iter()
@@ -438,15 +439,23 @@ async fn parts<B: MapBackend>(
     Ok(())
 }
 
+const MORE_THAN_SAID: &str = "Not everything was removed, because more would have gone than \
+     the question said. Look at the new line, then press Ingest again.";
+
 /// What `home_forget` would take: by why, and by whether a link ends there. In the
 /// order not chosen, not chosen and linked, gone, gone and linked.
 fn groups(readings: &Forgotten) -> [u64; 4] {
     let mut groups = [0; 4];
     for reading in &readings.readings {
-        let linked = reading.links.values().any(|links| *links > 0);
-        groups[2 * usize::from(reading.why == "gone") + usize::from(linked)] += 1;
+        groups[group(reading)] += 1;
     }
     groups
+}
+
+/// The one of [`groups`] that a reading is in.
+fn group(reading: &Reading) -> usize {
+    let linked = reading.links.values().any(|links| *links > 0);
+    2 * usize::from(reading.why == "gone") + usize::from(linked)
 }
 
 /// Removes what the person agreed to, and nothing else.
@@ -470,6 +479,12 @@ async fn remove<B: MapBackend>(
     };
     forget::forget(backend, asked, &mut dry).await?;
     let found = groups(&dry);
+    // A group whose number fits may still hold a file that the question did not
+    // count, in the place of one that went away.
+    let mut known = [true; 4];
+    for reading in &dry.readings {
+        known[group(reading)] &= computed.reviewed.contains(&reading.file);
+    }
     let [unchosen, unchosen_linked, gone, gone_linked] = found;
     let linked = unchosen_linked + gone_linked;
     totals.kept_for_links = linked;
@@ -487,7 +502,8 @@ async fn remove<B: MapBackend>(
         gone <= planned.gone,
         linked <= planned.linked,
     ];
-    let may: [bool; 4] = std::array::from_fn(|at| found[at] == 0 || (agreed[at] && said[at]));
+    let may: [bool; 4] =
+        std::array::from_fn(|at| found[at] == 0 || (agreed[at] && said[at] && known[at]));
     // The arguments not_chosen and with_links, and the groups that each takes.
     let forms = [
         (true, true, [true, true, true, true]),
@@ -511,7 +527,15 @@ async fn remove<B: MapBackend>(
             with_links,
             not_chosen,
         };
-        let ended = forget::forget(backend, asked, &mut told).await;
+        // Directly before each write the same page is listed again, and only what
+        // was counted just now, and by the plan, is let go.
+        let confirmed: HashSet<&str> = dry
+            .readings
+            .iter()
+            .filter(|reading| takes[group(reading)])
+            .map(|reading| reading.file.as_str())
+            .collect();
+        let ended = forget::forget_only(backend, asked, &confirmed, &mut told).await;
         totals.removed += told.removed;
         totals.kept_for_links = if with_links {
             told.kept_for_links
@@ -524,23 +548,36 @@ async fn remove<B: MapBackend>(
         if told.names_left {
             note(slot, vec![map_run::NAMES_LEFT.to_owned()]);
         }
-        ended?;
+        match ended? {
+            Only::Done => {}
+            Only::Stopped => {
+                totals.stayed += taken(&takes).saturating_sub(told.removed);
+                note(slot, vec![MORE_THAN_SAID.to_owned()]);
+            }
+            Only::More => note(
+                slot,
+                vec![
+                    "A file that the question did not count was removed with the others: the \
+                     marks changed while they were removed. The removal stopped there."
+                        .to_owned(),
+                ],
+            ),
+        }
     }
     totals.new_links = totals.kept_for_links.saturating_sub(planned.linked);
     // The two groups without a link.
-    totals.stayed = [0, 2]
+    totals.stayed += [0, 2]
         .into_iter()
         .filter(|at| agreed[*at] && !removed[*at])
         .map(|at| found[at])
-        .sum();
+        .sum::<u64>();
     if (0..4).any(|at| found[at] > 0 && agreed[at] && !removed[at]) {
         let why = if gone + gone_linked > 0 && !yes.remove_gone {
             "Not everything was removed: the backend removes what is not embedded only together \
              with the files that are gone from your disk. Press Ingest again and tick the box for \
              those files."
         } else {
-            "Not everything was removed, because more would have gone than the question said. \
-             Look at the new line, then press Ingest again."
+            MORE_THAN_SAID
         };
         note(slot, vec![why.to_owned()]);
     }

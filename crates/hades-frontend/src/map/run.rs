@@ -432,7 +432,9 @@ async fn passes<B: MapBackend>(
         let candidates = hash_candidates(walk, &plan, &stored);
         if asked.dry_run {
             summary.hashed.files = candidates.len() as u64;
-        } else if hash_all(walk, &candidates, &mut hashes, &mut summary.hashed)? {
+        } else if hash_all(walk, &candidates, &mut hashes, &mut summary.hashed, &|| {
+            false
+        })? {
             plan = diff(walk, settings, &stored, &hashes, &mut new_key)?;
         }
         let present = stored.rows.iter().filter(|row| row.present).count() as u64;
@@ -468,13 +470,22 @@ async fn passes<B: MapBackend>(
             "this run stopped before it sent these changes, because it would {stop_text}. Add \
              --dry-run to look first"
         );
-        anyhow::ensure!(
-            asked
-                .no_more_than
-                .is_none_or(|most| takes.gone <= most.gone && takes.read <= most.read),
-            "this run stopped before it sent anything, because more would go than was said. \
-             Look again at what it would do"
-        );
+        // The bound holds for the whole run, also for what was sent before a conflict.
+        let (gone, read) = (summary.sent.ops.gone, summary.taken_back.readings);
+        if asked
+            .no_more_than
+            .is_some_and(|most| gone + takes.gone > most.gone || read + takes.read > most.read)
+        {
+            let sent = match summary.sent.batches {
+                0 => "sent anything".to_owned(),
+                1 => "sent the rest, and one batch is sent already".to_owned(),
+                batches => format!("sent the rest, and {batches} batches are sent already"),
+            };
+            anyhow::bail!(
+                "this run stopped before it {sent}, because more would go than was said. \
+                 Look again at what it would do"
+            );
+        }
         let read = stored.rows.iter().filter(|row| row.is_read()).count() as u64;
         if let Some(tell) = asked.tell
             && is_large_taking_back(plan.taken_back, read)
@@ -517,12 +528,14 @@ async fn passes<B: MapBackend>(
 /// a new hash. It reads them on this computer and sends nothing.
 ///
 /// One that cannot be opened, or that is not what the walk recorded any more, gets no
-/// hash. It is a new file then.
+/// hash. It is a new file then. Once `stop` says so no more is read, and what is not
+/// hashed then says nothing about the files.
 pub(crate) fn hash_all(
     walk: &Walk,
     candidates: &[usize],
     hashes: &mut HashMap<usize, String>,
     hashed: &mut Hashed,
+    stop: &dyn Fn() -> bool,
 ) -> anyhow::Result<bool> {
     let left = candidates.iter().filter(|at| !hashes.contains_key(at));
     let left: Vec<usize> = left.copied().collect();
@@ -532,13 +545,16 @@ pub(crate) fn hash_all(
     let root = open_root(&walk.root)?;
     let before = hashes.len();
     for at in left {
+        if stop() {
+            break;
+        }
         let Kind::File { size, .. } = walk.entries[at].kind else {
             continue;
         };
         let Ok(mut file) = open_entry(&root, walk, at) else {
             continue;
         };
-        if let Ok(Some(hash)) = hash(&mut file, size) {
+        if let Ok(Some(hash)) = hash(&mut file, size, stop) {
             hashes.insert(at, hash);
             hashed.files += 1;
             hashed.bytes += size;
@@ -676,6 +692,9 @@ pub(crate) mod tests {
         uploads: RefCell<HashMap<String, (String, Option<String>)>>,
         copies: RefCell<HashMap<String, Vec<u8>>>,
         unfinished: RefCell<HashMap<String, Vec<u8>>>,
+        /// What another writer stores after the next batch that is taken, which
+        /// makes the batch after it conflict.
+        pub(in crate::map) other_writer: RefCell<Option<Value>>,
         /// How many of the next batches find that another run was faster.
         conflicts: RefCell<u32>,
         /// The same, from the first batch that is applied on.
@@ -847,6 +866,10 @@ pub(crate) mod tests {
                 .or_else(|why| refused("INVALID_PARAMS", &why))
                 .map(|mut reply| {
                     *self.conflicts.borrow_mut() += self.later_conflicts.take();
+                    if let Some(op) = self.other_writer.take() {
+                        let revision = model.revision;
+                        model.apply_batch(revision, &[op]).unwrap();
+                    }
                     if self.copies_left {
                         reply["copies_left"] = json!(true);
                     }
@@ -2203,5 +2226,79 @@ pub(crate) mod tests {
                 private("todos"),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_file_that_became_the_way_leaves_with_what_was_read_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a/s.md", "text");
+        put(dir.path(), "a/x.md", "text");
+        let backend = InMemory::new();
+        map_with(&backend, dir.path(), &marked(&["a"], &[])).await;
+        backend.model.borrow_mut().set_read("a/s.md");
+        let settings = marked(&["a", "a/s.md/child"], &["a/s.md"]);
+        let summary = map_with(&backend, dir.path(), &settings).await;
+        assert_eq!(backend.model.borrow().paths(), ["a", "a/x.md"]);
+        assert_eq!((summary.gone_and_read, summary.stored), (0, 2));
+    }
+
+    /// The bound of a run holds over what it reads again after a conflict.
+    #[tokio::test]
+    async fn the_bound_of_what_goes_holds_over_the_whole_run() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..=BATCH_OPS {
+            put(dir.path(), &format!("{n}.md"), "");
+        }
+        put(dir.path(), "kept", "");
+        let backend = InMemory::new();
+        map(&backend, dir.path()).await;
+        for n in 0..=BATCH_OPS {
+            std::fs::remove_file(dir.path().join(format!("{n}.md"))).unwrap();
+        }
+        // After the first batch another writer adds a row, and the next one conflicts.
+        backend.other_writer.borrow_mut().replace(json!({
+            "op": "add", "key": new_key(), "parent": "root", "name": "other",
+            "node": {"kind": "folder", "dev": "1", "ino": "1", "btime": null,
+                     "closed": null, "repo": false},
+        }));
+        let asked = Asked {
+            allow_large_removal: true,
+            no_more_than: Some(Removal {
+                gone: BATCH_OPS as u64 + 1,
+                read: 0,
+            }),
+            ..REAL
+        };
+        let walk = walk(dir.path(), &Settings::default());
+        let error = run(&backend, &walk, &Settings::default(), asked)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("more would go than was said"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("sent already"), "{error}");
+        // The second batch of the first pass, which was refused, and nothing after it.
+        assert_eq!(backend.model.borrow().present(), 3);
+    }
+
+    /// A page that is closed, or a newer plan, ends the reading of files.
+    #[test]
+    fn hashing_ends_when_it_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a", "text");
+        put(dir.path(), "b", "text");
+        let walk = walk(dir.path(), &Settings::default());
+        let candidates: Vec<usize> = (1..walk.entries.len()).collect();
+        let mut hashes = HashMap::new();
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            // The first file, and the end of its reading.
+            asked.get() > 3
+        };
+        let mut hashed = Hashed::default();
+        hash_all(&walk, &candidates, &mut hashes, &mut hashed, &stop).unwrap();
+        assert_eq!(hashes.len(), 1);
     }
 }

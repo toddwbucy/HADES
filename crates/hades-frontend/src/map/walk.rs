@@ -474,9 +474,11 @@ pub(crate) fn look_into(
     let root = root
         .canonicalize()
         .context("the home folder cannot be read")?;
+    let mut marked = settings.check_private_and_closed(&root)?;
+    settings.mark_keys(&root, &mut marked)?;
     let mut walker = Walker {
         roots: rule_roots(named, &root),
-        marked: settings.check_private_and_closed(&root)?,
+        marked,
         root,
         settings,
         global: global.matcher,
@@ -745,7 +747,10 @@ impl Walker<'_> {
             if is_dir && is_marked(&self.marked.private, &meta) {
                 continue;
             }
-            if !is_dir && !marked_here {
+            // A file goes only where it is on itself, in a folder that is: an entry
+            // that names no folder below a file leaves the file only the way.
+            let on = |rel: &String| self.settings.place(rel) == Place::On;
+            if !is_dir && !(marked_here && rel.as_ref().is_none_or(on)) {
                 continue;
             }
             // Nothing of a folder that holds keys goes, under whatever name.
@@ -3159,5 +3164,16 @@ mod tests {
             paths(&walk),
             ["d", "d/a", "d/claude", "d/claude/plans", "d/claude/plans/p"]
         );
+    }
+
+    /// A mark that names no folder, below a file, makes the file only the way.
+    #[test]
+    fn a_file_that_is_only_the_way_is_not_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a/s.md", "text");
+        put(dir.path(), "a/x.md", "text");
+        let settings = marks(&["a", "a/s.md/child"], &["a/s.md"]);
+        let walk = try_map(dir.path(), &settings).unwrap();
+        assert_eq!(paths(&walk), ["a", "a/x.md"]);
     }
 }

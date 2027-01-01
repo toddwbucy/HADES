@@ -1,8 +1,9 @@
 //! The folder screen over a made-up home and a backend in memory, through the whole
 //! router with its guard.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -42,11 +43,26 @@ struct Backend {
     fails: Mutex<HashSet<String>>,
     /// The links that end at what was read of a file.
     links: Mutex<HashMap<String, u64>>,
+    /// The files of one page of `home_forget`, and all on one page without it.
+    forget_page: Mutex<Option<usize>>,
+    /// Called before `home_forget` answers, with its arguments.
+    on_forget: Mutex<Option<OnForget>>,
+    /// With it a job takes a check for each file that it reads, and one more: the
+    /// rows turn current one by one.
+    slow: std::sync::atomic::AtomicBool,
+    /// The rows that the job has yet to turn current, by their number.
+    queued: Mutex<VecDeque<usize>>,
+    /// `home_list` of the chosen rows fails while a job runs.
+    chosen_fails: std::sync::atomic::AtomicBool,
+    /// How often it did.
+    failed_counts: std::sync::atomic::AtomicUsize,
     /// `home_apply` waits for a permit.
     gate: Semaphore,
     /// And `home_list` for one of these.
     listing: Semaphore,
 }
+
+type OnForget = Box<dyn FnMut(&Backend, &Value) + Send>;
 
 impl Default for Backend {
     fn default() -> Self {
@@ -59,6 +75,12 @@ impl Default for Backend {
             report: Mutex::default(),
             fails: Mutex::default(),
             links: Mutex::default(),
+            slow: Default::default(),
+            queued: Mutex::default(),
+            chosen_fails: Default::default(),
+            failed_counts: Default::default(),
+            forget_page: Mutex::default(),
+            on_forget: Mutex::default(),
             gate: Semaphore::new(1_000),
             listing: Semaphore::new(1_000),
         }
@@ -196,6 +218,20 @@ impl MapBackend for Backend {
     }
 
     async fn chosen(&self, _: Option<String>) -> Result<Value, ToolError> {
+        self.log("home_list chosen", &Value::Null);
+        if self.chosen_fails.load(Relaxed) && !self.queued.lock().unwrap().is_empty() {
+            self.failed_counts.fetch_add(1, Relaxed);
+            return Err(ToolError {
+                code: "MCP_BUSY".into(),
+                message: "busy".into(),
+            });
+        }
+        let states: HashMap<String, Option<String>> = self
+            .stored()
+            .rows
+            .into_iter()
+            .map(|row| (row.key, row.state))
+            .collect();
         let held = self.held.lock().unwrap().clone();
         let rows: Vec<Value> = self
             .chosen_files()
@@ -206,7 +242,8 @@ impl MapBackend for Backend {
                 } else {
                     "wanted"
                 };
-                json!({"_key": key, "upload": upload, "content_hash": null})
+                let state = states.get(&key).cloned().flatten();
+                json!({"_key": key, "upload": upload, "content_hash": null, "state": state})
             })
             .collect();
         Ok(json!({"rows": rows, "next": null, "limits": {"max_file": null}}))
@@ -225,6 +262,8 @@ impl MapBackend for Backend {
 
     async fn ingest(&self, arguments: Value) -> Result<Value, ToolError> {
         self.log("home_ingest", &arguments);
+        let dry = arguments["dry_run"] == true;
+        let slow = self.slow.load(Relaxed);
         let chosen = self.chosen_files();
         let held = self.held.lock().unwrap().clone();
         let rows = self.stored().rows;
@@ -236,15 +275,28 @@ impl MapBackend for Backend {
         for (at, row) in files.enumerate() {
             let waits = row.state.as_deref() != Some("current");
             if waits && chosen.contains(&row.key) && held.contains(&row.key) {
+                if dry {
+                    read += 1;
+                    continue;
+                }
                 let mut edges = self.edges.lock().unwrap();
                 edges.insert(row.key.clone(), row.name.clone());
                 if self.fails.lock().unwrap().contains(&row.name) {
                     failed.push(json!({"key": row.key, "reason": "unreadable", "detail": ""}));
                 } else {
-                    model.set_read_at(at);
+                    match slow {
+                        true => self.queued.lock().unwrap().push_back(at),
+                        false => model.set_read_at(at),
+                    }
                     read += 1;
                 }
             }
+        }
+        if dry {
+            return Ok(
+                json!({"dry_run": true, "counts": {"documents": read, "code_files": 0,
+                             "cannot_read": 0, "complete": true}}),
+            );
         }
         if read == 0 && failed.is_empty() {
             return Ok(json!({"job_id": null, "status": "nothing_to_read"}));
@@ -266,6 +318,11 @@ impl MapBackend for Backend {
     }
 
     async fn job(&self, job: &str) -> Result<Value, ToolError> {
+        let next = self.queued.lock().unwrap().pop_front();
+        if let Some(at) = next {
+            self.model.lock().unwrap().set_read_at(at);
+            return Ok(json!({"job_id": job, "status": "running", "result": null}));
+        }
         let data = self.report.lock().unwrap().clone();
         let status = data["outcome"].clone();
         Ok(json!({"job_id": job, "status": status,
@@ -274,6 +331,11 @@ impl MapBackend for Backend {
 
     async fn forget(&self, arguments: Value) -> Result<Value, ToolError> {
         self.log("home_forget", &arguments);
+        let hook = self.on_forget.lock().unwrap().take();
+        if let Some(mut hook) = hook {
+            hook(self, &arguments);
+            *self.on_forget.lock().unwrap() = Some(hook);
+        }
         let flag = |name: &str| arguments[name].as_bool().unwrap();
         let (dry, with_links, gone_only) = (flag("dry_run"), flag("with_links"), flag("gone_only"));
         let chosen = self.chosen_files();
@@ -293,7 +355,14 @@ impl MapBackend for Backend {
             }
         }
         let (mut removed, mut kept, mut readings) = (0, 0, Vec::new());
-        for key in edges.keys() {
+        let after = arguments["cursor"].as_str().unwrap_or_default();
+        let page = self.forget_page.lock().unwrap().unwrap_or(usize::MAX);
+        let mut left = edges.keys().filter(|key| key.as_str() > after).peekable();
+        let mut next = None;
+        for (looked, key) in (&mut left).take(page).enumerate() {
+            if looked + 1 == page {
+                next = Some(key.clone());
+            }
             let row = rows.get(key);
             let gone = row.is_none_or(|row| !row.present);
             if !gone && (chosen.contains(key) || gone_only) {
@@ -320,7 +389,7 @@ impl MapBackend for Backend {
         }
         Ok(
             json!({"dry_run": dry, "removed": removed, "kept_for_links": kept,
-                  "next": null, "readings": readings}),
+                  "next": next.filter(|_| left.peek().is_some()), "readings": readings}),
         )
     }
 }
@@ -1670,4 +1739,183 @@ async fn a_choice_by_type_does_not_reach_a_folder_that_takes_nothing_from_above(
     screen.take(&all).await;
     assert_eq!(state("Projects/disk/b.md"), Some("current".into()));
     assert_eq!(state("Projects/.own/c.md"), Some("current".into()));
+}
+
+/// `.claude` may be a link to a folder of another name, which then is one by identity.
+#[tokio::test]
+async fn the_way_into_claude_is_open_also_under_another_name() {
+    let screen = screen(&["d/claude/plans/p.md", "d/claude/todos/t.md"]).await;
+    std::os::unix::fs::symlink("d/claude", screen.path(".claude")).unwrap();
+    let answer = screen
+        .ok("list", json!({"at": "d/claude", "hidden": false}))
+        .await;
+    let locks: Vec<(&str, &Value)> = answer["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["place"].as_str().unwrap(), &row["lock"]))
+        .collect();
+    let keys = json!("keys");
+    assert_eq!(
+        locks,
+        [("d/claude/plans", &Value::Null), ("d/claude/todos", &keys)]
+    );
+}
+
+#[tokio::test]
+async fn a_disk_on_the_way_is_listed_as_the_way() {
+    let screen = screen(&["a/x.md", "a/disk/sub/y.md"]).await;
+    crate::map::settings::made_up_disk(&screen.path("a/disk"));
+    screen.take(&marks(&["a", "a/disk/sub"], &[])).await;
+    let answer = screen.ok("list", json!({"at": "a", "hidden": false})).await;
+    assert_eq!(answer["rows"][0]["stored"], "way", "{answer}");
+}
+
+/// Three files are read and one is only mapped. Embed goes off, and `change` happens
+/// after the plan.
+async fn embed_off_with(change: impl FnOnce(&Screen, String)) -> (Screen, Value, String) {
+    let screen = screen(&["Docs/a.md", "Docs/b.md", "Docs/c.md", "Other/x.md"]).await;
+    screen.take(&marks(&["Docs", "Other"], &["Docs"])).await;
+    let stray = screen.backend.key("Other/x.md");
+    let mapped = marks(&["Docs", "Other"], &[]);
+    let inside = stray.clone();
+    let run = screen
+        .run_after(&mapped, move |screen| change(screen, inside))
+        .await;
+    (screen, run, stray)
+}
+
+fn holds_edge(screen: &Screen, key: &str) -> bool {
+    screen.backend.edges.lock().unwrap().contains_key(key)
+}
+
+/// One reading goes away and another turns up: the numbers are the same, and the
+/// person never saw the new one.
+#[tokio::test]
+async fn a_reading_that_the_question_did_not_count_is_not_removed() {
+    let (screen, run, stray) = embed_off_with(|screen, stray| {
+        let gone = screen.backend.key("Docs/b.md");
+        let mut edges = screen.backend.edges.lock().unwrap();
+        edges.remove(&gone);
+        screen.backend.model.lock().unwrap().unread(&gone);
+        edges.insert(stray, "x.md".into());
+    })
+    .await;
+    assert!(holds_edge(&screen, &stray), "{run}");
+    assert_eq!(run["notes"].as_array().unwrap().len(), 1, "{run}");
+}
+
+/// A reading that turns up while the pages are removed ends the removal before its
+/// page is written.
+#[tokio::test]
+async fn the_removal_asks_before_each_page_that_it_writes() {
+    let (screen, run, stray) = embed_off_with(|screen, stray| {
+        *screen.backend.forget_page.lock().unwrap() = Some(1);
+        let mut dry = 0;
+        *screen.backend.on_forget.lock().unwrap() = Some(Box::new(move |backend, asked| {
+            // The first dry run is the one that counts the groups.
+            dry += u32::from(asked["dry_run"] == true);
+            if dry == 2 {
+                let mut edges = backend.edges.lock().unwrap();
+                edges.insert(stray.clone(), "x.md".into());
+            }
+        }));
+    })
+    .await;
+    assert!(holds_edge(&screen, &stray), "{run}");
+    // No write comes but right after the dry run of the same page.
+    let calls = screen.backend.calls.lock().unwrap();
+    for (at, (name, asked)) in calls.iter().enumerate() {
+        if *name == "home_forget" && asked["dry_run"] == false {
+            let (before, before_asked) = &calls[at - 1];
+            assert_eq!(*before, "home_forget", "{calls:?}");
+            assert_eq!(before_asked["dry_run"], true, "{calls:?}");
+            assert_eq!(before_asked["cursor"], asked["cursor"], "{calls:?}");
+        }
+    }
+}
+
+/// Between the dry run of a page and its write the backend picks again. What then
+/// went with it is told.
+#[tokio::test]
+async fn a_reading_that_went_with_a_page_is_told() {
+    let (screen, run, stray) = embed_off_with(|screen, stray| {
+        *screen.backend.on_forget.lock().unwrap() = Some(Box::new(move |backend, asked| {
+            if asked["dry_run"] == false {
+                let mut edges = backend.edges.lock().unwrap();
+                edges.insert(stray.clone(), "x.md".into());
+            }
+        }));
+    })
+    .await;
+    assert!(!holds_edge(&screen, &stray));
+    let notes = run["notes"].to_string();
+    assert!(notes.contains("did not count"), "{run}");
+}
+
+/// Starts an Ingest of these marks, and gives what `run` said of the read part every
+/// half second until the end, and the run at its end.
+async fn watch_the_read(screen: &Screen, wanted: &Value) -> (Vec<(u64, Value)>, Value) {
+    let plan = screen.plan(wanted).await;
+    let body = json!({"plan": plan["plan"], "confirmed": true, "remove_gone": false,
+                      "with_links": false});
+    screen.ok("ingest", body).await;
+    let mut seen = Vec::new();
+    for _ in 0..600 {
+        let run = screen.ok("run", json!({})).await["run"].clone();
+        if run["running"] == false {
+            return (seen, run);
+        }
+        if run["part"] == "read" {
+            seen.push((run["done"].as_u64().unwrap(), run["total"].clone()));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    panic!("the run does not end");
+}
+
+async fn four_to_read() -> (Screen, Value) {
+    let screen = screen(&[
+        "Docs/old.md",
+        "Docs/new/a.md",
+        "Docs/new/b.md",
+        "Docs/new/bad.md",
+        "Docs/new/c.md",
+    ])
+    .await;
+    let mut wanted = marks(&["Docs"], &["Docs"]);
+    wanted["not_embedded"] = json!(["Docs/new"]);
+    screen.take(&wanted).await;
+    screen.backend.fails.lock().unwrap().insert("bad.md".into());
+    screen.backend.slow.store(true, Relaxed);
+    (screen, marks(&["Docs"], &["Docs"]))
+}
+
+#[tokio::test]
+async fn the_read_says_how_many_files_are_done_while_the_job_runs() {
+    let (screen, wanted) = four_to_read().await;
+    let (seen, run) = watch_the_read(&screen, &wanted).await;
+    assert_eq!(run["error"], Value::Null, "{run}");
+    // The one that was read before is not counted, and the one that fails is.
+    assert!(seen.iter().all(|(_, total)| *total == json!(4)), "{seen:?}");
+    let done: Vec<u64> = seen.iter().map(|(done, _)| *done).collect();
+    assert!(done.is_sorted(), "{done:?}");
+    assert!(done.iter().all(|done| *done <= 4), "{done:?}");
+    let mut steps = done.clone();
+    steps.dedup();
+    assert!(steps.len() >= 3, "{done:?}");
+}
+
+#[tokio::test]
+async fn a_count_that_fails_does_not_fail_the_run() {
+    let (screen, wanted) = four_to_read().await;
+    screen.backend.chosen_fails.store(true, Relaxed);
+    let (seen, run) = watch_the_read(&screen, &wanted).await;
+    assert_eq!(run["error"], Value::Null, "{run}");
+    assert_eq!(run["summary"], "Read 3 files.", "{run}");
+    // The counts were asked for, and the last number stands.
+    assert!(screen.backend.failed_counts.load(Relaxed) >= 2);
+    // Nothing is known until the job ends and says what it read.
+    let done = |done: &u64| *done == 0 || *done == 3;
+    assert!(seen.iter().all(|(now, _)| done(now)), "{seen:?}");
 }

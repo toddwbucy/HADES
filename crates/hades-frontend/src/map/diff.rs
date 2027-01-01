@@ -581,8 +581,10 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
             }
             // A file goes only from a folder that has its mark: one that has become
             // the way to a mark keeps its name and none of its files.
-            let only_way_file = row.kind == RowKind::File && settings.place(&place) != Place::On;
+            let mut only_way_file =
+                row.kind == RowKind::File && settings.place(&place) != Place::On;
             place = join(&place, &row.name);
+            only_way_file |= row.kind == RowKind::File && settings.place(&place) == Place::Way;
             let is_in = |list: &[(u64, u64)]| {
                 stored_identity(row)
                     .is_some_and(|(dev, ino, btime)| walk.marked.holds(list, (dev, ino), btime))

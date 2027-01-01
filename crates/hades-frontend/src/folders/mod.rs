@@ -7,6 +7,7 @@
 
 pub mod marks;
 pub mod plan;
+mod progress;
 pub mod run;
 #[cfg(test)]
 mod tests;
@@ -93,7 +94,7 @@ impl Refused {
         )
     }
 
-    fn stopped() -> Self {
+    pub(super) fn stopped() -> Self {
         Self::new(
             StatusCode::CONFLICT,
             "PLAN_STOPPED",
@@ -610,7 +611,7 @@ impl<B: MapBackend> Folders<B> {
         let private = self.private(&settings)?;
         if !at.is_empty() {
             match self.locked(&settings, &keys, &private, at) {
-                Some("keys") if marks::way_into_claude(at) => {}
+                Some("keys") if keys.way_into_claude(at) => {}
                 Some(_) => return Err(Refused::place("the folder is locked")),
                 None => {}
             }
@@ -619,6 +620,9 @@ impl<B: MapBackend> Folders<B> {
             self.refresh().await?;
         }
         let looked = look_into(&self.home, &settings, self.git, at)?;
+        // The settings with the disks, which the place of a stored folder needs too.
+        let mut apart = settings.clone();
+        apart.apart = settings.separate_disks(&|rel| starts_a_disk(&self.home, rel));
         let (folders, waiting) = self.stored_places();
         let (choices, failed) = {
             let view = held(&self.view);
@@ -635,8 +639,7 @@ impl<B: MapBackend> Folders<B> {
             if lock.is_none() && (child.ignored || SKIP_DIRS.contains(&child.name.as_str())) {
                 lock = Some("skipped");
             }
-            let openable =
-                lock.is_none() || (lock == Some("keys") && marks::way_into_claude(&place));
+            let openable = lock.is_none() || (lock == Some("keys") && keys.way_into_claude(&place));
             let (mut has_folders, mut files) = (false, 0);
             if openable {
                 match look_into(&self.home, &settings, self.git, &place) {
@@ -648,7 +651,7 @@ impl<B: MapBackend> Folders<B> {
                 }
             }
             let stored = folders.get(&place).map(|key| {
-                if settings.place(&place) == Place::Way {
+                if apart.place(&place) == Place::Way {
                     return "way";
                 }
                 let above = marks::upwards(&place).filter_map(|at| folders.get(at));

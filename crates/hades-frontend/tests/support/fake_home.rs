@@ -171,7 +171,7 @@ impl Home {
 
     /// Every chosen file that waits and whose bytes are held is read, in a job: the
     /// reply names it, and `ingest_status` gives its report.
-    fn ingest(&mut self) -> Value {
+    fn ingest(&mut self, dry: bool) -> Value {
         let read: Vec<String> = self
             .held
             .iter()
@@ -179,6 +179,10 @@ impl Home {
             .filter(|key| self.rows[*key]["state"] != "current")
             .cloned()
             .collect();
+        if dry {
+            return json!({"dry_run": true, "counts": {"documents": read.len(),
+                          "code_files": 0, "cannot_read": 0, "complete": true}});
+        }
         if read.is_empty() {
             return json!({"job_id": null, "status": "nothing_to_read"});
         }
@@ -254,7 +258,7 @@ impl Home {
                 json!({"key": arguments["key"], "held": true, "received": arguments["size"],
                        "part_bytes": 8 << 20})
             }
-            "home_ingest" => self.ingest(),
+            "home_ingest" => self.ingest(arguments["dry_run"] == true),
             "ingest_status" => {
                 json!({"job_id": arguments["job_id"], "status": "completed",
                        "result": {"success": true, "data": self.report}})

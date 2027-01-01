@@ -11,13 +11,13 @@ smaller one counts.
 | One reply of the endpoint | 4 MiB. The endpoint's own limit is 2 MiB, which the page gets as HTTP 413 |
 | One JSON answer to the page | 16 MiB, enforced while it is written |
 | Accepted connections of the browser | 16. More are closed before anything is parsed |
-| Lifetime of one connection | 120 seconds, stalled writes included |
+| Lifetime of one connection | 120 seconds, stalled writes included. With the folder screen, 360 seconds for every connection |
 | A list | 200 rows, with the full number beside it |
 | A search | 10 hits, and a text of at most 2,048 bytes |
 | The neighbors of a node | 100 connections, counted as the endpoint sends them |
 | The text of a document or file | 1,000 passages |
 | Embedding vectors | never sent to the page |
-| After SIGINT or SIGTERM | answers under way get 3 seconds, then the process ends with code 0 |
+| After SIGINT or SIGTERM | answers under way get 3 seconds, then the process ends with code 0. While an Ingest runs it first waits for the run to end, which it does before its next request to the endpoint |
 
 The folder screen has its own bounds: a request body of 1 MiB, 2,000 marks in it, and
 300 seconds for one route. One Ingest runs at a time.

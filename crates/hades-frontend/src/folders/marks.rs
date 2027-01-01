@@ -75,16 +75,6 @@ pub fn chain(on: &[String], off: &[String], place: &str, apart: &HashSet<String>
     false
 }
 
-/// Whether the place is locked only on the way to a folder of `.claude` that may be
-/// marked, so that the tree can be opened there.
-pub fn way_into_claude(place: &str) -> bool {
-    let names: Vec<&str> = place.split('/').collect();
-    let at = names.iter().position(|name| *name == ".claude");
-    at.is_some_and(|at| {
-        !holds_keys(&names[..at].join("/")) && claude_place(&names[at + 1..]) == Place::Way
-    })
-}
-
 /// The key folders of this home, by name and by device and inode: a link or a bind
 /// mount shows one under another name.
 pub struct Keys {
@@ -113,6 +103,32 @@ impl Keys {
             let rest = &place[at.len()..];
             let mut known = self.folders.iter().filter(|(held, _)| *held == identity);
             known.any(|(_, name)| holds_keys(&format!("{name}{rest}")))
+        })
+    }
+
+    /// Whether the place is locked only on the way to a folder of `.claude` that may
+    /// be marked, so that the tree can be opened there. `.claude` is known by its
+    /// name, and by identity also under another one.
+    pub fn way_into_claude(&self, place: &str) -> bool {
+        upwards(place).any(|at| {
+            let (above, name) = at.rsplit_once('/').unwrap_or(("", at));
+            let named = name == ".claude";
+            let known = || {
+                let Ok(Some((identity, _))) = folder_if_there(&self.home, at) else {
+                    return false;
+                };
+                let claude =
+                    |(held, name): &(Identity, &str)| *held == identity && *name == ".claude";
+                self.folders.iter().any(claude)
+            };
+            if !(named || known()) || (!above.is_empty() && self.locks(above)) {
+                return false;
+            }
+            let below: Vec<&str> = place[at.len()..]
+                .split('/')
+                .filter(|name| !name.is_empty())
+                .collect();
+            claude_place(&below) == Place::Way
         })
     }
 }

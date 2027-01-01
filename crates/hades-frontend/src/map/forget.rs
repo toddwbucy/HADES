@@ -4,7 +4,7 @@
 //! does one that was moved to where the map does not look. Which files these are, the
 //! backend says. This program shows them, and removes only with `--yes`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,45 @@ fn or_empty<'de, D: serde::Deserializer<'de>>(value: D) -> Result<String, D::Err
     Ok(Option::deserialize(value)?.unwrap_or_default())
 }
 
+#[derive(Deserialize)]
+struct Page {
+    removed: u64,
+    kept_for_links: u64,
+    #[serde(default)]
+    names_left: bool,
+    next: Option<String>,
+    readings: Vec<Reading>,
+}
+
+async fn page<B: MapBackend>(
+    backend: &B,
+    asked: Asked,
+    cursor: Option<&str>,
+) -> anyhow::Result<Page> {
+    let reply = backend
+        .forget(request(asked, cursor))
+        .await
+        .context("home_forget")?;
+    // The parser's own error can repeat a name of the map.
+    serde_json::from_value(reply)
+        .ok()
+        .context("the answer of home_forget has another shape than this program reads")
+}
+
+impl Forgotten {
+    fn add(&mut self, page: Page, places: &HashMap<String, String>) {
+        self.removed += page.removed;
+        self.kept_for_links += page.kept_for_links;
+        self.names_left |= page.names_left;
+        // A page can hold nothing while more follow.
+        let readings = page.readings.into_iter().map(|reading| Reading {
+            place: places.get(&reading.file).cloned(),
+            ..reading
+        });
+        self.readings.extend(readings);
+    }
+}
+
 /// Lists what would go, or removes it, over every page.
 ///
 /// `forgotten` holds what was removed also when this ends with an error.
@@ -67,43 +106,90 @@ pub async fn forget<B: MapBackend>(
     asked: Asked,
     forgotten: &mut Forgotten,
 ) -> anyhow::Result<()> {
-    #[derive(Deserialize)]
-    struct Page {
-        removed: u64,
-        kept_for_links: u64,
-        #[serde(default)]
-        names_left: bool,
-        next: Option<String>,
-        readings: Vec<Reading>,
-    }
     forgotten.dry_run = !asked.yes;
     // Before anything is removed, because a gone row leaves the map with its reading.
     let places = places(&read_whole_map(backend).await?);
     let mut cursor: Option<String> = None;
     loop {
-        let reply = backend
-            .forget(request(asked, cursor.as_deref()))
-            .await
-            .context("home_forget")?;
-        // The parser's own error can repeat a name of the map.
-        let page: Page = serde_json::from_value(reply)
-            .ok()
-            .context("the answer of home_forget has another shape than this program reads")?;
-        forgotten.removed += page.removed;
-        forgotten.kept_for_links += page.kept_for_links;
-        forgotten.names_left |= page.names_left;
-        // A page can hold nothing while more follow.
-        forgotten
-            .readings
-            .extend(page.readings.into_iter().map(|reading| Reading {
-                place: places.get(&reading.file).cloned(),
-                ..reading
-            }));
-        if page.next.is_none() {
+        let page = page(backend, asked, cursor.as_deref()).await?;
+        let next = page.next.clone();
+        forgotten.add(page, &places);
+        if next.is_none() {
             return Ok(());
         }
-        anyhow::ensure!(page.next != cursor, "home_forget gave the same page twice");
-        cursor = page.next;
+        anyhow::ensure!(next != cursor, "home_forget gave the same page twice");
+        cursor = next;
+    }
+}
+
+/// What [`forget_only`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Only {
+    /// Nothing but what was confirmed went.
+    Done,
+    /// A page held another file, and was not written. Nothing after it was either.
+    Stopped,
+    /// Another file went with a page that was written, and nothing after it.
+    More,
+}
+
+/// Removes, page by page, and only the files of `confirmed`.
+///
+/// `home_forget` picks its files again at each call and takes no list and no bound.
+/// So each page is listed first, and written only when each file that the write
+/// would take is confirmed. What stays open is the time between the two calls for
+/// one page: a file that becomes loose then, and falls on that page, goes with it,
+/// and is only seen afterwards.
+///
+/// `forgotten` holds what was removed also when this ends with an error. No place
+/// is added, because the map is not read in between.
+pub async fn forget_only<B: MapBackend>(
+    backend: &B,
+    asked: Asked,
+    confirmed: &HashSet<&str>,
+    forgotten: &mut Forgotten,
+) -> anyhow::Result<Only> {
+    forgotten.dry_run = false;
+    let places = HashMap::new();
+    let dry = Asked {
+        yes: false,
+        ..asked
+    };
+    let mut cursor: Option<String> = None;
+    loop {
+        let listed = page(backend, dry, cursor.as_deref()).await?;
+        let linked = |reading: &Reading| reading.links.values().any(|links| *links > 0);
+        let mut takes = listed
+            .readings
+            .iter()
+            .filter(|reading| asked.with_links || !linked(reading))
+            .peekable();
+        let next = if takes.peek().is_none() {
+            // Nothing to take, so nothing is written, whatever has turned up since.
+            let next = listed.next.clone();
+            forgotten.kept_for_links += listed.kept_for_links;
+            next
+        } else {
+            if takes.any(|reading| !confirmed.contains(reading.file.as_str())) {
+                return Ok(Only::Stopped);
+            }
+            let written = page(backend, asked, cursor.as_deref()).await?;
+            let more = written
+                .readings
+                .iter()
+                .any(|reading| reading.done && !confirmed.contains(reading.file.as_str()));
+            let next = written.next.clone();
+            forgotten.add(written, &places);
+            if more {
+                return Ok(Only::More);
+            }
+            next
+        };
+        if next.is_none() {
+            return Ok(Only::Done);
+        }
+        anyhow::ensure!(next != cursor, "home_forget gave the same page twice");
+        cursor = next;
     }
 }
 

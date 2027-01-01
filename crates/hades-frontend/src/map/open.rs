@@ -118,7 +118,8 @@ fn may_leave(walk: &Walk, entry: usize, settings: &Settings, marked: &Marked) ->
         let seen = &walk.entries[index];
         rel = join(&rel, &seen.name);
         if !matches!(seen.kind, Kind::Folder { .. }) {
-            if settings.place(&rel) == Place::Off {
+            // Not one that is only the way to a mark either.
+            if settings.place(&rel) != Place::On {
                 return false;
             }
             break;
@@ -612,5 +613,25 @@ mod tests {
             not_mapped: vec![(meta.dev(), meta.ino())],
             ..Marked::default()
         }));
+    }
+
+    /// `not_mapped` leaves the file out, and a mark below it makes it only the way.
+    #[test]
+    fn a_file_that_became_the_way_is_withheld() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a/s.md", "text");
+        let with = |mapped: &[&str], not_mapped: &[&str]| {
+            let list = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect();
+            Settings {
+                mapped: Some(list(mapped)),
+                not_mapped: list(not_mapped),
+                ..Settings::default()
+            }
+        };
+        let walk = walk_for_tests(dir.path(), &with(&["a"], &[])).unwrap();
+        let now = || Ok(with(&["a", "a/s.md/child"], &["a/s.md"]));
+        let gate = Gate::new(dir.path(), &walk, &now).unwrap();
+        let file = gate.open(entry(&walk, "a/s.md")).unwrap();
+        assert_eq!(file.err(), Some(NotOpened::Withheld));
     }
 }

@@ -136,11 +136,13 @@ fn other_shape(tool: &str) -> String {
 /// for the whole run, so that no job takes up what the one before it has read.
 /// `tell` gets a line for the person when a job starts.
 ///
-/// `summary` holds what was done also when this ends with an error.
+/// `after_job` gets what is done in all when a job ends. `summary` holds what was done
+/// also when this ends with an error.
 pub async fn read<B: MapBackend>(
     backend: &B,
     again: Option<&str>,
     tell: &dyn Fn(&str),
+    after_job: &dyn Fn(&ReadSummary),
     summary: &mut ReadSummary,
 ) -> anyhow::Result<()> {
     let mut failed: HashMap<String, Failed> = HashMap::new();
@@ -187,6 +189,7 @@ pub async fn read<B: MapBackend>(
         summary.failed = failed.values().cloned().collect();
         summary.failed.sort_by(|a, b| a.key.cmp(&b.key));
         summary.failed_total = report.failed_total.max(failed.len() as u64);
+        after_job(summary);
 
         let halves = [&report.documents, &report.code];
         let any = halves.iter().any(|half| half.read + half.unchanged > 0);
@@ -342,7 +345,7 @@ mod tests {
 
     async fn rounds(backend: &InMemory, again: Option<&str>) -> (ReadSummary, anyhow::Result<()>) {
         let mut summary = ReadSummary::default();
-        let told = read(backend, again, &|_| {}, &mut summary).await;
+        let told = read(backend, again, &|_| {}, &|_| {}, &mut summary).await;
         (summary, told)
     }
 
@@ -356,7 +359,7 @@ mod tests {
         let mut sent = UploadSummary::after(map(backend, root).await);
         upload(backend, root, &walk, &now, &mut sent).await?;
         let mut summary = ReadSummary::default();
-        read(backend, None, &|_| {}, &mut summary).await?;
+        read(backend, None, &|_| {}, &|_| {}, &mut summary).await?;
         name_the_failed(backend, root, &walk, &now, &mut summary).await?;
         Ok(summary)
     }

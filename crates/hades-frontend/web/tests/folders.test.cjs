@@ -771,3 +771,61 @@ test('a mark on a folder that is gone is shown and can be taken off', async () =
   assert.match(page.text('todo'), /save your marks/);
   assert.equal(page.$('ingest').disabled, false);
 });
+
+test('a run that cannot be looked up is asked for again', async () => {
+  const answers = [{status:503, body:{code:'MCP_BUSY', error:'busy'}}, {run:run({part:'read'})}];
+  const page = await load({
+    plan:() => plan({map:{add:1, take_off:0}}),
+    ingest:() => ({status:409, body:{code:'RUNNING', error:'one is running'}}),
+    run:() => answers.shift() || {run:run({part:'read'})},
+  });
+  await page.tick('Map Documents'); await page.wait(400);
+  await page.press('ingest');
+  assert.match(page.text('notice'), /busy.*again/is);
+  assert.equal(page.box('Map Documents').disabled, true);
+  await page.wait(1000);
+  assert.match(page.text('run'), /Reading files/);
+  assert.match(page.text('notice'), /Another Ingest/);
+});
+
+test('the marks stay locked until the saved ones have come after a run', async () => {
+  for (const fails of [false, true]) {
+    let answer, asked = 0;
+    const page = await load({
+      marks:() => asked++ ? new Promise(resolve => answer = resolve)
+        : {marks:marks(), other_disks:[], missing:[], by_type:[], first:false, run:run()},
+      run:() => ({run:run({running:false, part:'done'})}),
+    });
+    await page.wait(1000);
+    assert.equal(page.box('Map Documents').disabled, true);
+    answer(fails ? {status:500, body:{error:'no marks'}}
+      : {marks:marks(), other_disks:[], missing:[], by_type:[], first:false, run:null});
+    await page.settle();
+    assert.equal(page.box('Map Documents').disabled, false, `fails: ${fails}`);
+  }
+});
+
+test('while Ingest runs the rows say so, and the lines about waiting are gone', async () => {
+  let saved = marks(), stored = null, first = true;
+  const page = await load({
+    marks:() => ({marks:saved, other_disks:[], missing:[], by_type:[], first, run:null}),
+    list:({at}) => ({at, files:0, left_out:0, rows:at ? [] : [row('Documents', {stored, waiting:stored ? 0 : 3})]}),
+    plan:() => plan({map:{add:1, take_off:0}}),
+    ingest:() => { saved = marks({mapped:['Documents'], embedded:['Documents']}); first = false; return {run:run()}; },
+    run:() => { stored = 'embedded'; return {run:run({running:false, part:'done'})}; },
+  });
+  const shown = id => !page.$(id).hidden;
+  assert.equal(shown('calm'), true);
+  assert.equal(shown('first'), true);
+  await page.tick('Map Documents'); await page.tick('Embed Documents'); await page.wait(400);
+  await page.press('ingest');
+  assert.match(page.rowOf('Documents').textContent, /in this Ingest/);
+  assert.doesNotMatch(page.rowOf('Documents').textContent, /waits/);
+  assert.equal(shown('calm'), false);
+  assert.equal(shown('first'), false);
+  await page.wait(1000);
+  assert.match(page.rowOf('Documents').textContent, /in the graph/);
+  assert.doesNotMatch(page.rowOf('Documents').textContent, /in this Ingest|waits/);
+  assert.equal(shown('calm'), true);
+  assert.equal(shown('first'), false);
+});

@@ -68,7 +68,7 @@ pub(crate) async fn choose<B: MapBackend>(
             let private = is_private(settings, names);
             // A folder that is only the way holds nothing that could be read, and a
             // choice on the home folder would cover every mark.
-            let unmarked = settings.place(&names.join("/")) != Place::On;
+            let mut unmarked = settings.place(&names.join("/")) != Place::On;
             // Known by identity, so also under another name.
             let mut at = ROOT_KEY;
             let way = names.iter().map_while(|name| {
@@ -80,7 +80,16 @@ pub(crate) async fn choose<B: MapBackend>(
                 let identity = row.dev.parse().ok().zip(row.ino.parse().ok());
                 Some((row.kind, name.as_str(), identity))
             });
-            let folders = way.filter(|(kind, ..)| *kind == RowKind::Folder);
+            let way: Vec<_> = way.collect();
+            // A file is read only from a folder that has its mark, also when
+            // `mapped` names the file itself.
+            let last = way.get(names.len().wrapping_sub(1));
+            if last.is_some_and(|(kind, ..)| *kind == RowKind::File) {
+                unmarked |= settings.place(&names[..names.len() - 1].join("/")) != Place::On;
+            }
+            let folders = way
+                .into_iter()
+                .filter(|(kind, ..)| *kind == RowKind::Folder);
             let held = settings.key_place(folders.map(|(_, name, known)| (name, known)));
             anyhow::ensure!(
                 asked.remove || held != Place::Off,
@@ -389,5 +398,20 @@ mod tests {
         choose(&backend, &settings, &paths, &Choosing::default())
             .await
             .unwrap();
+    }
+
+    /// An entry of `mapped` that names a file gives nothing that could be read.
+    #[tokio::test]
+    async fn a_file_that_mapped_names_in_a_folder_without_a_mark_cannot_be_chosen() {
+        let (_dir, backend) = mapped().await;
+        let settings = Settings {
+            mapped: Some(vec!["Papers/deep".into(), "Papers/a.pdf".into()]),
+            ..Settings::default()
+        };
+        let paths = [names("Papers/a.pdf")];
+        let error = choose(&backend, &settings, &paths, &Choosing::default()).await;
+        let error = format!("{:#}", error.unwrap_err());
+        assert!(error.contains("path 1 has no mark"), "{error}");
+        assert!(backend.chooses.borrow().is_empty());
     }
 }
