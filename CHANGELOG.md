@@ -59,8 +59,13 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   out at the next run. What the settings held back once stays held back when they
   change, until `--again` names the conversation. `--recheck` follows a restore of
   the database.
+- A conversation that you forget leaves one row in the database that holds only its id
+  (g16). HADES refuses it until `conversations --again` asks for it, also when the record
+  on your computer is lost. What the settings take out leaves no row. A database needs
+  the schema file applied once more, and `--recheck` then writes the rows of
+  conversations that were forgotten before.
 - `conversation_put` and `conversation_forget`, two MCP tools and daemon commands (g16).
-  Both need the user's own login. `config/schemas/home.yaml` has five more collections for
+  Both need the user's own login. `config/schemas/home.yaml` has six more collections for
   them, and a database that holds an older version needs
   `hades schema apply config/schemas/home.yaml --force` once.
 - `hades schema apply --force` adds the edge definitions that a named graph which exists

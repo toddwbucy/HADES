@@ -1,14 +1,15 @@
 //! Storing one part of a conversation (g16).
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::model::{PartBody, PutParams, check, hex, invalid};
 use super::{
-    CONVERSATIONS, KIND, PART_FILES, PART_PULLS, PARTS, PULLS, SOURCE, busy_is_conflict,
-    database_error, document_key,
+    CONVERSATIONS, FORGOTTEN, KIND, PART_FILES, PART_PULLS, PARTS, PULLS, SOURCE, busy_is_conflict,
+    database_error, document_key, has_no_collection, is_marked, marked,
 };
 use crate::chunking::TokenChunking;
 use crate::config::HadesConfig;
@@ -24,7 +25,8 @@ use crate::pipeline::{Beside, Pipeline, PipelineConfig, PipelineError};
 /// Store one part with its chunks, vectors and links, in place of what it held before.
 ///
 /// A part whose hash is held is not stored again, and without a body the call only says
-/// whether it is. The embedding is made before the transaction, so a call that fails
+/// whether it is. Both are refused for a conversation that is marked as forgotten, so
+/// that whoever asks takes nothing of it for stored. The embedding is made before the transaction, so a call that fails
 /// leaves the part as it was.
 pub async fn put(
     pool: &ArangoPool,
@@ -43,6 +45,11 @@ async fn put_part(
 ) -> Result<Value, HandlerError> {
     check(&params)?;
     let key = document_key(&params.conversation, &params.part);
+    // `None` in a database from before the marks, which holds none.
+    let has_marks = match marked(pool, &params.conversation).await? {
+        Some(true) => return Err(HandlerError::ConversationForgotten),
+        other => other.is_some(),
+    };
     let held = format!(
         "FOR d IN {DOCUMENTS} FILTER d._key == @key AND d.sha256 == @sha256 LIMIT 1 RETURN true"
     );
@@ -64,24 +71,61 @@ async fn put_part(
     let text = body.text.clone();
     let conversation = params.conversation;
     let document = key.clone();
+    // Looked for again under the locks, because a forget can have come in between.
+    let refused = std::sync::Arc::new(AtomicBool::new(false));
+    let refuse = refused.clone();
+    let outside = pool.clone();
+    let mut written = vec![CONVERSATIONS, PULLS, PARTS, PART_FILES, PART_PULLS];
+    // Also written, so that its lock keeps a forget out until this part is committed.
+    written.extend(has_marks.then_some(FORGOTTEN));
     let beside = Beside {
         fields: row,
-        written: vec![CONVERSATIONS, PULLS, PARTS, PART_FILES, PART_PULLS],
+        written,
         read: vec![FILES],
         work: Some(Box::new(move |db| {
             Box::pin(async move {
+                if is_marked_by_now(&db, &outside, has_marks, &conversation).await? {
+                    refuse.store(true, Ordering::Relaxed);
+                    // Any error ends the transaction, and nothing of the part stays.
+                    return Err(ArangoError::Request("the conversation is forgotten".into()));
+                }
                 let count = links(&db, &conversation, &document, &body).await?;
                 *made.lock().expect("no holder of this lock panics") = count;
                 Ok(())
             })
         })),
     };
-    let chunks = store(pool, config, &key, &text, beside).await?;
+    let chunks = match store(pool, config, &key, &text, beside).await {
+        Err(_) if refused.load(Ordering::Relaxed) => {
+            return Err(HandlerError::ConversationForgotten);
+        }
+        other => other?,
+    };
     let links = *mapped.lock().expect("no holder of this lock panics");
     Ok(json!({
         "held": false, "stored": true, "chunks": chunks, "links": links,
         "not_on_map": asked - links,
     }))
+}
+
+/// Whether the conversation is marked when its part is written. Without a collection of
+/// marks at the start of the call, the transaction `db` did not name it and cannot read
+/// it. A schema file can have made it since. Then the look goes `outside`: a forget
+/// writes the collections that this transaction holds, so its mark is committed by now,
+/// or comes after this part and takes the part with it.
+async fn is_marked_by_now(
+    db: &ArangoPool,
+    outside: &ArangoPool,
+    has_marks: bool,
+    conversation: &str,
+) -> Result<bool, ArangoError> {
+    if has_marks {
+        return is_marked(db, conversation).await;
+    }
+    match is_marked(outside, conversation).await {
+        Err(error) if has_no_collection(&error) => Ok(false),
+        other => other,
+    }
 }
 
 /// What a search can filter by and what a hit shows.
@@ -320,7 +364,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_held_part_asks_once_and_embeds_nothing() {
-        let mut mock = Mock::new(vec![answer(json!([true]))]).await;
+        let mut mock = Mock::new(vec![answer(json!([false])), answer(json!([true]))]).await;
         // There is no embedder at this place, so a call to one would fail.
         let mut config = HadesConfig::default();
         config.embedding.service.socket = "/nowhere/embed.sock".into();
@@ -330,12 +374,63 @@ mod tests {
             (&json!(true), &json!(false))
         );
         mock.event("POST cursor").await;
+        mock.event("POST cursor").await;
         assert!(mock.events.try_recv().is_err());
+    }
+
+    /// The question too, so that the front end claims no message for it.
+    #[tokio::test]
+    async fn a_marked_conversation_is_refused_and_asked_nothing_more() {
+        for body in [true, false] {
+            let mut mock = Mock::new(vec![answer(json!([true]))]).await;
+            let mut params = call();
+            params.body = params.body.filter(|_| body);
+            let error = put(&mock.pool, &HadesConfig::default(), params).await;
+            let error = error.unwrap_err();
+            let code = crate::service::handler_error_code(&error);
+            assert_eq!(code, "CONVERSATION_FORGOTTEN", "{error}");
+            mock.event("POST cursor").await;
+            assert!(mock.events.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_without_the_collection_of_marks_answers_as_before() {
+        let missing = Reply {
+            status: 404,
+            body: json!({"error": true, "code": 404, "errorNum": 1203,
+                "errorMessage": "collection or view not found"}),
+            gate: None,
+        };
+        let mock = Mock::new(vec![missing, answer(json!([true]))]).await;
+        let reply = put(&mock.pool, &HadesConfig::default(), call()).await;
+        assert_eq!(reply.unwrap()["held"], true);
+    }
+
+    /// The collection of marks, and a mark in it, can be made while the part is embedded.
+    #[tokio::test]
+    async fn a_mark_that_came_during_the_call_is_seen() {
+        let missing = || Reply {
+            status: 404,
+            body: json!({"error": true, "code": 404, "errorNum": 1203,
+                "errorMessage": "collection or view not found"}),
+            gate: None,
+        };
+        for (reply, expected) in [
+            (missing(), false),
+            (answer(json!([false])), false),
+            (answer(json!([true])), true),
+        ] {
+            let inside = Mock::new(vec![]).await;
+            let outside = Mock::new(vec![reply]).await;
+            let found = is_marked_by_now(&inside.pool, &outside.pool, false, "c").await;
+            assert_eq!(found.unwrap(), expected);
+        }
     }
 
     #[tokio::test]
     async fn an_embedder_that_is_away_is_told_without_the_text() {
-        let mock = Mock::new(vec![answer(json!([]))]).await;
+        let mock = Mock::new(vec![answer(json!([false])), answer(json!([]))]).await;
         let mut config = HadesConfig::default();
         config.embedding.service.socket = "/nowhere/embed.sock".into();
         let error = put(&mock.pool, &config, call()).await.unwrap_err();

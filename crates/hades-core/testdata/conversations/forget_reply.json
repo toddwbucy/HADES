@@ -8,5 +8,6 @@
   "links": {
     "kg_demo_edges": 1
   },
-  "removed": true
+  "removed": true,
+  "forgotten": false
 }

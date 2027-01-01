@@ -342,6 +342,106 @@ async fn a_failed_embedding_leaves_the_old_part() {
     .await;
 }
 
+/// What a database holds of the marks.
+async fn marks(talk: &Talk) -> Vec<Value> {
+    talk.rows("FOR d IN conversation_forgotten RETURN d", json!({}))
+        .await
+}
+
+#[tokio::test]
+async fn a_forget_of_the_person_keeps_one_row_with_the_id() {
+    with_talk("talk_mark", |talk| async move {
+        let sent = body(
+            "A secret word: zircon.",
+            json!([link(10)]),
+            json!([pull(7)]),
+        );
+        talk.put(ONE, "t0001", &sent).await;
+        talk.put(TWO, "t0001", &sent).await;
+        let keep = json!({"conversation": ONE, "mark": "keep", "dry_run": true});
+        assert_eq!(talk.forget(keep).await["forgotten"], false);
+        assert!(marks(&talk).await.is_empty());
+
+        let keep = json!({"conversation": ONE, "mark": "keep"});
+        let reply = talk.forget(keep.clone()).await;
+        assert_eq!(
+            (&reply["removed"], &reply["forgotten"]),
+            (&json!(true), &json!(true))
+        );
+        let held = marks(&talk).await;
+        assert_eq!(held.len(), 1);
+        let fields: Vec<&String> = held[0].as_object().unwrap().keys().collect();
+        assert_eq!(fields, ["_id", "_key", "_rev"]);
+        assert_eq!(held[0]["_key"], ONE);
+        // Nothing but the mark names it.
+        assert_eq!(
+            talk.holding(ONE).await,
+            BTreeSet::from([format!("conversation_forgotten/{ONE}")])
+        );
+
+        // The question and the body are refused, and nothing is written.
+        let before = talk.everything().await;
+        let mut question = call(ONE, "t0001", &sent);
+        question.body = None;
+        for params in [call(ONE, "t0001", &sent), question] {
+            let error = conversations::put(&talk.pool, &talk.config, params)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                hades_core::service::handler_error_code(&error),
+                "CONVERSATION_FORGOTTEN"
+            );
+        }
+        assert_eq!(talk.everything().await, before);
+        // A second time, and for one that was never stored.
+        assert_eq!(talk.forget(keep).await["forgotten"], true);
+
+        let look = json!({"conversation": ONE, "dry_run": true});
+        assert_eq!(talk.forget(look).await["forgotten"], true);
+        let lift = json!({"conversation": ONE, "mark": "lift"});
+        assert_eq!(talk.forget(lift).await["forgotten"], false);
+        assert!(marks(&talk).await.is_empty());
+        assert_eq!(talk.put(ONE, "t0001", &sent).await["stored"], true);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_removal_that_asks_for_no_mark_leaves_no_trace() {
+    with_talk("talk_no_mark", |talk| async move {
+        let sent = body("One text.", json!([]), json!([]));
+        talk.put(ONE, "t0001", &sent).await;
+        talk.put(ONE, "t0002", &sent).await;
+        talk.forget(json!({"conversation": ONE, "parts": ["t0001"]}))
+            .await;
+        talk.forget(json!({"conversation": ONE})).await;
+        assert!(talk.holding(ONE).await.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_database_without_the_collection_of_marks_works_as_before() {
+    with_talk("talk_old_schema", |talk| async move {
+        crud::drop_collection(&talk.pool, "conversation_forgotten", false)
+            .await
+            .unwrap();
+        let sent = body("One text.", json!([]), json!([]));
+        assert_eq!(talk.put(ONE, "t0001", &sent).await["stored"], true);
+        let reply = talk
+            .forget(json!({"conversation": ONE, "mark": "keep"}))
+            .await;
+        assert_eq!(
+            (&reply["removed"], &reply["forgotten"]),
+            (&json!(true), &json!(false))
+        );
+        assert!(talk.holding(ONE).await.is_empty());
+        let lift = json!({"conversation": ONE, "mark": "lift"});
+        assert_eq!(talk.forget(lift).await["forgotten"], false);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn forget_leaves_no_row() {
     with_talk("talk_forget", |talk| async move {
@@ -354,7 +454,7 @@ async fn forget_leaves_no_row() {
         assert_eq!(
             reply,
             json!({"conversation": ONE, "parts": 3, "keys": ["h0001", "t0001", "t0002"],
-                "links": {}, "removed": true})
+                "links": {}, "removed": true, "forgotten": false})
         );
         assert_eq!(talk.holding(ONE).await, BTreeSet::new());
         assert_eq!(talk.everything().await, clean);

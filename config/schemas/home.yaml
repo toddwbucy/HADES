@@ -14,8 +14,8 @@
 #   the mapper   home_folders, home_files, home_contains_edges
 #   the user     home_choices
 #   ingest       home_reading_edges, and the code and document collections
-#   the reader   conversations, pull_requests and the three conversation edges, and
-#                its parts in the document collections (g16)
+#   the reader   conversations, pull_requests and the three conversation edges, its
+#                parts in the document collections, and conversation_forgotten (g16)
 #
 # The code layer is a copy of `codebase.yaml`, because a schema file has no
 # include. A test in `schema_apply.rs` fails when the two copies differ.
@@ -88,6 +88,10 @@ collections:
   - name: pull_requests
     type: document
     lookup_fields: [repository, number]
+  # One row for each conversation that the person forgot, with its key and nothing
+  # else. The reader is refused it until the person asks for it again.
+  - name: conversation_forgotten
+    type: document
   - name: conversation_part_edges
     type: edge
   - name: conversation_file_edges

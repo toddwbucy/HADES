@@ -273,6 +273,7 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `PROXY_REFUSED`        | The ArangoDB proxy refused the request (403 with `X-Arango-Proxy: refused`). Never retry it.                           |
 | `READ_ONLY`            | Write attempted on read-only database                                                                                  |
 | `CONFLICT`             | The request would destroy state it was not told to replace, e.g. `db.schema.init` on a populated `hades_schema` (#193), or it does not fit the state of a workspace, e.g. a stale revision (g8), or a `home.apply` batch names a revision the map is not at, or got no turn while two others were applied, or the map kept changing while `home.list` read its pages or `home.put` read the folders above a file, or two walks for `home.list` with `below` were already running, or a `conversation.put` or `conversation.forget` met a lock or a write of another call |
+| `CONVERSATION_FORGOTTEN` | `conversation.put` of a conversation that the person forgot, a question too. `conversation.forget` with `mark: lift` ends it. |
 | `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
 | `UPLOAD_REFUSED`       | `home.put` did not take a part of a file. The message starts with the reason and `: `. The reasons are listed under `home.put`. |
 | `READ_REFUSED`         | `home.ingest` started no read, or `home.forget` removed nothing. The message starts with the reason and `: `: `off`, `model_bound`, `busy` or `unavailable`. |
@@ -1796,6 +1797,18 @@ Remove a conversation, or some of its parts. This is final.
 | `conversation` | `string`   | required | The key of the conversation |
 | `parts`        | `string[]` | null    | 1 to 1,000 names of parts. Without it, the whole conversation |
 | `dry_run`      | `bool`     | false   | Say what would go, and remove nothing |
+| `mark`         | `string`   | null    | `keep` or `lift`, only without `parts`. See below |
+
+A mark is a row of `conversation_forgotten` that holds the key of a conversation and
+nothing else. `conversation.put` refuses a marked conversation with
+`CONVERSATION_FORGOTTEN`.
+
+- `keep` is the person's forget. The transaction that removes the last part writes the
+  mark, also when no part was stored.
+- `lift` removes the mark and no part. The person's client sends it for
+  `conversations --again`.
+- Without `mark` the marks stay as they are. A removal that the settings ask for is sent
+  so, and leaves no id behind.
 
 ```json
 {
@@ -1808,9 +1821,15 @@ Remove a conversation, or some of its parts. This is final.
   "links": {
     "kg_demo_edges": 1
   },
-  "removed": false
+  "removed": false,
+  "forgotten": false
 }
 ```
+
+`forgotten` says whether the conversation is marked after the call, also for one that
+names parts. A dry run says what is there now. A database from before the marks has no collection for them: it
+removes as before, `mark` changes nothing and `forgotten` is false, until the schema file
+is applied. A backend from before the marks refuses a call with `mark`.
 
 `parts` counts what was found and `keys` names it. A part that is not stored is no error.
 `links` counts by collection the links that somebody made to those parts. These links stay

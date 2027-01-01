@@ -41,6 +41,38 @@ const MAX_FAILED_TALKS: u32 = 5;
 /// The most parts that one call names.
 const NAMED_PARTS: usize = 1_000;
 
+/// The code of a `conversation_put` for a conversation that the database marks as forgotten.
+const FORGOTTEN: &str = "CONVERSATION_FORGOTTEN";
+
+/// The code of a call that an older backend cannot read.
+const OLD_BACKEND: &str = "BACKEND_OLD";
+
+/// A backend from before the marks refuses the field `mark`, as a fault of the protocol.
+/// That would end the run before the removals that the settings ask for. So it is one
+/// failed call, which says what to do.
+fn older_backend(error: ToolError) -> ToolError {
+    if error.code != crate::mcp_client::RPC_ERROR || !error.message.contains("unknown field `mark`")
+    {
+        return error;
+    }
+    ToolError {
+        code: OLD_BACKEND.into(),
+        message: "the backend is older than this program and keeps no mark of a forgotten \
+                  conversation. Update the backend and run this again"
+            .into(),
+    }
+}
+
+/// What the person is told when a forgotten conversation left no mark.
+pub(crate) const NO_MARK: &str = "The database keeps no mark of it, because it has no collection \
+    for that. Apply config/schemas/home.yaml on the backend host, and then run \
+    `conversations --recheck`.";
+
+/// Whether a call was refused because the conversation is marked as forgotten.
+fn is_refused(why: &Ended) -> bool {
+    matches!(why, Ended::Failed(error) if error.code == FORGOTTEN)
+}
+
 /// The calls that a run makes.
 pub(crate) trait TalkBackend {
     /// The arguments of one `conversation_put`.
@@ -57,7 +89,9 @@ impl TalkBackend for McpClient {
     }
 
     async fn forget(&self, arguments: Value) -> Result<Value, ToolError> {
-        self.call("conversation_forget", arguments).await
+        self.call("conversation_forget", arguments)
+            .await
+            .map_err(older_backend)
     }
 
     async fn map(&self) -> anyhow::Result<Stored> {
@@ -476,7 +510,7 @@ impl<B: TalkBackend> Run<'_, B> {
         let found = read_sessions(self.place.sessions)?;
         self.told_of(&found);
         if let Some(key) = &asked.again {
-            self.release(key, &found, &clean)?;
+            self.release(key, &found, &clean, asked.dry_run).await?;
         }
         let mut built = sort_out(&found.sessions, self.state, &clean);
         self.told_of_kept(&found, &built, &clean);
@@ -484,21 +518,49 @@ impl<B: TalkBackend> Run<'_, B> {
         // What must go and is known already waits for no question. A run that is killed or
         // ends goes on with these marks.
         let mut failed = BTreeSet::new();
-        self.save_and_take_out(&mut failed).await?;
+        let private = private_ones(self.state, &built, &clean);
+        self.save_and_take_out(&mut failed, &private).await?;
         let map = async || self.backend.map().await.map_err(without_context);
         let (files, no_map) = match patiently(map).await {
             Ok(stored) => (MapFiles::new(self.place.root, stored), None),
             Err(Ended::Failed(error) | Ended::Run(error)) => (MapFiles::default(), Some(error)),
         };
         let asked_for = match no_map {
-            None => self.look(&built, &clean, &files).await,
+            None => match self.look(&built, asked.again.as_deref()).await {
+                Ok((mut stored, marked)) => {
+                    let mut learned = Ok(());
+                    // Before the first question about a part, which claims messages.
+                    if !marked.is_empty() {
+                        learned = self
+                            .learn(&marked, &stored, &found, &built, &clean, &files)
+                            .await;
+                        stored.retain(|key, _| !marked.contains(key));
+                        let before = std::mem::take(&mut built.repeating);
+                        built = sort_out(&found.sessions, self.state, &clean);
+                        self.mark_kept(&built);
+                        self.count_kept(&found, &built);
+                        for id in built.repeating.iter().filter(|id| !before.contains(id)) {
+                            self.tell_of_repeating(id);
+                        }
+                    }
+                    match learned {
+                        Ok(()) => {
+                            let first = self.first_ones(&built, &stored, &clean, &files).await;
+                            first.map(|first| (stored, first))
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            },
             Some(_) => Ok(Default::default()),
         };
         let (stored, first) = match asked_for {
             Ok(found) => found,
             Err(error) => {
                 self.mark_folders(&clean);
-                self.save_and_take_out(&mut failed).await?;
+                let private = private_ones(self.state, &built, &clean);
+                self.save_and_take_out(&mut failed, &private).await?;
                 return Err(error);
             }
         };
@@ -515,7 +577,8 @@ impl<B: TalkBackend> Run<'_, B> {
         self.mark_parts(&built);
         let unknown = stored.values().filter(|names| !names.is_empty()).count();
         let swept = self.sweep(&built, stored).await;
-        self.save_and_take_out(&mut failed).await?;
+        let private = private_ones(self.state, &built, &clean);
+        self.save_and_take_out(&mut failed, &private).await?;
         swept?;
         // What needs no map is done by now.
         if let Some(error) = no_map {
@@ -533,40 +596,162 @@ impl<B: TalkBackend> Run<'_, B> {
         self.send(&built, &files).await
     }
 
-    /// The person asks by its name for what was held back of a conversation.
-    fn release(&mut self, key: &str, found: &Found, clean: &Cleaner) -> anyhow::Result<()> {
-        let known = self.state.conversations.get_mut(key);
-        let is_held = |known: &&mut Known| {
+    /// The person asks by its name for what was held back of a conversation. A mark in
+    /// the database is lifted first, also one that this computer knows nothing of.
+    async fn release(
+        &mut self,
+        key: &str,
+        found: &Found,
+        clean: &Cleaner,
+        dry_run: bool,
+    ) -> anyhow::Result<()> {
+        let reply = self.held(key).await.map_err(as_error)?;
+        let marked = reply["forgotten"] == true;
+        let known = self.state.conversations.get(key);
+        let is_held = known.is_some_and(|known| {
             matches!(known.mark, Mark::Withheld | Mark::Forgotten) || !known.cuts.is_empty()
-        };
-        let known = known.filter(is_held);
-        let known = known.context("nothing of this conversation was held back or taken out")?;
+        });
+        anyhow::ensure!(
+            is_held || marked,
+            "nothing of this conversation was held back or taken out"
+        );
         let is_it = |session: &&Session| conversation_key(&session.id) == key;
         let session = found.sessions.iter().find(is_it);
         let session =
             session.context("the session file of this conversation is gone or cannot be read")?;
         anyhow::ensure!(
-            !is_kept_back(&session.cwds, clean) && !is_kept_back(&known.cwd, clean),
+            !is_kept_back(&session.cwds, clean)
+                && !known.is_some_and(|known| is_kept_back(&known.cwd, clean)),
             "the settings of now keep this conversation on this computer"
         );
+        if marked && !dry_run {
+            let call = json!({"conversation": key, "mark": "lift", "dry_run": false});
+            let lift = async || self.backend.forget(call.clone()).await;
+            patiently(lift).await.map_err(as_error)?;
+        }
+        let known = self.state.known(key);
+        // The database holds nothing of one that it marks.
+        if marked {
+            known.is_away();
+        }
         let is_away = matches!(known.mark, Mark::Withheld | Mark::Forgotten);
         if is_away && !known.away {
             // No answer says whether the removal went through.
             known.doubt();
         }
+        known.session.clone_from(&session.id);
         known.mark = Mark::Again;
         known.away = false;
         known.cuts.clear();
+        self.save()
+    }
+
+    /// Note that the database marks this conversation as forgotten.
+    fn keep_out(&mut self, key: &str, session: Option<&Session>) {
+        let known = self.state.known(key);
+        known.mark = Mark::Forgotten;
+        known.is_away();
+        if let Some(session) = session {
+            known.session.clone_from(&session.id);
+            known.cwd.extend(session.cwds.iter().cloned());
+            known.last = last_of(session);
+        }
+        let name = known.named(key).to_owned();
+        (self.tell)(&format!(
+            "Kept out: {name}: the database says that it was forgotten. \
+             `conversations --again {name}` asks for it again"
+        ));
+    }
+
+    /// The same, where a call about one of its parts was refused.
+    fn refused(&mut self, session: &Session) {
+        let key = conversation_key(&session.id);
+        self.keep_out(&key, Some(session));
+        claim(self.state, &[(key, session)]);
+        self.summary.forgotten += 1;
+    }
+
+    /// Take over the marks that the database told of, and note whose the messages are
+    /// that a marked conversation shares with others, as [`forget`] does: a stored one
+    /// that does not go on from it keeps them. Here the database has to show that it
+    /// holds them, because a branch that was sent after the forget left them out.
+    async fn learn(
+        &mut self,
+        marked: &BTreeSet<String>,
+        stored: &BTreeMap<String, Vec<String>>,
+        found: &Found,
+        built: &Built<'_>,
+        clean: &Cleaner,
+        files: &MapFiles,
+    ) -> anyhow::Result<()> {
+        let mut taken: Vec<(String, &Session)> = Vec::new();
+        for key in marked {
+            let is_it = |session: &&Session| conversation_key(&session.id) == *key;
+            let session = found.sessions.iter().find(is_it);
+            self.keep_out(key, session);
+            taken.extend(session.map(|session| (key.clone(), session)));
+            // Parts beside a mark, which a restore by hand can leave, are removed.
+            if stored.get(key).is_some_and(|names| !names.is_empty()) {
+                self.state.known(key).away = false;
+            }
+        }
+        let uuids = taken.iter().flat_map(|(_, session)| &session.messages);
+        let uuids: HashSet<&String> = uuids.map(|message| &message.uuid).collect();
+        for (key, session) in &built.open {
+            let is_stored = stored.get(key).is_some_and(|names| !names.is_empty());
+            if marked.contains(key) || !is_stored || !shares(session, &uuids) {
+                continue;
+            }
+            let known = self.state.conversations.get(key);
+            let goes_on = taken.iter().any(|(_, marked)| {
+                let last = last_of(marked);
+                goes_on_from(session, known, |uuid| *uuid == last)
+            });
+            if goes_on {
+                continue;
+            }
+            // Part by part: one that is not stored shows nothing of its messages.
+            for part in &files.parts_of(session, &|_| false, clean, known) {
+                if !part.uuids.iter().any(|uuid| uuids.contains(uuid)) {
+                    continue;
+                }
+                match self.is_stored(part).await {
+                    Ok(true) => claim_messages(self.state, &[(key.clone(), part.uuids.clone())]),
+                    Ok(false) => {}
+                    Err(why) if is_refused(&why) => {
+                        self.refused(session);
+                        break;
+                    }
+                    Err(why) => {
+                        self.failed(why, &session.id)?;
+                        break;
+                    }
+                }
+            }
+        }
+        claim(self.state, &taken);
         Ok(())
     }
 
-    fn told_of_kept(&mut self, found: &Found, built: &Built, clean: &Cleaner) {
+    /// How many of the sessions that are here stay here.
+    fn count_kept(&mut self, found: &Found, built: &Built) {
         let here = |keys: &BTreeSet<String>| {
             let here = |session: &&Session| keys.contains(&conversation_key(&session.id));
             found.sessions.iter().filter(here).count() as u64
         };
         self.summary.withheld = here(&built.withheld);
         self.summary.forgotten = here(&built.forgotten);
+    }
+
+    fn tell_of_repeating(&self, id: &str) {
+        (self.tell)(&format!(
+            "Kept out: {id}: it goes on from a conversation that was taken out. \
+             `conversations --again {id}` sends the rest of it"
+        ));
+    }
+
+    fn told_of_kept(&mut self, found: &Found, built: &Built, clean: &Cleaner) {
+        self.count_kept(found, built);
         self.summary.refused += built.shorter.len() as u64;
         for id in &built.shorter {
             (self.tell)(&format!(
@@ -575,10 +760,7 @@ impl<B: TalkBackend> Run<'_, B> {
             ));
         }
         for id in &built.repeating {
-            (self.tell)(&format!(
-                "Kept out: {id}: it goes on from a conversation that was taken out. \
-                 `conversations --again {id}` sends the rest of it"
-            ));
+            self.tell_of_repeating(id);
         }
         let still = built.back.iter().filter(|(key, session)| {
             let known = self.state.conversations.get(key);
@@ -700,9 +882,8 @@ impl<B: TalkBackend> Run<'_, B> {
     async fn look(
         &mut self,
         built: &Built<'_>,
-        clean: &Cleaner,
-        files: &MapFiles,
-    ) -> anyhow::Result<(BTreeMap<String, Vec<String>>, Vec<String>)> {
+        again: Option<&str>,
+    ) -> anyhow::Result<(BTreeMap<String, Vec<String>>, BTreeSet<String>)> {
         let open = built.open.iter().map(|(key, session)| (key, &session.id));
         let known = &self.state.conversations;
         let known = known.iter().filter(|(key, _)| !built.keeps(key));
@@ -714,16 +895,20 @@ impl<B: TalkBackend> Run<'_, B> {
             .map(|(key, id)| (key.clone(), id.clone()))
             .collect();
         let mut stored = BTreeMap::new();
+        let mut marked = BTreeSet::new();
         for (key, id) in ids {
             match self.held(&key).await {
                 Ok(reply) => {
+                    // A dry run of `--again` lifts no mark, and shows what would be sent.
+                    if reply["forgotten"] == true && again != Some(key.as_str()) {
+                        marked.insert(key.clone());
+                    }
                     stored.insert(key, names_in(&reply));
                 }
                 Err(why) => self.failed(why, &id)?,
             }
         }
-        let first = self.first_ones(built, &stored, clean, files).await?;
-        Ok((stored, first))
+        Ok((stored, marked))
     }
 
     fn has_looked(&self, key: &str) -> bool {
@@ -768,6 +953,7 @@ impl<B: TalkBackend> Run<'_, B> {
             match self.is_stored(part).await {
                 Ok(true) => first.push(key.clone()),
                 Ok(false) => {}
+                Err(why) if is_refused(&why) => self.refused(session),
                 Err(why) => self.failed(why, &session.id)?,
             }
         }
@@ -804,6 +990,10 @@ impl<B: TalkBackend> Run<'_, B> {
                     Ok(false) => {
                         let known = self.state.known(&key);
                         known.parts.entry(part.part.clone()).or_default().goes = true;
+                    }
+                    Err(why) if is_refused(&why) => {
+                        self.refused(session);
+                        break;
                     }
                     Err(why) => {
                         self.failed(why, &session.id)?;
@@ -940,7 +1130,15 @@ impl<B: TalkBackend> Run<'_, B> {
     /// Save the marks, and carry out each removal that is due and is not among the ones
     /// that `failed` in this run. One that fails keeps no other from its turn, however
     /// many they are.
-    async fn save_and_take_out(&mut self, failed: &mut BTreeSet<String>) -> anyhow::Result<()> {
+    ///
+    /// A removal of what the person forgot keeps a mark in the database. One that the
+    /// settings ask for keeps none, and neither does one of a `private` conversation,
+    /// whose id is not to stay there.
+    async fn save_and_take_out(
+        &mut self,
+        failed: &mut BTreeSet<String>,
+        private: &BTreeSet<String>,
+    ) -> anyhow::Result<()> {
         if self.file.is_none() {
             return Ok(());
         }
@@ -949,7 +1147,14 @@ impl<B: TalkBackend> Run<'_, B> {
             if failed.contains(&key) {
                 continue;
             }
+            let is_forgotten = |known: &Known| known.mark == Mark::Forgotten;
+            let mark = names.is_none()
+                && !private.contains(&key)
+                && self.state.conversations.get(&key).is_some_and(is_forgotten);
             let calls: Vec<Value> = match &names {
+                None if mark => {
+                    vec![json!({"conversation": key, "mark": "keep", "dry_run": false})]
+                }
                 None => vec![json!({"conversation": key, "dry_run": false})],
                 Some(names) => {
                     let names: Vec<&String> = names.iter().collect();
@@ -967,6 +1172,10 @@ impl<B: TalkBackend> Run<'_, B> {
                         continue;
                     }
                 };
+                if mark && reply["forgotten"] != true {
+                    let id = self.state.known(&key).named(&key).to_owned();
+                    (self.tell)(&format!("{id}: {NO_MARK}"));
+                }
                 self.summary.removed_parts += reply["parts"].as_u64().unwrap_or(0);
                 self.summary.links_to_removed += links_in(&reply);
                 let known = self.state.known(&key);
@@ -1089,6 +1298,12 @@ impl<B: TalkBackend> Run<'_, B> {
             for part in new {
                 let stored = match self.one(part, unsure.contains(&*part.part)).await? {
                     Ok(stored) => stored,
+                    Err(why) if is_refused(&why) => {
+                        self.refused(session);
+                        self.save()?;
+                        went_through = true;
+                        break;
+                    }
                     Err(why) => {
                         let name = format!("{} {}", session.id, part.part);
                         // The cause lies elsewhere when this ends the run.
@@ -1271,6 +1486,34 @@ impl<'a> Built<'a> {
     }
 }
 
+/// The keys of what the settings of now hold as private or closed, by a folder that it
+/// was in.
+fn private_ones(state: &State, built: &Built, clean: &Cleaner) -> BTreeSet<String> {
+    let back = built.back.iter();
+    let here = back.filter(|(_, session)| is_kept_back(&session.cwds, clean));
+    let known = state.conversations.iter();
+    let before = known.filter(|(_, known)| is_kept_back(&known.cwd, clean));
+    let here = here.map(|(key, _)| key.clone());
+    here.chain(before.map(|(key, _)| key.clone())).collect()
+}
+
+/// Whether the settings keep this one conversation on this computer, by the folders of
+/// its session file and those that the record knows.
+pub(crate) fn is_private(key: &str, sessions: &[Session], state: &State, clean: &Cleaner) -> bool {
+    let here = sessions
+        .iter()
+        .filter(|one| conversation_key(&one.id) == key);
+    let known = state.conversations.get(key).map(|known| &known.cwd);
+    here.map(|one| &one.cwds)
+        .chain(known)
+        .any(|cwds| is_kept_back(cwds, clean))
+}
+
+fn as_error(why: Ended) -> anyhow::Error {
+    let (Ended::Failed(error) | Ended::Run(error)) = why;
+    anyhow::Error::new(error).context("conversation_forget")
+}
+
 /// The id of its last message.
 fn last_of(session: &Session) -> String {
     let last = session.messages.last();
@@ -1316,18 +1559,28 @@ pub(crate) fn links_in(reply: &Value) -> u64 {
 /// Note the messages of each session as the ones of its conversation, without those that
 /// another one has already.
 fn claim(state: &mut State, sessions: &[(String, &Session)]) {
+    let of = |(key, session): &(String, &Session)| {
+        let uuids = session.messages.iter().map(|message| message.uuid.clone());
+        (key.clone(), uuids.collect())
+    };
+    let messages: Vec<(String, Vec<String>)> = sessions.iter().map(of).collect();
+    claim_messages(state, &messages);
+}
+
+/// The same for the named messages of each conversation.
+fn claim_messages(state: &mut State, messages: &[(String, Vec<String>)]) {
     let mut owners: HashMap<String, String> = HashMap::new();
     for (key, known) in &state.conversations {
         for uuid in &known.uuids {
             owners.insert(uuid.clone(), key.clone());
         }
     }
-    for (key, session) in sessions {
+    for (key, uuids) in messages {
         let known = state.known(key);
-        for message in &session.messages {
-            let owner = owners.entry(message.uuid.clone());
+        for uuid in uuids {
+            let owner = owners.entry(uuid.clone());
             if owner.or_insert_with(|| key.clone()) == key {
-                known.uuids.insert(message.uuid.clone());
+                known.uuids.insert(uuid.clone());
             }
         }
     }
@@ -1375,13 +1628,21 @@ async fn that_stay<'a, B: TalkBackend>(
 ///
 /// The mark that it stays out comes before the removal. A run that ends between the two
 /// is finished by the next one, and never brings the conversation back.
+///
+/// One that the settings hold as `private` leaves no mark in the database, as in a run.
 pub(crate) async fn forget<B: TalkBackend>(
     backend: &B,
     key: &str,
     sessions: &[Session],
+    private: bool,
     write: Option<(&mut State, &StateFile)>,
 ) -> anyhow::Result<Value> {
-    let call = json!({"conversation": key, "dry_run": write.is_none()});
+    // A look carries no field that an older backend does not know.
+    let call = match write {
+        Some(_) if private => json!({"conversation": key, "dry_run": false}),
+        Some(_) => json!({"conversation": key, "mark": "keep", "dry_run": false}),
+        None => json!({"conversation": key, "dry_run": true}),
+    };
     let make = async || backend.forget(call.clone()).await;
     let told = |ended| {
         let (Ended::Failed(error) | Ended::Run(error)) = ended;
@@ -1444,6 +1705,8 @@ mod tests {
         on: RefCell<Option<Box<dyn FnMut(&str, &Value) -> Option<ToolError>>>>,
         /// Store, and then lose the answer.
         lose_answers: RefCell<u32>,
+        /// The conversations that the database marks as forgotten.
+        marks: RefCell<BTreeSet<String>>,
     }
 
     impl Fake {
@@ -1454,12 +1717,13 @@ mod tests {
         }
 
         /// The calls since the last look: `?` a question, `+` a body, `-` a removal, `d` a
-        /// dry removal, each with its part.
+        /// dry removal, `^` a lift of a mark, each with its part.
         fn told(&self) -> Vec<String> {
             let one = |(tool, call): (&str, Value)| {
                 let sign = match tool {
                     "put" if call["body"].is_null() => "?",
                     "put" => "+",
+                    _ if call["mark"] == "lift" => "^",
                     _ if call["dry_run"] == true => "d",
                     _ => "-",
                 };
@@ -1507,6 +1771,9 @@ mod tests {
         async fn put(&self, call: Value) -> Result<Value, ToolError> {
             self.met("put", &call)?;
             let name = |field: &str| call[field].as_str().unwrap().to_owned();
+            if self.marks.borrow().contains(&name("conversation")) {
+                return Err(error(FORGOTTEN));
+            }
             let place = (name("conversation"), name("part"));
             let mut held = self.held.borrow_mut();
             let hash = held.get(&place).map(|body| body["sha256"].clone());
@@ -1526,6 +1793,12 @@ mod tests {
 
         async fn forget(&self, call: Value) -> Result<Value, ToolError> {
             self.met("forget", &call)?;
+            let conversation = call["conversation"].as_str().unwrap().to_owned();
+            if call["mark"] == "lift" {
+                self.marks.borrow_mut().remove(&conversation);
+                return Ok(json!({"conversation": conversation, "parts": 0, "keys": [],
+                    "links": {}, "removed": false, "forgotten": false}));
+            }
             let named = call["parts"].as_array();
             let goes = |(key, part): &(String, String)| {
                 call["conversation"] == json!(key)
@@ -1538,9 +1811,14 @@ mod tests {
                 held.retain(|place, _| !goes(place));
             }
             let names: Vec<&String> = keys.iter().map(|(_, part)| part).collect();
+            if call["mark"] == "keep" && call["dry_run"] == false {
+                self.marks.borrow_mut().insert(conversation.clone());
+            }
+            let forgotten = self.marks.borrow().contains(&conversation);
             Ok(
-                json!({"conversation": call["conversation"], "parts": names.len(), "keys": names,
-                      "links": {"kg_a_edges": names.len()}, "removed": removed}),
+                json!({"conversation": conversation, "parts": names.len(), "keys": names,
+                      "links": {"kg_a_edges": names.len()}, "removed": removed,
+                      "forgotten": forgotten}),
             )
         }
 
@@ -2050,7 +2328,7 @@ mod tests {
         home.run().await;
         home.backend.told();
         let key = conversation_key(ONE);
-        let reply = forget(&home.backend, &key, &[], None).await.unwrap();
+        let reply = forget(&home.backend, &key, &[], false, None).await.unwrap();
         assert_eq!(
             (&reply["parts"], &reply["removed"]),
             (&json!(3), &json!(false))
@@ -2064,10 +2342,12 @@ mod tests {
         let mut state = home.state();
         let sessions = read_sessions(&home.root().join("sessions")).unwrap();
         let key = conversation_key(id);
+        let clean = Cleaner::new(home.root(), &home.settings).unwrap();
         forget(
             &home.backend,
             &key,
             &sessions.sessions,
+            is_private(&key, &sessions.sessions, &state, &clean),
             Some((&mut state, &file)),
         )
         .await
@@ -2463,12 +2743,15 @@ mod tests {
         };
 
         *home.backend.held.borrow_mut() = backup;
+        // The backup is older than the mark too.
+        home.backend.marks.borrow_mut().clear();
         home.run().await;
         assert_eq!(home.backend.held.borrow().len(), 5);
         let (told, summary, _) = recheck(&home).await;
         told.unwrap();
         assert_eq!((summary.removed_parts, summary.sent.parts), (2, 0));
         assert_eq!(*home.backend.held.borrow(), after);
+        assert_eq!(marked(&home), [conversation_key(TWO)]);
 
         // One that is empty, and one that lacks a part of a talk.
         home.backend.held.borrow_mut().clear();
@@ -2719,7 +3002,8 @@ mod tests {
         home.lose_the_state();
         home.run().await;
         assert!(home.backend.text(TWO, "t0001").contains("Hello"));
-        assert!(!home.backend.text(ONE, "t0001").contains("Hello"));
+        // The mark keeps the one that was taken out from coming back.
+        assert_eq!(home.backend.parts(ONE), 0);
     }
 
     /// The map is older than the talk.
@@ -3252,5 +3536,225 @@ mod tests {
         home.make_private("Secret");
         home.run().await;
         assert_eq!(home.backend.parts(ONE), 0);
+    }
+
+    fn marked(home: &Home) -> Vec<String> {
+        home.backend.marks.borrow().iter().cloned().collect()
+    }
+
+    /// The owner's ruling: one row with the id, for the forget that the person asked for,
+    /// and for nothing that the settings take out.
+    #[tokio::test]
+    async fn only_a_forget_of_the_person_leaves_a_mark() {
+        let mut home = Home::new();
+        long_talk(&home, ONE);
+        home.session(TWO, &[(20, "user", "Secret/x", "Hello")]);
+        home.run().await;
+        take_out(&home, ONE).await.unwrap();
+        home.make_private("Secret");
+        home.run().await;
+        assert_eq!(home.backend.parts(TWO), 0);
+        assert_eq!(marked(&home), [conversation_key(ONE)]);
+    }
+
+    /// Private comes first: the id of such a conversation stays nowhere but here.
+    #[tokio::test]
+    async fn a_forget_of_a_private_conversation_leaves_no_mark() {
+        let mut home = Home::new();
+        long_talk(&home, ONE);
+        home.run().await;
+        home.make_private("demo");
+        take_out(&home, ONE).await.unwrap();
+        home.run().await;
+        assert_eq!((home.backend.parts(ONE), marked(&home)), (0, vec![]));
+        assert_eq!(
+            home.state().conversations[&conversation_key(ONE)].mark,
+            Mark::Forgotten
+        );
+    }
+
+    /// A session that goes on from a forgotten one goes with it, and gets a mark too,
+    /// unless the settings hold it as private.
+    #[tokio::test]
+    async fn a_continuation_is_marked_unless_it_is_private() {
+        let mut home = Home::new();
+        home.session(ONE, &[(1, "user", "demo", "Hello")]);
+        home.run().await;
+        take_out(&home, ONE).await.unwrap();
+        home.make_private("Secret");
+        let hello = (1, "user", "demo", "Hello");
+        home.session(TWO, &[hello, (2, "user", "demo", "More")]);
+        home.session(THREE, &[hello, (3, "user", "Secret", "planted")]);
+        home.run().await;
+        let mut both = [conversation_key(ONE), conversation_key(TWO)];
+        both.sort();
+        assert_eq!(marked(&home), both);
+    }
+
+    #[tokio::test]
+    async fn after_a_lost_state_a_forgotten_conversation_is_not_sent() {
+        let home = Home::new();
+        long_talk(&home, ONE);
+        home.run().await;
+        take_out(&home, ONE).await.unwrap();
+        home.lose_the_state();
+        // One that goes on from it, and was never sent.
+        home.session(
+            TWO,
+            &[
+                (6, "assistant", "demo", "Third answer"),
+                (9, "user", "demo", "Something new"),
+            ],
+        );
+        home.backend.told();
+        let (told, summary, lines) = home.run_as(Asked::default(), Settings::default()).await;
+        told.unwrap_or_else(|error| panic!("{error:#}\n{lines}"));
+        assert_eq!((summary.forgotten, summary.sent.parts), (2, 0));
+        // No question about its parts, which would claim messages for it.
+        let calls = home.backend.told();
+        assert!(
+            !calls.iter().any(|call| call.starts_with(['?', '+'])),
+            "{calls:?}"
+        );
+        assert!(lines.contains(ONE) && lines.contains("--again"), "{lines}");
+        assert_eq!((home.backend.parts(ONE), home.backend.parts(TWO)), (0, 0));
+        let (.., lines) = home.run_as(Asked::default(), Settings::default()).await;
+        assert!(
+            !lines.contains(ONE) && home.backend.told().is_empty(),
+            "{lines}"
+        );
+    }
+
+    /// A branch that was sent after the forget holds none of the forgotten messages, and
+    /// gets none after a lost state.
+    #[tokio::test]
+    async fn after_a_lost_state_a_branch_takes_no_forgotten_message() {
+        let home = Home::new();
+        long_talk(&home, ONE);
+        home.run().await;
+        take_out(&home, ONE).await.unwrap();
+        let old = (1, "user", "demo", "First question");
+        home.session(TWO, &[old, (12, "user", "demo", "A branch")]);
+        home.run().await;
+        home.lose_the_state();
+        home.session(
+            TWO,
+            &[
+                old,
+                (12, "user", "demo", "A branch"),
+                (13, "user", "demo", "It grew"),
+            ],
+        );
+        home.run().await;
+        let text = home.backend.text(TWO, "t0001");
+        assert!(
+            text.contains("It grew") && !text.contains("First"),
+            "{text}"
+        );
+    }
+
+    /// Only the first part of it is stored, which shows nothing of what came later.
+    #[tokio::test]
+    async fn after_a_lost_state_a_part_that_is_not_stored_keeps_no_forgotten_message() {
+        let home = Home::new();
+        long_talk(&home, ONE);
+        let long = "x ".repeat(LONG);
+        let own = (20, "user", "demo", long.as_str());
+        home.session(TWO, &[own]);
+        home.run().await;
+        take_out(&home, ONE).await.unwrap();
+        home.lose_the_state();
+        let old = (1, "user", "demo", "First question");
+        home.session(TWO, &[own, old, (21, "user", "demo", "Something new")]);
+        home.run().await;
+        let parts = home.backend.parts(TWO);
+        let texts = (1..=parts).map(|n| home.backend.text(TWO, &format!("t{n:04}")));
+        let text: String = texts.collect();
+        assert!(text.contains("Something new") && !text.contains("First question"));
+    }
+
+    #[tokio::test]
+    async fn again_lifts_the_mark_and_then_sends() {
+        for state_is_lost in [false, true] {
+            let home = Home::new();
+            long_talk(&home, ONE);
+            home.run().await;
+            take_out(&home, ONE).await.unwrap();
+            if state_is_lost {
+                home.lose_the_state();
+            }
+            home.backend.told();
+            home.again(ONE).await.unwrap();
+            let calls = home.backend.told();
+            let lift = calls.iter().position(|call| call == "^all").unwrap();
+            let body = calls.iter().position(|call| call.starts_with('+')).unwrap();
+            assert!(lift < body, "{calls:?}");
+            assert_eq!(home.backend.parts(ONE), 3);
+            assert!(marked(&home).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_lifts_no_mark() {
+        let home = Home::new();
+        long_talk(&home, ONE);
+        home.run().await;
+        take_out(&home, ONE).await.unwrap();
+        home.backend.told();
+        let asked = Asked {
+            dry_run: true,
+            again: Some(conversation_key(ONE)),
+        };
+        let (told, summary, _) = home.run_as(asked, Settings::default()).await;
+        told.unwrap();
+        assert_eq!(summary.sent.parts, 3);
+        assert_eq!(home.backend.told(), ["dall"]);
+        assert_eq!(marked(&home), [conversation_key(ONE)]);
+    }
+
+    /// The mark can come from another computer, after this one asked what is stored.
+    #[tokio::test]
+    async fn a_refused_put_is_taken_as_forgotten() {
+        let home = Home::new();
+        long_talk(&home, ONE);
+        home.run().await;
+        home.backend.held.borrow_mut().clear();
+        home.backend
+            .marks
+            .borrow_mut()
+            .insert(conversation_key(ONE));
+        let path = home.root().join(format!("sessions/p/{ONE}.jsonl"));
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text += &home.line(7, "user", "demo", "Fourth question", None);
+        std::fs::write(&path, text).unwrap();
+        home.session(TWO, &[(20, "user", "demo", "Other")]);
+        let (told, summary, lines) = home.run_as(Asked::default(), Settings::default()).await;
+        told.unwrap_or_else(|error| panic!("{error:#}\n{lines}"));
+        assert_eq!((summary.failed, summary.forgotten), (0, 1));
+        assert_eq!(lines.matches("Kept out").count(), 1, "{lines}");
+        assert_eq!((home.backend.parts(ONE), home.backend.parts(TWO)), (0, 1));
+        let state = home.state();
+        assert_eq!(
+            state.conversations[&conversation_key(ONE)].mark,
+            Mark::Forgotten
+        );
+        home.backend.told();
+        home.run().await;
+        assert!(home.backend.told().is_empty());
+    }
+
+    /// An older backend refuses the field, and says so as a fault of the protocol, which
+    /// would end the run before the other removals.
+    #[test]
+    fn an_older_backend_is_told_clearly() {
+        let refused = older_backend(ToolError {
+            code: crate::mcp_client::RPC_ERROR.into(),
+            message: "failed to deserialize parameters: unknown field `mark`, expected one of"
+                .into(),
+        });
+        assert!(refused.message.contains("older"), "{refused}");
+        assert!(matches!(ended(refused), Ended::Failed(_)));
+        let other = older_backend(error(crate::mcp_client::RPC_ERROR));
+        assert!(matches!(ended(other), Ended::Run(_)));
     }
 }

@@ -146,6 +146,20 @@ pub struct ForgetParams {
     /// Say what would go, and change nothing.
     #[serde(default)]
     pub dry_run: bool,
+    /// What becomes of the mark of a forgotten conversation. Without it the marks stay
+    /// as they are, which is right for a removal that the settings ask for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<ForgetMark>,
+}
+
+/// The mark of a forgotten conversation: a row that holds its key and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ForgetMark {
+    /// The person forgets the conversation. `conversation.put` refuses it from then on.
+    Keep,
+    /// The person asks for it again. The mark goes, and no part does.
+    Lift,
 }
 
 /// Whether `part` is `t` or `h` and 4 to 6 digits.
@@ -182,6 +196,12 @@ fn check_names(conversation: &str, parts: &[String]) -> Result<(), HandlerError>
 pub(super) fn check_forget(params: &ForgetParams) -> Result<(), HandlerError> {
     let parts = params.parts.as_deref().unwrap_or_default();
     check_names(&params.conversation, parts)?;
+    if params.mark.is_some() && params.parts.is_some() {
+        return Err(invalid(
+            "mark",
+            "a mark is of a whole conversation, with no parts",
+        ));
+    }
     // An empty list is no list by mistake, and must not take the whole conversation.
     if params.parts.is_some() && !(1..=MAX_NAMED_PARTS).contains(&parts.len()) {
         return Err(invalid(
@@ -306,6 +326,8 @@ mod tests {
     const PUT_REPLY: &str = include_str!("../../testdata/conversations/put_reply.json");
     const FORGET_CALL: &str = include_str!("../../testdata/conversations/forget_call.json");
     const FORGET_REPLY: &str = include_str!("../../testdata/conversations/forget_reply.json");
+    const KEEP_CALL: &str = include_str!("../../testdata/conversations/forget_keep_call.json");
+    const LIFT_CALL: &str = include_str!("../../testdata/conversations/forget_lift_call.json");
 
     fn call() -> Value {
         serde_json::from_str(PUT_CALL).unwrap()
@@ -365,6 +387,13 @@ mod tests {
         let params: ForgetParams = serde_json::from_value(forget.clone()).unwrap();
         assert_eq!(serde_json::to_value(&params).unwrap(), forget);
         check_forget(&params).unwrap();
+        for (text, mark) in [(KEEP_CALL, ForgetMark::Keep), (LIFT_CALL, ForgetMark::Lift)] {
+            let call: Value = serde_json::from_str(text).unwrap();
+            let params: ForgetParams = serde_json::from_value(call.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&params).unwrap(), call);
+            assert_eq!(params.mark, Some(mark));
+            check_forget(&params).unwrap();
+        }
         let fields = |text: &str| {
             let reply: Value = serde_json::from_str(text).unwrap();
             let mut fields: Vec<String> = reply.as_object().unwrap().keys().cloned().collect();
@@ -377,7 +406,14 @@ mod tests {
         );
         assert_eq!(
             fields(FORGET_REPLY),
-            ["conversation", "keys", "links", "parts", "removed"]
+            [
+                "conversation",
+                "forgotten",
+                "keys",
+                "links",
+                "parts",
+                "removed"
+            ]
         );
         // The call is no dry run and names two parts, so this reply removed them.
         let reply: Value = serde_json::from_str(FORGET_REPLY).unwrap();
