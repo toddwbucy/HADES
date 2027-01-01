@@ -72,6 +72,8 @@ Where this differs from the text above, this counts.
 8. `Run` has `"notes": [text]`. `Row` has `"failed": n`, the files below it that could not be read, as far as the stored map tells.
 9. `map.add` and `map.take_off` count folders. All of `embed.files` and `remove` count files.
 10. A refusal always has its `code`. `PLAN_OLD` and `RUNNING` are 409, `CONFIRM` and `BAD_PLACE` are 400. `plan` may take up to five minutes, and the page sets no shorter limit of its own.
+11. `other_disk` is true only for the folder where the other disk starts. The answer of `marks` has `"other_disks": [place]`: those of the marked places, and of the folders above one, that start another disk. So the page keeps their entries before it has listed them.
+12. `Plan` has `"linked": [place]`, the first 100 of the documents that `remove.linked` counts. The page lists them in the question, and says how many more there are.
 
 ---
 
