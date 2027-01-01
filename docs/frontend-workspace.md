@@ -219,7 +219,7 @@ private:
 # The name is sent, and nothing from inside.
 closed:
 - Photos
-# A hidden folder that is mapped all the same.
+# A hidden folder, or one on another disk, that is mapped all the same.
 open:
 - .config/app
 ```
@@ -298,7 +298,11 @@ copies of the files that you uploaded.
   settings opens a hidden folder. No ignore file does. With `.config/app` opened,
   `.config` is mapped too and shows nothing but `app`.
 - `__pycache__`, `node_modules`, `target`, `venv`, `dist` and `build` are closed.
-- A folder on another file system is closed. A btrfs subvolume counts as one.
+- A folder on another file system, such as a second disk, is closed, unless `open` names
+  that folder itself. A btrfs subvolume counts as one. Below such a folder the map stays
+  on its disk, so a disk that is mounted deeper down needs an entry of its own.
+  **While an opened disk is not mounted, its folder is empty**, and a run takes what it
+  held off the map, or stops when that is [more than half of the map](#when-a-run-stops).
 - A folder that cannot be read is closed. If the map holds something of it from an
   earlier run, [that stays](#a-folder-that-cannot-be-read-this-time).
 - A link is one row and is not followed.

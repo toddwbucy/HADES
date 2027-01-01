@@ -107,7 +107,7 @@ pub(crate) fn open_entry(root: &OwnedFd, walk: &Walk, entry: usize) -> Result<Fi
 /// Whether these settings let the walk's entry leave the machine: the rules by
 /// which a walk would record it, but for the ignore files, which promise nothing.
 fn may_leave(walk: &Walk, entry: usize, settings: &Settings, marked: &Marked) -> bool {
-    let root_dev = walk.entries[0].dev;
+    let mut above_dev = walk.entries[0].dev;
     let mut rel = String::new();
     let mut only_the_way = false;
     for index in way_to(walk, entry) {
@@ -119,10 +119,11 @@ fn may_leave(walk: &Walk, entry: usize, settings: &Settings, marked: &Marked) ->
         let known = (seen.dev, seen.ino);
         if marked.private.contains(&known)
             || marked.closed.contains(&known)
-            || verdict(&seen.name, &rel, seen.dev, root_dev, settings) != Verdict::Open
+            || verdict(&seen.name, &rel, seen.dev, above_dev, settings) != Verdict::Open
         {
             return false;
         }
+        above_dev = seen.dev;
         only_the_way = goes_only_on(only_the_way, &seen.name, &rel, settings);
     }
     !only_the_way
@@ -395,5 +396,31 @@ mod tests {
         ] {
             assert!(!may_leave(&walk, file, &settings, &marked));
         }
+    }
+
+    /// A disk that `open` names goes, and only as long as it is named. A disk that is
+    /// mounted deeper down does not go with it.
+    #[test]
+    fn a_file_on_another_disk_goes_when_the_settings_open_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["disk/code/x.md", "disk/deep/x.md"] {
+            put(dir.path(), path, "text");
+        }
+        let mut walk = walked(dir.path());
+        for (path, dev) in [("disk", 2), ("disk/code", 2), ("disk/deep", 3)] {
+            let at = entry(&walk, path);
+            walk.entries[at].dev = walk.entries[0].dev + dev;
+        }
+        let may = |path: &str, open: &[&str]| {
+            let settings = Settings {
+                open: open.iter().map(|e| e.to_string()).collect(),
+                ..Settings::default()
+            };
+            may_leave(&walk, entry(&walk, path), &settings, &Marked::default())
+        };
+        assert!(may("disk/code/x.md", &["disk"]));
+        assert!(!may("disk/code/x.md", &[]));
+        assert!(!may("disk/deep/x.md", &["disk"]));
+        assert!(may("disk/deep/x.md", &["disk", "disk/deep"]));
     }
 }

@@ -274,7 +274,6 @@ fn walk_through(
         .map(str::to_owned)
         .collect();
     let mut walker = Walker {
-        root_dev: meta.dev(),
         root,
         roots,
         settings,
@@ -482,7 +481,6 @@ impl From<io::Error> for Stop {
 
 struct Walker<'a> {
     root: PathBuf,
-    root_dev: u64,
     /// The paths of the root, for [`parse_rules`].
     roots: Vec<String>,
     settings: &'a Settings,
@@ -598,7 +596,7 @@ impl Walker<'_> {
             } else if is_marked(&self.marked.closed, &meta) {
                 Verdict::Closed("settings")
             } else {
-                verdict(name, &rel, meta.dev(), self.root_dev, self.settings)
+                verdict(name, &rel, meta.dev(), entry.dev, self.settings)
             };
             let (kind, enter) = match verdict {
                 Verdict::Private => continue,
@@ -894,11 +892,15 @@ pub(crate) enum Verdict {
 
 /// What the settings and the default skips say of one folder. The first rule
 /// that holds decides.
+///
+/// `above_dev` is the device of the folder that holds it. An entry of `open` opens a
+/// folder on another device (s74), and below it the walk stays on that device: a disk
+/// that is mounted deeper down needs an entry of its own.
 pub(crate) fn verdict(
     name: &str,
     rel: &str,
     dev: u64,
-    root_dev: u64,
+    above_dev: u64,
     settings: &Settings,
 ) -> Verdict {
     let named = |list: &[String]| list.iter().any(|path| path == rel);
@@ -908,7 +910,7 @@ pub(crate) fn verdict(
         Verdict::Closed("settings")
     } else if SKIP_DIRS.contains(&name) {
         Verdict::Closed("skip_dir")
-    } else if dev != root_dev {
+    } else if dev != above_dev && !named(&settings.open) {
         Verdict::Closed("other_filesystem")
     } else if name.starts_with('.') && !named(&settings.open) && !leads_to_open(rel, settings) {
         Verdict::Closed("hidden")
@@ -2122,6 +2124,40 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_open_a_folder_on_another_device() {
+        let mut settings = Settings {
+            open: list(&["disk"]),
+            ..Settings::default()
+        };
+        let of =
+            |name, rel, dev, above, settings: &Settings| verdict(name, rel, dev, above, settings);
+        assert_eq!(of("disk", "disk", 2, 1, &settings), Verdict::Open);
+        // Below it the walk stays on that device.
+        assert_eq!(of("code", "disk/code", 2, 2, &settings), Verdict::Open);
+        let other = Verdict::Closed("other_filesystem");
+        assert_eq!(of("deep", "disk/deep", 3, 2, &settings), other);
+        assert_eq!(of("back", "disk/back", 1, 2, &settings), other);
+        // The entry names one folder, and not one of the same name elsewhere.
+        assert_eq!(of("disk", "a/disk", 2, 1, &settings), other);
+        // It is no way past the other lists.
+        settings.private = list(&["disk/mine"]);
+        assert_eq!(of("mine", "disk/mine", 2, 2, &settings), Verdict::Private);
+        settings.closed = list(&["disk"]);
+        assert_eq!(
+            of("disk", "disk", 2, 1, &settings),
+            Verdict::Closed("settings")
+        );
+        settings.private = list(&["disk"]);
+        assert_eq!(of("disk", "disk", 2, 1, &settings), Verdict::Private);
+        // An entry for a folder on the device does not open the device above it.
+        settings = Settings {
+            open: list(&["disk/code"]),
+            ..Settings::default()
+        };
+        assert_eq!(of("disk", "disk", 2, 1, &settings), other);
+    }
+
+    #[test]
     fn the_reasons_to_close_a_folder_have_one_order() {
         let all = list(&[".x", "dist"]);
         let mut settings = Settings {
@@ -2136,9 +2172,10 @@ mod tests {
         assert_eq!(of("dist", 2, &settings), Verdict::Closed("settings"));
         settings.closed.clear();
         assert_eq!(of("dist", 2, &settings), Verdict::Closed("skip_dir"));
-        assert_eq!(of(".x", 2, &settings), Verdict::Closed("other_filesystem"));
+        assert_eq!(of(".x", 2, &settings), Verdict::Open);
         assert_eq!(of(".x", 1, &settings), Verdict::Open);
         settings.open.clear();
+        assert_eq!(of(".x", 2, &settings), Verdict::Closed("other_filesystem"));
         assert_eq!(of(".x", 1, &settings), Verdict::Closed("hidden"));
     }
 
