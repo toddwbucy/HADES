@@ -41,6 +41,13 @@ PrivateTmp=true
 # Without this, ProtectSystem=strict makes the cache directory read-only and
 # transformers' lock-file creation fails on first model load.
 ReadWritePaths=/var/cache/hades
+# Settings that cannot keep a GPU from starting (#331). This account needs no
+# capability, and a core dump of this process would hold the data it works on.
+CapabilityBoundingSet=
+AmbientCapabilities=
+LimitCORE=0
+LockPersonality=true
+RestrictSUIDSGID=true
 
 # Logging
 StandardOutput=journal

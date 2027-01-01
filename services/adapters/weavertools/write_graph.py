@@ -188,7 +188,10 @@ def arango(db: str, path: str, body=None, method="POST"):
     headers = {"Content-Type": "application/json"} | _auth_header()
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.build_opener(_RejectRedirects()).open(req, timeout=120) as r:
+        # No proxy from the environment: the request carries the password and
+        # the endpoint is meant to be direct, on loopback (#331).
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RejectRedirects())
+        with opener.open(req, timeout=120) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
         with e:
