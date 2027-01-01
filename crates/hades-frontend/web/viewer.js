@@ -18,7 +18,10 @@ const PALETTE = [
   "#79c0ff", "#56d364", "#ffa657", "#bc8cff", "#7ee787", "#ffab70",
   "#a5d6ff", "#f0883e", "#d29922", "#db61a2", "#39c5cf", "#8ddb8c",
 ];
-const DIM = "#30363d";
+// What steps back behind a selection or an emphasis. Each has a contrast of 3 or more
+// on the lightest part of the map's background, so it is still seen.
+const DIM = "#7d929e";
+const DIM_EDGE = "#5f7683";
 const HILITE = "#f2cc60";
 
 // ---- Live UI/render state read by the sigma reducers. ----
@@ -249,7 +252,7 @@ function recomputeEdgeColors() {
 
 function recomputeSizes() {
   if (state.sizeBy === "degree") {
-    graph.forEachNode((id, a) => graph.setNodeAttribute(id, "size", 3 + Math.sqrt(a.degree) * 1.6));
+    graph.forEachNode((id, a) => graph.setNodeAttribute(id, "size", 5 + Math.sqrt(a.degree) * 1.6));
     return;
   }
   // Numeric attribute: min-max normalise across nodes that carry a number.
@@ -262,21 +265,51 @@ function recomputeSizes() {
   graph.forEachNode((id, a) => {
     const v = Number((a.attrs || {})[state.sizeBy]);
     const t = Number.isFinite(v) ? (v - min) / span : 0;
-    graph.setNodeAttribute(id, "size", 3 + t * 12);
+    graph.setNodeAttribute(id, "size", 5 + t * 12);
   });
 }
 
 // ---------- rendering ----------
 
+const NAME = "#eaf1f5";
+const NAME_BOX = "#0e1116";
+
+// Longer names run over the dots and names beside them.
+const NAME_LENGTH = 28;
+const shortName = (name) => name.length > NAME_LENGTH ? `${name.slice(0, NAME_LENGTH - 1)}…` : name;
+
+/// Draws the picked node, or the one under the pointer: a ring, and its name on a dark
+/// box. The one of sigma is white, and the light names cannot be read on it.
+function drawNamed(context, data, settings) {
+  context.beginPath();
+  context.arc(data.x, data.y, data.size + 3, 0, Math.PI * 2);
+  context.strokeStyle = HILITE;
+  context.lineWidth = 2;
+  context.stroke();
+  if (!data.label) return;
+  const size = settings.labelSize, pad = 5;
+  context.font = `${settings.labelWeight} ${size}px ${settings.labelFont}`;
+  const x = data.x + data.size + 3, top = data.y - size / 2 - pad;
+  const width = context.measureText(data.label).width + 2 * pad;
+  context.fillStyle = NAME_BOX;
+  context.fillRect(x, top, width, size + 2 * pad);
+  context.lineWidth = 1;
+  context.strokeRect(x, top, width, size + 2 * pad);
+  context.fillStyle = NAME;
+  context.fillText(data.label, x + pad, data.y + size / 3);
+}
+
 function render() {
   if (renderer) renderer.kill();
   renderer = new Sigma(graph, document.getElementById("graph"), {
     allowInvalidContainer: true,
-    defaultEdgeColor: DIM,
+    defaultEdgeColor: DIM_EDGE,
     renderEdgeLabels: false,
-    labelColor: { color: "#c9d1d9" },
-    labelDensity: 0.6,
-    labelRenderedSizeThreshold: 8,
+    labelColor: { color: NAME },
+    labelSize: 15,
+    labelDensity: 1,
+    labelRenderedSizeThreshold: 4,
+    defaultDrawNodeHover: drawNamed,
     zIndex: true,
     nodeReducer,
     edgeReducer,
@@ -288,6 +321,7 @@ function nodeReducer(id, data) {
   const res = { ...data };
   if (state.hidden.has(data.collection)) { res.hidden = true; return res; }
   res.color = state.colorMap.get(nodeCategory(id)) || "#888";
+  if (id !== state.selected) res.label = shortName(String(data.label ?? ""));
   if (state.selected) {
     if (id === state.selected) { res.zIndex = 2; res.highlighted = true; }
     else if (state.neighbors.has(id)) { res.zIndex = 1; }
@@ -308,13 +342,13 @@ function edgeReducer(edge, data) {
     res.hidden = true; return res;
   }
   // Persistent colour by edge category (collection = relation type by default).
-  res.color = state.edgeColorMap.get(edgeColorCategory(edge)) || DIM;
-  // Emphasis overlay: matching edges pop, non-matching recede to near-background.
+  res.color = state.edgeColorMap.get(edgeColorCategory(edge)) || DIM_EDGE;
+  // Emphasis overlay: matching edges pop, non-matching step back.
   if (state.edgeVal) {
     if (edgeCategory(edge) === state.edgeVal) {
       res.size = 2.5; res.zIndex = 1;
     } else {
-      res.color = "#21262d"; res.size = 0.5;
+      res.color = DIM_EDGE; res.size = 1;
     }
   }
   return res;
@@ -381,7 +415,7 @@ function mergeDelta(delta, anchor) {
     graph.addNode(n.id, {
       x: anchor.x + (Math.random() - 0.5) * 40,
       y: anchor.y + (Math.random() - 0.5) * 40,
-      size: 3,
+      size: 5,
       label: n.label,
       collection: n.collection,
       degree: 0,
@@ -391,7 +425,7 @@ function mergeDelta(delta, anchor) {
   }
   for (const e of delta.edges) {
     if (graph.hasNode(e.source) && graph.hasNode(e.target) && !graph.hasEdge(e.id)) {
-      graph.addEdgeWithKey(e.id, e.source, e.target, { collection: e.collection, attrs: e.attrs, size: 1 });
+      graph.addEdgeWithKey(e.id, e.source, e.target, { collection: e.collection, attrs: e.attrs, size: 1.5 });
     }
   }
   if (added || delta.edges.length) changed();

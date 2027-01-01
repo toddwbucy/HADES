@@ -19,6 +19,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- The map of the viewer is easier to see (s78): larger dots, lighter colors for what steps
+  back behind a selection, more and larger names, and a dark box behind the name of the
+  picked node. A name over 28 characters is cut on the map until its node is picked.
 - `home_forget` takes an optional `files` list of 1 to 2000 row keys and then removes no
   other file; the reply counts in `others` the files outside the list that a call
   without it would remove, and `others_partial` says that the count is not whole
