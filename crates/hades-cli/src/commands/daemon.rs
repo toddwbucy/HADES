@@ -829,17 +829,21 @@ mod tests {
         let config = Arc::new(config);
         let pool = Arc::new(ArangoPool::from_config(&config).unwrap());
         let server = tokio::spawn(async move { serve_unix(&path, &pool, &config).await });
-        // A connect that succeeds shows that startup is past the bind.
-        let mode = timeout(Duration::from_secs(5), async {
-            while UnixStream::connect(&socket).await.is_err() {
+        // Without a connection: one would hold a slot of the count that the
+        // test of the connection caps takes whole, and one can succeed before
+        // the mode is set.
+        let mut mode = None;
+        let closed = timeout(Duration::from_secs(5), async {
+            while mode.is_none_or(|mode| mode & 0o007 != 0) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
+                mode = std::fs::metadata(&socket)
+                    .ok()
+                    .map(|found| found.permissions().mode());
             }
-            std::fs::metadata(&socket).unwrap().permissions().mode()
         })
-        .await
-        .expect("the daemon socket never came up");
+        .await;
         server.abort();
-        assert_eq!(mode & 0o007, 0, "others hold bits on the socket: {mode:o}");
+        assert!(closed.is_ok(), "no socket, or others hold bits: {mode:?}");
     }
 
     // --- s11: flags and startup order --------------------------------------
