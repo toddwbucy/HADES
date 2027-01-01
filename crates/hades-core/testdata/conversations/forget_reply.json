@@ -1,0 +1,12 @@
+{
+  "conversation": "5d41402abc4b2a76b9719d911017c592",
+  "parts": 2,
+  "keys": [
+    "h0001",
+    "t0002"
+  ],
+  "links": {
+    "kg_demo_edges": 1
+  },
+  "removed": true
+}

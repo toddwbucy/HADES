@@ -134,7 +134,19 @@ pub async fn ingest(
         not_read = Some(others);
     }
 
-    // Under the lock no read runs, so a job of one that says it does has died.
+    let mut reply = records::start_home(pool, config, files, which).await?;
+    if let Some(not_read) = not_read {
+        reply["not_read"] = json!(not_read);
+    }
+    Ok(reply)
+}
+
+/// [`records::close_dead_reads`] under the user's read lock: no read runs then, so a
+/// job of one that says it does has died.
+pub(crate) async fn end_dead_reads(
+    pool: &ArangoPool,
+    files: &UserFiles,
+) -> Result<(), HandlerError> {
     let folder = files.clone();
     let lock = tokio::task::spawn_blocking(move || folder.read_lock_within(LOCK_WAIT)).await;
     let lock = lock
@@ -144,14 +156,9 @@ pub async fn ingest(
             unavailable()
         })?
         .ok_or_else(records::read_runs)?;
-    records::close_dead_reads(pool, &files).await?;
+    records::close_dead_reads(pool, files).await?;
     drop(lock);
-
-    let mut reply = records::start_home(pool, config, files, which).await?;
-    if let Some(not_read) = not_read {
-        reply["not_read"] = json!(not_read);
-    }
-    Ok(reply)
+    Ok(())
 }
 
 fn unavailable() -> HandlerError {

@@ -3,16 +3,24 @@
 
 Requires explicit endpoint, token file, database name, and host-side fixture root.
 Leaves its isolated database and fixture in place for inspection. Never drops data.
+
+An endpoint that requires client certificates also needs --client-cert-file and
+--client-key-file. The other check scripts share that code from here (s46).
+
+The check creates a database. A client with its own database account creates
+none, so the check stops at once for such a client and says so.
 """
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import re
 import ssl
+import stat
 import tempfile
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
@@ -26,6 +34,95 @@ REQUIRED = {'create_database', 'db_schema_init', 'kg_create', 'kg_add_node',
             'ingest_status', 'db_query'}
 FIXTURE = ('The amber archive stores research notes. Every note has a stable source '
            'identifier. The archive preserves source revisions when a note changes.\n')
+# The endpoint's own words to an account client (crates/hades-core/src/service.rs).
+ACCOUNT_REFUSAL = 'holds one database and creates none'
+TIER_REFUSAL = 'session cannot invoke Provisioning-tier command'
+# TLS alerts by which the endpoint turns a client certificate away.
+CERTIFICATE_ALERTS = ('ACCESS_DENIED', 'BAD_CERTIFICATE', 'CERTIFICATE_UNKNOWN', 'DECRYPT_ERROR',
+                      'ILLEGAL_PARAMETER', 'UNKNOWN_CA')
+
+
+def certificate_pair(cert, key):
+    """(cert, key), or None when neither is given. ValueError for one alone."""
+    if not cert and not key:
+        return None
+    if not cert or not key:
+        missing = '--client-key-file' if cert else '--client-cert-file'
+        raise ValueError(missing + ' is missing. A client certificate needs both files')
+    return Path(cert), Path(key)
+
+
+def _check_file(option, path, secret):
+    """A regular file that can be read. A key is also closed to group and others."""
+    try:
+        # O_NONBLOCK: a pipe opens at once, and the type check then refuses it.
+        handle = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise ValueError(option + ': the file does not exist') from None
+    except OSError as error:
+        raise ValueError('%s: cannot read the file (%s)' % (option, type(error).__name__)) from None
+    try:
+        mode = os.fstat(handle).st_mode
+    finally:
+        os.close(handle)
+    if not stat.S_ISREG(mode):
+        raise ValueError(option + ': not a regular file')
+    if secret and mode & (stat.S_IRGRP | stat.S_IROTH):
+        raise ValueError(option + ': group or others can read the key file. Run chmod 600 on it')
+
+
+def _no_passphrase():
+    # Without a callback OpenSSL asks on the terminal, and a scripted run hangs.
+    raise ValueError('--client-key-file: the key has a passphrase, and this check asks for none')
+
+
+def load_client_certificate(context, identity):
+    """Put (cert, key) on a TLS context. No message holds a path or file content."""
+    cert, key = identity
+    _check_file('--client-cert-file', cert, secret=False)
+    _check_file('--client-key-file', key, secret=True)
+    try:
+        context.load_cert_chain(cert, key, password=_no_passphrase)
+    except OSError:  # ssl.SSLError is one.
+        raise ValueError('--client-cert-file and --client-key-file do not load as a certificate '
+                         'and its key, in PEM form') from None
+
+
+def handshake_refusal(error, has_certificate):
+    """A plain message for a failure that is about the client certificate, else None.
+
+    In TLS 1.3 the endpoint judges the certificate after the client is done, so
+    the alert arrives at the first read, and sometimes only a closed connection.
+    """
+    cause = error.reason if isinstance(error, URLError) else error
+    if isinstance(cause, ssl.SSLError):
+        words = str(cause).upper().replace(' ', '_')
+        if 'ALERT_CERTIFICATE_REQUIRED' in words:
+            return ('the endpoint requires a client certificate and got none. Give '
+                    '--client-cert-file and --client-key-file')
+        if any('ALERT_' + name in words for name in CERTIFICATE_ALERTS):
+            return ('the endpoint refused the client certificate. No entry lists it, or the key '
+                    'is not the one of that certificate')
+    if not has_certificate and isinstance(cause, (BrokenPipeError, ConnectionResetError)):
+        return ('the endpoint closed the connection before a reply (%s). If it requires a client '
+                'certificate, give --client-cert-file and --client-key-file' % type(cause).__name__)
+    return None
+
+
+def create_database(client, name, instead):
+    """create_database, with a plain reason for a client that can never do it."""
+    try:
+        return client.call('create_database', {'name': name})
+    except RuntimeError as error:
+        if ACCOUNT_REFUSAL in str(error):
+            reason = ('this client has its own database account, so the endpoint creates no '
+                      'database for it and takes no ingest by path')
+        elif TIER_REFUSAL in str(error):
+            reason = ('this client provisions nothing: its entry has tier read, or it is an agent '
+                      'entry')
+        else:
+            raise
+        raise RuntimeError('%s. %s Nothing was written.' % (reason, instead)) from None
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -35,12 +132,13 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class McpClient:
-    def __init__(self, url, token, timeout=30, legacy=False, cafile=None):
+    def __init__(self, url, token, timeout=30, legacy=False, cafile=None, identity=None):
         """Accept HTTPS only, with a bounded socket wait per request.
 
         The endpoint serves only HTTPS (s11), with TLS 1.3 and post-quantum key
         exchange, so this needs Python built on OpenSSL 3.5 or later. `cafile`
-        names the certificate to trust, for a self-signed endpoint.
+        names the certificate to trust, for a self-signed endpoint. `identity` is
+        the client's own (certificate file, key file), when the endpoint lists one.
 
         The endpoint is stateless in both eras: no Mcp-Session-Id is ever stored
         or sent. Modern (default) carries per-request metadata; legacy handshakes.
@@ -55,7 +153,11 @@ class McpClient:
         self.protocol = None if legacy else MODERN
         # A loopback endpoint (an SSH tunnel) must not send its credential
         # through an environment proxy.
-        handlers = [NoRedirect(), HTTPSHandler(context=ssl.create_default_context(cafile=cafile))]
+        context = ssl.create_default_context(cafile=cafile)
+        if identity:
+            load_client_certificate(context, identity)
+        self.identity = identity
+        handlers = [NoRedirect(), HTTPSHandler(context=context)]
         if parsed.hostname in ('localhost', '127.0.0.1', '::1'):
             handlers.append(ProxyHandler({}))
         self.opener = build_opener(*handlers)
@@ -91,6 +193,11 @@ class McpClient:
             finally:
                 error.close()
             raise RuntimeError('MCP HTTP %s %s: %s' % (error.code, error.reason, detail)) from None
+        except OSError as error:
+            message = handshake_refusal(error, bool(self.identity))
+            if message is None:
+                raise
+            raise RuntimeError(message) from None
         with response:
             if notification:
                 if response.status != 202:
@@ -217,7 +324,9 @@ def exercise(client, database, fixture_root, timeout, report):
     if REQUIRED - available:
         raise RuntimeError('Endpoint missing tools: ' + ', '.join(sorted(REQUIRED - available)))
     report['tools'] = sorted(available)
-    created = client.call('create_database', {'name': database})
+    created = create_database(client, database, (
+        'This check cannot run for it. Use the token of a `tier: provision` entry without an '
+        '`arango_user`, or follow "Check an account client" in docs/mcp-deployment.md.'))
     if created.get('created') is not True or created.get('name') != database:
         raise RuntimeError('Endpoint did not confirm creation of the requested new database')
     report['created_database'] = database
@@ -305,6 +414,10 @@ def main():
     parser.add_argument('--url', required=True)
     parser.add_argument('--token-file', required=True, type=Path, help="this client's bearer token")
     parser.add_argument('--ca-file', type=Path, help='certificate to trust, for a self-signed endpoint')
+    parser.add_argument('--client-cert-file', type=Path,
+                        help="this client's certificate, in PEM form. Needs --client-key-file")
+    parser.add_argument('--client-key-file', type=Path,
+                        help='the key of that certificate. Group and others must not read it')
     parser.add_argument('--database', required=True, help='NEW database in the configured provisioning namespace')
     parser.add_argument('--fixture-root', required=True, type=Path, help='existing local directory permitted for server ingestion')
     parser.add_argument('--legacy', action='store_true', help='speak protocol 2025-11-25 with an initialize handshake, for older servers')
@@ -317,7 +430,9 @@ def main():
                   if line.strip() and not line.lstrip().startswith('#')]
         if not tokens:
             raise ValueError('token file contains no tokens')
-        exercise(McpClient(args.url, tokens[0], legacy=args.legacy, cafile=args.ca_file), args.database, args.fixture_root.resolve(), args.timeout, report)
+        client = McpClient(args.url, tokens[0], legacy=args.legacy, cafile=args.ca_file,
+                           identity=certificate_pair(args.client_cert_file, args.client_key_file))
+        exercise(client, args.database, args.fixture_root.resolve(), args.timeout, report)
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         report['error'] = str(error)
     encoded = json.dumps(report, indent=2) + '\n'

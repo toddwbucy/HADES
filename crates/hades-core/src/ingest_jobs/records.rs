@@ -272,6 +272,9 @@ async fn start_home_with(
         },
         NotAdmitted::Unavailable | NotAdmitted::Closing => service(why),
     })?;
+    // Only with the tree reserved: whoever held it before has said in its row what it
+    // left undone, and gave up the job with the tree. Before the child, which blames.
+    crate::home::end_dead_reads(pool, &files).await?;
     if let Err(error) = crud::create_collection(pool, COLLECTION, Some(2)).await
         && error.kind() != crate::db::ArangoErrorKind::Conflict
     {
@@ -498,8 +501,9 @@ async fn end_marks(pool: &ArangoPool, job: &str, end: End) -> Option<&'static st
 }
 
 /// Write how a job ended, and free its tree before that: see [`own_start`]. With marks
-/// that are not settled the tree is freed after it, because another read must find
-/// `unsettled` in the row.
+/// that are not settled the tree stays held, and goes with the ownership when the owner
+/// drops its reservation: another read must find `unsettled` in the row, and would pass
+/// over a job that is still owned.
 async fn close(
     pool: &ArangoPool,
     job: &str,
@@ -510,7 +514,6 @@ async fn close(
     if let Some(end) = unsettled {
         update["unsettled"] = json!(end);
         persist(pool, job, &update).await;
-        reservation.release_tree();
     } else {
         reservation.release_tree();
         persist(pool, job, &update).await;
@@ -1240,13 +1243,14 @@ mod tests {
         let _test = super::super::TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let marks = Reply::page(json!({"result": [], "hasMore": false}));
-        let mut mock = Mock::new(vec![ok(), ok(), unavailable(), marks, ok()]).await;
+        let mut mock = Mock::new(vec![none_ended(), ok(), ok(), unavailable(), marks, ok()]).await;
         let told = start_read(
             &mock.pool,
             made_up_folder(&dir),
             "import time; time.sleep(10)",
         );
         assert!(told.await.to_string().contains("not confirmed"));
+        mock.event("POST cursor").await;
         mock.event("POST collection").await;
         let row = mock.event("POST document/hades_ingest_jobs").await;
         let job = row["_key"].as_str().unwrap();
@@ -1270,12 +1274,17 @@ mod tests {
         let _test = super::super::TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let files = made_up_folder(&dir);
-        let mut mock = Mock::new(vec![ok(), ok(), ok(), unavailable(), ok()]).await;
+        let mut mock = Mock::new(vec![none_ended(), ok(), ok(), ok(), unavailable(), ok()]).await;
         let script = "import os; os.kill(os.getpid(), 15)";
         let started = start_read(&mock.pool, files.clone(), script).await;
         let job = started["job_id"].as_str().unwrap();
         let place = format!("PATCH document/{COLLECTION}/{job}");
-        for event in ["POST collection", "POST document/hades_ingest_jobs", &place] {
+        for event in [
+            "POST cursor",
+            "POST collection",
+            "POST document/hades_ingest_jobs",
+            &place,
+        ] {
             mock.event(event).await;
         }
         mock.event("POST cursor").await;
@@ -1310,8 +1319,97 @@ mod tests {
         assert!(close_dead_reads(&mock.pool, &files).await.is_err());
     }
 
+    /// A read asked for while the owner of a stopped one still settles its marks. It
+    /// starts only after the owner gave up and said so in the row, and it settles them
+    /// before its own child, which is what blames, is there.
+    #[tokio::test]
+    async fn a_read_asked_for_while_marks_are_settled_blames_no_file() {
+        let _test = super::super::TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let files = made_up_folder(&dir);
+        let gate = Arc::new(Notify::new());
+        let mut settling = unavailable();
+        settling.gate = Some(gate.clone());
+        let mut old = Mock::new(vec![none_ended(), ok(), ok(), ok(), settling, ok()]).await;
+        let script = "import os; os.kill(os.getpid(), 15)";
+        let started = start_read(&old.pool, files.clone(), script).await;
+        let job = started["job_id"].as_str().unwrap().to_owned();
+        let place = format!("PATCH document/{COLLECTION}/{job}");
+        for event in [
+            "POST cursor",
+            "POST collection",
+            "POST document/hades_ingest_jobs",
+            &place,
+        ] {
+            old.event(event).await;
+        }
+        old.event("POST cursor").await;
+
+        // The child is gone and its marks are being settled: the tree is still held.
+        let mut early = Mock::new(vec![]).await;
+        let told = start_read(&early.pool, files.clone(), "pass").await;
+        assert!(told.to_string().contains("is running"), "{told}");
+        assert!(early.events.try_recv().is_err());
+
+        gate.notify_one();
+        assert_eq!(old.event(&place).await["unsettled"], "outside");
+        released(&job).await;
+
+        let page = |rows: Value| Reply::page(json!({"result": rows, "hasMore": false}));
+        let found = json!([{"job": job, "unsettled": "outside"}]);
+        let mut next = Mock::new(vec![
+            page(found),
+            page(json!([])),
+            ok(),
+            ok(),
+            ok(),
+            ok(),
+            // Its own marks, and how it ended.
+            page(json!([])),
+            ok(),
+        ])
+        .await;
+        let started = start_read(&next.pool, files, script).await;
+        next.event("POST cursor").await;
+        let settled = next.event("POST cursor").await;
+        assert_eq!(settled["bindVars"]["job"], job.as_str());
+        assert_eq!(next.event(&place).await, json!({"unsettled": null}));
+        next.event("POST collection").await;
+        next.event("POST document/hades_ingest_jobs").await;
+        let own = started["job_id"].as_str().unwrap();
+        let place = format!("PATCH document/{COLLECTION}/{own}");
+        for event in [&place, "POST cursor", &place] {
+            next.event(event).await;
+        }
+        released(own).await;
+        assert!(next.events.try_recv().is_err());
+    }
+
+    /// A row with `unsettled` is still owned for a moment. A read that could start in
+    /// that moment would pass over it, so the tree and the ownership end together.
+    #[tokio::test]
+    async fn marks_that_are_not_settled_hold_the_tree_as_long_as_the_job_is_owned() {
+        let _test = super::super::TEST_LOCK.lock().await;
+        let tree = std::path::Path::new("/private-fixture/unsettled");
+        let reservation = super::super::reserve(tree).unwrap();
+        let job = "a".repeat(32);
+        reservation.identify("fixture", &job).unwrap();
+        let mock = Mock::new(vec![ok()]).await;
+        let update = failed("fixture");
+        close(&mock.pool, &job, update, Some(OUTSIDE), &reservation).await;
+        assert!(super::super::owns("fixture", &job));
+        assert!(super::super::reserve(tree).is_err());
+        drop(reservation);
+        assert!(super::super::reserve(tree).is_ok());
+    }
+
     fn ok() -> Reply {
         Reply::page(json!({}))
+    }
+    /// The answer to the look for ended reads that each start of a read takes, when
+    /// there are none.
+    fn none_ended() -> Reply {
+        Reply::page(json!({"result": [], "hasMore": false}))
     }
     fn unavailable() -> Reply {
         Reply {

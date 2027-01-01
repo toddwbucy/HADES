@@ -815,10 +815,22 @@ mark to the user who has it now.
    For a database that is used on the shared login, name `hades` instead of
    `laptop`.
 2. In the clients file, set the client's `default_db` to `alpha_kb_check`. If the
-   database is named in the settings of the daemon or the viewer
-   (`/etc/hades/daemon.conf`, `/etc/hades/viewer.conf`), change it there.
-3. Restart the daemon, which reads the clients file at startup, and the viewer if
-   you changed its settings:
+   database is named in the settings of the daemon (`/etc/hades/daemon.conf`),
+   change it there.
+3. Only on a host that still runs the old `hades-viewer` unit: stop it, because it
+   would go on serving the damaged database. It reads the name of its database when it
+   starts.
+
+   ```sh
+   systemctl stop hades-viewer
+   ```
+
+   To keep it until it is
+   [removed](../../deploy/systemd/README.md#remove-the-old-viewer-from-the-backend-host),
+   set `HADES_VIEWER_DB` to `alpha_kb_check` in `/etc/hades/viewer.conf` and start it
+   again.
+4. [Take the owner's agents out](#keep-the-agents-out-until-the-recheck). Then
+   restart the daemon, which reads the clients file at startup:
 
    ```sh
    systemctl restart hades-daemon
@@ -857,6 +869,9 @@ old name. Between the two there is no such database.
    systemctl stop hades-daemon
    ```
 
+   While it is stopped,
+   [take the owner's agents out](#keep-the-agents-out-until-the-recheck).
+
 4. [Remove the damaged database by hand](#remove-a-database-by-hand), and read there
    what is different for this way. The name to remove is `alpha_kb`, and **not** the
    copy `alpha_kb_check` of step 1. There is no way back but the backup.
@@ -884,6 +899,76 @@ After either way, [check the grants](../mcp-deployment.md#check-the-grants). For
 user's database, `hades user list` does that, and `differs` must be empty for this
 user. After "Keep the copy" it names the owner's grant on the damaged database until
 you have closed that one.
+
+**The last step is the owner's.** The backup can hold conversations that the owner took
+out or made private since. Their computer does not notice the restore. So the owner runs
+this once, with their usual options, whichever way you took:
+
+```sh
+hades-viewer conversations --recheck
+```
+
+It removes what must stay away, and sends what is missing
+([After a restore](../frontend-workspace.md#after-a-restore)). When it has ended well,
+[put the agents back](#keep-the-agents-out-until-the-recheck).
+
+### Keep the agents out until the recheck
+
+Until the owner's recheck ends, the restored database can hold conversations that the
+owner has since made private. The owner's agents (the entries with `agent_of`) could
+read them. So take those entries out of the clients file before the daemon starts on
+the restored database, and put them back after the recheck. The daemon reads the file
+only when it starts. Keep the owner's own entry and its grant: the recheck goes
+through the daemon with them.
+
+This is about a user's own database. A database on the shared login has no agents,
+and these steps do not keep its other clients out.
+
+**Take them out.** In a root shell that is set up as for
+[`hades user`](../../deploy/systemd/README.md#users-one-account-and-one-database-for-each-client).
+Name your own clients file and users folder if they are elsewhere. First save the
+whole file, with its owner and mode. This must print `saved`. If it does not, stop:
+an earlier copy may be there, and it must not be written over.
+
+```sh
+export HADES_MCP_CLIENTS_FILE=/etc/hades/mcp-clients.yaml
+export HADES_MCP_USERS_DIR=/etc/hades/users
+test ! -e "$HADES_MCP_CLIENTS_FILE.with-agents" && cp -p "$HADES_MCP_CLIENTS_FILE" "$HADES_MCP_CLIENTS_FILE.with-agents" && echo saved
+```
+
+Then list the agents. Under `agents`, each one whose `agent_of` is the owner's entry
+must go:
+
+```sh
+hades user list --files-only -f json
+```
+
+Remove each of them by its name, here `reader`. Read `"success": true` each time:
+
+```sh
+hades user agent remove reader
+```
+
+On a host that has no users folder, `hades user` does not run. Delete each of those
+entries whole in an editor instead, and never only its `agent_of` line.
+
+**Do not use `hades user agent remove` alone, without the copy.** An entry holds the
+hash of the agent's token and of its certificate. Without the copy the agent needs a
+new entry and new credentials.
+
+**Put them back** after the recheck. The copy replaces the whole file. So until then,
+do not edit the clients file, and run no `hades user` command that changes something.
+Such a change would be lost.
+
+```sh
+mv /etc/hades/mcp-clients.yaml.with-agents /etc/hades/mcp-clients.yaml
+stat -c '%U:%G %a' /etc/hades/mcp-clients.yaml
+systemctl restart hades-daemon
+```
+
+On a standard install the second line prints `root:hades 640`. Use your own path in
+all three lines if the clients file is elsewhere. The agents' old tokens and
+certificates work again.
 
 ### Remove a database by hand
 
@@ -1107,7 +1192,9 @@ databases could take a name before its restore.
    database. Then [check the grants](../mcp-deployment.md#check-the-grants). For the
    users that `hades user` made, run `hades user list`: `differs` must be empty for
    each. It also tries the password in each password file.
-8. **Start the daemon,** last. If `HADES_DATABASE` is `_system`, there is nothing to
+8. **Start the daemon,** last. Before that,
+   [take out the agents](#keep-the-agents-out-until-the-recheck) of each user whose
+   database you restored. If `HADES_DATABASE` is `_system`, there is nothing to
    make: it exists on every server, and is never made or seeded by hand. If it
    names another database, and that one was in no backup, make it now with the two
    commands you left out, and its own name in place of `mcp_home`. Then go on with
@@ -1123,6 +1210,8 @@ databases could take a name before its restore.
      keep ([What is kept](#what-is-kept)).
 
    Copy out first whatever of these you want to keep.
+10. **Each user runs `hades-viewer conversations --recheck` once,** as at the end of
+    [4.5](#45-swap). When all of them have, put the agents back.
 
 ## 6. The drill
 

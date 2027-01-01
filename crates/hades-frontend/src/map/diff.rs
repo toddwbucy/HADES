@@ -1242,6 +1242,7 @@ pub(super) mod tests {
             private: list("a/diary"),
             closed: list("a/big"),
             open: list("a/.app"),
+            ..Settings::default()
         };
         let mut model = mapped(&before);
         let plan = run_kept(&mut model, &shut, &settings);

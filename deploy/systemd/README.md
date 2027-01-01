@@ -1255,13 +1255,12 @@ refusing database drop and every user or grant change, not the grant itself.
    gpasswd -d hades arangodb
    systemctl daemon-reload
    systemctl restart hades-daemon
-   systemctl try-restart hades-viewer
    ```
 
-   The viewer runs as `hades` too (see "The viewer on the backend host"), and a
-   running process keeps the groups it started with, so a viewer started before
-   the group removal could still open the server socket. `try-restart` does
-   nothing where the viewer is not running.
+   A host that still runs the old `hades-viewer` unit must
+   [remove it](#remove-the-old-viewer-from-the-backend-host) too. It runs as `hades`,
+   and a running process keeps the groups it started with, so a viewer started
+   before the group removal could still open the server socket.
 
    The extractor and trainer units carry no ArangoDB group in any install,
    because neither has an ArangoDB client. On a host that ran the older units,
@@ -1355,84 +1354,125 @@ non-zero without an `error_code` line. So a proxy that dies partway through a
 run leaves the job record failed but without `DATABASE_UNAVAILABLE`. Read
 the per-file errors in the run's output for the cause.
 
-## The viewer on the backend host (interim)
+## Install the front end on the laptop
 
-> This section describes the viewer from before g9 step 2. A newer `hades-viewer`
-> does not have the flags this unit passes, and it will not start here. Keep the
-> viewer binary that is installed on this host, and leave the `hades-viewer` line
-> out of an update, until g9's deploy step removes this unit.
+`hades-viewer` runs on your own machine. It is a client of the MCP endpoint. That
+machine needs no `hades` program, no ArangoDB and no ssh tunnel. The backend host
+runs no viewer.
 
-`hades-viewer.service` runs the graph viewer as a system unit next to the
-daemon, as user `hades` with the proxy groups. This is a stopgap until the
-viewer speaks MCP (g9): today it shells out to `hades`, which reads ArangoDB
-directly, and its guided reading uses the daemon's Unix socket, and neither
-of those crosses the network. So the viewer lives where the backend lives.
+The steps are in an order that locks nobody out. A person's entry lists a
+certificate only once the front end on that machine can present it.
 
-It binds `127.0.0.1:8088` only. The port is fixed on purpose, because the ssh
-tunnel must know it; with no `--bind` the viewer takes a new port at each start.
-The password file guards the viewer: it serves nothing without the password.
-That does not stop a page left in the browser on the same address (see
-[The address](../../docs/frontend-workspace.md#the-address)), because the browser
-sends the password for that page too. The browser also sends the saved password to
-any program that takes the port while the viewer or the tunnel is down, on this
-host or at the workstation's end of the tunnel, and that program can then read
-through the real viewer. A Unix-socket peer gets the admin ceiling,
-so this unit is never pointed at a LAN address. Reach it from a workstation
-through ssh:
+Before you start:
+
+- The backend's MCP endpoint listens on an address that the laptop can reach
+  (`--mcp-bind`, see [MCP deployment](../../docs/mcp-deployment.md)).
+- You are a [user](#users-one-account-and-one-database-for-each-client) with your own
+  account and database. The examples use the user `laptop` and its agent `reader`.
+
+### 1. Build and install the viewer, on the laptop
+
+It needs [rustup](https://rustup.rs), a C compiler, `pkg-config` and the OpenSSL 3
+headers ([Build the binary](../../docs/installation.md#1-build-the-binary) and the
+steps before it). From a checkout of this repository:
 
 ```bash
-ssh -N -L 127.0.0.1:8088:127.0.0.1:8088 <backend host>
-# then open http://127.0.0.1:8088/
+cargo install --path crates/hades-frontend --locked
 ```
 
-Setup, as root on the backend host, **only with a `hades-viewer` that was built from
-a commit before g9 step 2**. The block installs what is in `target/release`, and a newer
-build does not start with this unit:
+It installs `hades-viewer` alone, into Cargo's `bin` folder. To update, check out the
+newer code and run the same command.
+
+### 2. Make the identity folders, on the backend host
+
+Each client gets its own folder, with its own certificate, key and token. Claude
+Code gets an agent entry, and never your own entry. Run these as root, with the
+variables of [the runbook](#users-one-account-and-one-database-for-each-client) set:
+
+```sh
+export HADES_MCP_TLS_CERT=/etc/hades/mcp-tls.crt   # the certificate the daemon serves
+install -d -o root -g root -m 0700 /var/lib/hades-identities
+hades user agent add reader --of laptop --identity-dir /var/lib/hades-identities/reader
+```
+
+Restart the daemon. Carry the `reader` folder to the laptop as step 3 says, set up Claude
+Code with it (step 5) and make one tool call. The entry is new, so nothing that works today depends on it. This also
+shows that Claude Code presents its certificate to this endpoint.
+
+Then make your own folder. It gives your entry a new token too, so whatever uses the
+old token stops at the restart:
+
+```sh
+hades user rotate laptop --identity-dir /var/lib/hades-identities/laptop
+```
+
+Restart the daemon again. From now on your entry is refused without its certificate.
+Read [Turn it on without a lockout](../../docs/mcp-deployment.md#turn-it-on-without-a-lockout)
+for what each restart should show and the way back. Then carry the `laptop` folder over.
+
+### 3. Carry the folders to the laptop
+
+This is done twice: the `reader` folder before the test in step 2, and the `laptop`
+folder after your entry got its new token.
+
+Use a connection that nobody else can read. Keep the two folders apart. Give each to
+your own user, with mode `0700`. `client.crt`, `client.key` and `client.token` have
+mode `0600`. Delete a folder on the backend host once its client was seen to work.
+
+### 4. Start the viewer
 
 ```bash
-# <served-db>: the database the viewer shows. <reading-db>: must equal
-# HADES_DATABASE in /etc/hades/daemon.conf, since guided reading runs against
-# the daemon's own database. The two may differ.
-# One chain, so a failure at any step stops setup and the shell reports it
-# (status 1). Order: binary, config, unit and boot links, then stop the viewer
-# and confirm it is down, then the HTTP Basic password (any username), then
-# restart it and wait up to 30 seconds for it to answer. The viewer reads its
-# password once, at startup, so it is stopped before the file changes: a
-# failure at any point leaves either the old password with the old viewer, or
-# a stopped viewer, never a running one on a password the file no longer
-# holds. Restart, not start, so a second setup run that overlaps this one
-# still ends with the viewer on the last password written. The viewer checks
-# its reading database before it binds the port, so an answer on 8088 means
-# that check passed. The password goes straight into a file mktemp creates
-# (new, 0600), so it never reaches shell history and no older file's mode
-# applies to it, and it replaces the old one only if it is not empty.
-# Read it back with: sudo cat /etc/hades/viewer-password
-pw=
-install -m 0755 target/release/hades-viewer /usr/local/bin/ &&
-  printf 'HADES_VIEWER_DB=<served-db>\nHADES_VIEWER_READING_DB=<reading-db>\n' > /etc/hades/viewer.conf &&
-  chown root:hades /etc/hades/viewer.conf && chmod 0640 /etc/hades/viewer.conf &&
-  install -m 0644 deploy/systemd/hades-viewer.service /etc/systemd/system/ &&
-  systemctl enable arango-roproxy arango-rwproxy &&
-  systemctl daemon-reload &&
-  systemctl enable hades-viewer &&
-  systemctl stop hades-viewer &&
-  ! systemctl is-active --quiet hades-viewer &&
-  pw=$(mktemp /etc/hades/viewer-password.XXXXXX) &&
-  python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > "$pw" &&
-  [ -s "$pw" ] &&
-  chown root:hades "$pw" && chmod 0640 "$pw" &&
-  mv -f "$pw" /etc/hades/viewer-password && pw= &&
-  systemctl restart hades-viewer &&
-  timeout 30 sh -c 'until curl -s -o /dev/null http://127.0.0.1:8088/; do sleep 1; done' ||
-  { [ -n "$pw" ] && rm -f -- "$pw"; echo 'viewer setup stopped at the step above (see journalctl -u hades-viewer)' >&2; false; }
+hades-viewer serve --mcp-endpoint https://<backend-host>:10443/mcp \
+  --identity-dir <laptop-identity-folder>
 ```
 
-If `HADES_VIEWER_READING_DB` differs from the daemon's `HADES_DATABASE`, the
-viewer exits at startup with `reading daemon database does not match viewer
-configuration`, and setup stops when the 30-second wait runs out.
+It prints one link. Open it in a browser on the laptop. `HADES_MCP_ENDPOINT` and
+`HADES_IDENTITY_DIR` give the same two settings. There is no unit file for it: each
+start prints a new link. See
+[Knowledge workspace](../../docs/frontend-workspace.md#start-the-workspace).
 
-Do not also run a user-level viewer on the workstation: it has no backend to
-read, and both would want port 8088 on the tunnel's local end.
+### 5. Set up Claude Code
+
+Claude Code uses the agent's folder, not yours.
+
+- Set `NODE_EXTRA_CA_CERTS`, `CLAUDE_CODE_CLIENT_CERT` and `CLAUDE_CODE_CLIENT_KEY`
+  to `endpoint.crt`, `client.crt` and `client.key`
+  ([Claude Code](../../docs/mcp-deployment.md#claude-code)).
+- Register the endpoint with the headers helper
+  [`deploy/client/hades-mcp-headers`](../client/hades-mcp-headers), and give it the
+  agent's `client.token`:
+
+  ```bash
+  claude mcp add-json hades '{"type":"http","url":"https://<backend-host>:10443/mcp","headersHelper":"<checkout>/deploy/client/hades-mcp-headers <agent-identity-folder>/client.token"}' --scope user
+  ```
+
+Both folders belong to your user on the laptop. Two entries stop an accident and a
+confused agent. They do not stop a hostile program that runs as you.
+
+### 6. Check both
+
+Make one tool call from Claude Code, and open a document in the viewer. The backend's
+log shows a `mcp tool call` line with `caller=reader` and one with `caller=laptop`.
+
+When every entry of the clients file lists a certificate and each client was seen to
+work, turn on `--mcp-require-client-certs`
+([the last part of the roll-in](../../docs/mcp-deployment.md#turn-it-on-without-a-lockout)).
+
+### Remove the old viewer from the backend host
+
+Skip this on a host that never ran `hades-viewer.service`. Do it after the viewer on
+the laptop works. As root:
+
+```sh
+systemctl disable --now hades-viewer &&
+  rm -f /etc/systemd/system/hades-viewer.service /usr/local/bin/hades-viewer \
+    /etc/hades/viewer.conf /etc/hades/viewer-password &&
+  systemctl daemon-reload
+ss -ltn 'sport = :8088'
+```
+
+The last command must list no socket. On the laptop, end the old
+`ssh -L 127.0.0.1:8088:...` command and take it out of any script that starts it.
 
 ## Backups and the plain export
 

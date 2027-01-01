@@ -37,6 +37,7 @@ context for the whole session, so the surface has to earn its size.
 | `home_list` / `home_apply` | page and change the stored map of a client's home folder, only for a [client with its own account](#the-home-map). An agent entry reads it and does not change it |
 | `home_choose` / `home_put` | choose what is read from the home folder, and take the front end's copy of a chosen file, for the same clients. Both are refused to an agent entry |
 | `home_ingest` / `home_forget` | read the chosen files into the client's database, and remove what was read from files that are gone or not chosen, for the same clients. Both are refused to an agent entry, a dry run too |
+| `conversation_put` / `conversation_forget` | store and remove parts of the client's own conversations with an agent, for the same clients. Both are refused to an agent entry, a dry run too |
 
 The eleven workspace tools are listed for every client. The three that read are
 open to every client. The others write scratch space in the caller's own database,
@@ -58,7 +59,8 @@ not replace authored rows. An authored edge can become dangling if an ingested
 endpoint is later deleted. `home_apply` writes only the three collections of the
 home map, and `home_choose` only its choices. `home_put` writes a kept copy and
 marks its row. `home_ingest` writes the rows that it reads from chosen files, and
-`home_forget` removes only such rows. The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
+`home_forget` removes only such rows. `conversation_put` and `conversation_forget` write
+and remove only parts of conversations, with their passages and links. The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
 section describes the remaining source and adapter ownership boundaries.
 A client whose entry is an [agent entry](#agent-entries) can change only
 workspaces, and none of the above.
@@ -105,14 +107,13 @@ Run the opt-in workflow check on the HADES host, with an explicit **new** databa
 name under a configured provisioning prefix and an allowed local source directory.
 It creates that database, so `--token-file` must hold the token of a
 `tier: provision` client without an `arango_user`. A client with its own database
-account creates none and cannot pass it: use the
+account creates none and cannot pass it. The script stops at its first step, says
+why, and writes nothing. Use the
 [account client check](#check-an-account-client) for that one. With
 `--mcp-require-accounts` every client has an account or is an agent of one, and an
 agent provisions nothing, so this check cannot run at all, and steps 1 and 2 of
-the account client check are what remains. The check
-presents no client certificate, so that client's entry must list none and
-`--mcp-require-client-certs` must be off (see
-[Client certificates](#client-certificates)).
+the account client check are what remains. When the entry lists a certificate, give
+the script [the certificate and its key](#certificates-for-the-check-scripts) too.
 
 ```bash
 python3 scripts/check_mcp_workflow.py \
@@ -495,9 +496,10 @@ gets the same two refusals, about its user's database.
 One that holds none gets `this client holds no database`, and a `tier: read`
 client that holds one is stopped by its tier first.
 
-The ten provisioning writes (`db_schema_init`, `kg_create`, `kg_add_node`,
+The twelve provisioning writes (`db_schema_init`, `kg_create`, `kg_add_node`,
 `kg_add_edge`, `reading_propose`, `home_apply`, `home_choose`, `home_put`,
-`home_ingest` and `home_forget`) need `tier: provision` and land only in the client's own database. A call that names another database gets
+`home_ingest`, `home_forget`, `conversation_put` and `conversation_forget`) need
+`tier: provision` and land only in the client's own database. A call that names another database gets
 the "not held" refusal above. The service layer checks again and would refuse
 with `'{command}' runs only in this client's own database '{own}'; '{name}' is not it`.
 A `tier: provision` client still needs the endpoint started with provisioning
@@ -517,7 +519,8 @@ one row for each folder and file, with names, sizes and times and no file
 content. The map is in the client's own database.
 
 - `home_list` works for either tier, and for an [agent](#agent-entries) of the client.
-- `home_apply`, `home_choose`, `home_put`, `home_ingest` and `home_forget` need
+- `home_apply`, `home_choose`, `home_put`, `home_ingest`, `home_forget`,
+  `conversation_put` and `conversation_forget` need
   `tier: provision` on the
   client's entry, and an endpoint
   started with provisioning on (`--mcp-db-prefix` and `--mcp-ingest-root`). A
@@ -526,6 +529,11 @@ content. The map is in the client's own database.
   forgotten, with its user's credential.
 - A client without an account that gets past its tier is refused with
   `ACCESS_DENIED` and `the home map is held only for a client with its own database account, and this connection has none`.
+
+`conversation_put` and `conversation_forget` take the user's talks with Claude Code from
+[`hades-viewer conversations`](frontend-workspace.md#read-your-claude-conversations). The
+endpoint logs neither the text nor the names in a call. What the front end did not
+recognize as a secret is in the text, in the user's own database and in its backups.
 
 A new database has no collections for the map. Both calls then fail with
 `NOT_FOUND` and a message that starts with
@@ -546,12 +554,20 @@ The shared `hades` login cannot do this: it must hold `none` on that database
 
 The command refuses a database that is in use. That means one of these
 collections already holds a row: `documents`, `chunks`, `embeddings`,
-`home_folders`, `home_files`, `home_choices`, `home_contains_edges` or
-`home_reading_edges`. The refusal names the collection. Rows in the `codebase_*`
+`home_folders`, `home_files`, `home_choices`, `home_contains_edges`,
+`home_reading_edges`, `conversations`, `pull_requests` or one of the three
+`conversation_*_edges`. The refusal names the collection. Rows in the `codebase_*`
 collections do not count, so a database that holds only ingested code needs
-nothing more. For a database that is in use, add `--force`. Collections and
-graphs that exist are then kept, a missing lookup index is added, and no document
-outside `hades_schema` is written. In `hades_schema`, the rows of this file replace
+nothing more. For a database that is in use, add `--force`. One that got the file before
+the conversations were in it needs that once more. Collections and graphs that exist are
+then kept, a missing lookup index is added, and no document outside `hades_schema` is
+written. A named graph that exists, such as `home_map`, gets the edge definitions that it
+lacks, so that a walk by the graph follows the links of conversations. No definition or
+vertex collection of it is removed or changed. One with the same edge collection and other
+vertex collections is left as it is, and the output names it under
+`named_graph_edges_differing`. Under a proxy-only deployment the proxy refuses the adding
+of a definition, so the apply passes, names it under `named_graph_edges_missing` and warns
+that a walk by the graph does not follow that edge. In `hades_schema`, the rows of this file replace
 those with the same key, with or without `--force`. The `relation_order` of a
 schema applied before is one of them.
 
@@ -863,9 +879,25 @@ check, and so does an answer.
 The report holds no URL, path or token. The exit code is 0 for a pass, 1 for a
 failed check and 2 for a bad argument or file.
 
-The script presents no [client certificate](#client-certificates). The entry of
-each token it uses must list no `cert_sha256`, and
-`--mcp-require-client-certs` must be off.
+For an entry that lists a certificate, give the script
+[that client's certificate and key](#certificates-for-the-check-scripts). Each value
+starts with the name from `--client`:
+
+```bash
+python3 scripts/check_mcp_account_wall.py --url https://<lan-ip>:10443/mcp \
+  --ca-file <endpoint-certificate> \
+  --client laptop=laptop_kb=<laptop-token-file> \
+  --client-cert-file laptop=<laptop-identity-folder>/client.crt \
+  --client-key-file laptop=<laptop-identity-folder>/client.key \
+  --client reader=reader_kb=<reader-token-file> \
+  --client-cert-file reader=<reader-identity-folder>/client.crt \
+  --client-key-file reader=<reader-identity-folder>/client.key
+```
+
+A retired token is then tried once with each client's certificate, and each try must
+get the 401. One limit: the endpoint also gives the 401 to a live token that comes
+with the wrong certificate. So the 401 proves that a token is retired only when its
+entry lists no certificate, or is one of the `--client` entries.
 
 #### Check an account client
 
@@ -1105,10 +1137,27 @@ and `0` turn it off, case does not matter, and any other value stops startup. It
 also needs `--mcp-bind` in the same way: with `HADES_MCP_BIND` unset, setting it
 (even to `false`) stops the daemon at startup.
 
+##### Certificates for the check scripts
+
 `scripts/check_mcp_workflow.py`, `scripts/check_retrieval_eval.py` and
-`scripts/check_mcp_account_wall.py` present no certificate. Each entry whose token
-they use must list no `cert_sha256`, and the flag must stay off, until the scripts
-can present one.
+`scripts/check_mcp_account_wall.py` present a certificate when they are given one.
+
+| Option | What it names |
+|---|---|
+| `--client-cert-file` | the client's certificate, `client.crt` |
+| `--client-key-file` | its key, `client.key` |
+
+- Give both or neither. Without them the script presents no certificate. That works
+  only while the entry lists none and `--mcp-require-client-certs` is off.
+- `check_mcp_account_wall.py` has several clients, so each value is `NAME=FILE`.
+- A key file that group or others can read is refused. So is a key with a passphrase.
+- No message shows a token or a key.
+
+A client with its own database account can run
+`check_retrieval_eval.py` on its own database without `--ingest`. The questions name
+documents by the keys that an ingest by path gives. A database that was filled
+through the [home map](#the-home-map) has other keys, and its text questions count as
+misses.
 
 #### What a refused client sees
 
@@ -1568,11 +1617,12 @@ hades daemon \
   --mcp-ingest-root <allowed-source-root>
 ```
 
-Twelve tools are Provisioning tier: `create_database`, `db_schema_init`,
+Fourteen tools are Provisioning tier: `create_database`, `db_schema_init`,
 `ingest_start`, `kg_create`, `kg_add_node`, `kg_add_edge`, `reading_propose`,
-`home_apply`, `home_choose`, `home_put`, `home_ingest` and `home_forget` (`DaemonCommand::access_tier`,
+`home_apply`, `home_choose`, `home_put`, `home_ingest`, `home_forget`,
+`conversation_put` and `conversation_forget` (`DaemonCommand::access_tier`,
 `crates/hades-core/src/dispatch.rs`).
-`ingest_status` is Agent tier, so any client may poll a job. All twelve are
+`ingest_status` is Agent tier, so any client may poll a job. All fourteen are
 advertised on every endpoint and authorized on none by default, so a client
 without provisioning gets `ACCESS_DENIED` naming the tier the tool needs
 rather than concluding the capability does not exist. An [agent entry](#agent-entries)
