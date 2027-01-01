@@ -58,6 +58,23 @@ Run   { "running": bool, "part": "map" | "choose" | "send" | "read" | "remove" |
 
 `confirmed` must be true when `remove.unmapped + remove.not_embedded` is above 0, else `CONFIRM`. An id that is not of the last plan, or a disk, settings file or stored map that changed since, gives `PLAN_OLD`.
 
+### The contract, settled after Task 2
+
+Where this differs from the text above, this counts.
+
+1. **A settings file without `mapped`.** The answer of `marks` has `"first": bool`, true in that case. The marks then say what the stored map holds now: its open folders at the top are in `mapped`, and the folders with a choice are in `embedded`. With an empty map there are no marks. The page says "Your first Ingest here makes the map follow these marks."
+2. **The question** comes whenever a folder is taken off the map or a file is removed. `confirmed` must be true when `map.take_off`, `remove.unmapped` or `remove.not_embedded` is above 0, or `remove_gone` or `with_links` is true.
+3. **Linked documents.** The backend tells of links only for what no choice covers any more, so the count is there after the run that took the mark off. `Plan.remove` has `"linked": n`: documents that no mark covers and that stay because of a link. The body of `ingest` has `"with_links": bool`. The page lists them with a checkbox of its own in the question, which is off. `linked` above 0 makes Ingest available, as `gone` does. The question also says: "A document that somebody linked to stays, and is listed here afterwards. Taking a folder off the map removes it with its links."
+4. **A folder on another disk** takes no mark from above, as a hidden one. So for `hidden` and `other_disk` rows an entry that says the same as the one above is kept. The server uses the same rule.
+5. **`by_type`** places are not in `embedded` or `not_embedded`, and the run leaves their choices alone while the folder is mapped.
+6. **Folders above a key folder** may be marked. The server adds each key folder that lies below a mark to `not_mapped` itself, and `list` shows it with the lock `keys`. So no mark reaches one.
+7. **`--no-folders`.** `/api/start` has `"folders": bool`. The link on the first page is hidden until it is true.
+8. `Run` has `"notes": [text]`. `Row` has `"failed": n`, the files below it that could not be read, as far as the stored map tells.
+9. `map.add` and `map.take_off` count folders. All of `embed.files` and `remove` count files.
+10. A refusal always has its `code`. `PLAN_OLD` and `RUNNING` are 409, `CONFIRM` and `BAD_PLACE` are 400. `plan` may take up to five minutes, and the page sets no shorter limit of its own.
+11. `other_disk` is true only for the folder where the other disk starts. The answer of `marks` has `"other_disks": [place]`: those of the marked places, and of the folders above one, that start another disk. So the page keeps their entries before it has listed them.
+12. `Plan` has `"linked": [place]`, the first 100 of the documents that `remove.linked` counts. The page lists them in the question, and says how many more there are.
+
 ---
 
 ### Task 1: The settings and the walk

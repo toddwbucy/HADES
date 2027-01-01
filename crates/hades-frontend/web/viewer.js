@@ -139,6 +139,8 @@ async function start() {
   }
   state.db = data.database;
   document.getElementById("db-name").textContent = data.database;
+  // A viewer started with --no-folders has no folder screen to link to.
+  document.getElementById("folders-link").hidden = !data.folders;
   document.title = `${data.database} · HADES`;
   const names = data.graphs.map((g) => g.name);
   state.graphName = names.includes(deepLink.graph) ? deepLink.graph : names[0] || null;

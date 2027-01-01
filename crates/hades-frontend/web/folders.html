@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/hades-logo.png">
+<title>Folders · HADES</title>
+<link rel="stylesheet" href="/folders.css">
+</head>
+<body>
+<header>
+  <a class="brand" href="/"><img src="/hades-logo.png" alt="HADES"></a>
+  <a href="/">Back to the graph</a>
+  <span id="db-name"></span>
+</header>
+<main>
+  <h1>Folders</h1>
+  <p><b>Map</b> puts the names of a folder, and of all in it, into the graph.<br>
+    <b>Embed</b> also reads the files, so that search finds them.</p>
+  <p>Nothing happens until you press Ingest. Your marks are saved then.</p>
+  <p id="first" hidden>Your first Ingest here makes the map follow these marks.</p>
+  <div id="notice" role="alert" hidden></div>
+  <p id="said" class="unseen" role="status"></p>
+  <section id="run" tabindex="-1" aria-label="Ingest" hidden></section>
+  <section id="missing" aria-label="Marks on folders that are not there" hidden></section>
+  <label class="mark" for="show-hidden"><input type="checkbox" id="show-hidden"><span>Show hidden folders</span></label>
+  <ul id="tree" aria-label="Folders of your home"></ul>
+</main>
+<footer>
+  <div id="question" role="alertdialog" aria-labelledby="question-title" aria-describedby="question-warning" hidden>
+    <h2 id="question-title"></h2>
+    <div id="question-lines"></div>
+    <div id="gone-part" hidden>
+      <p id="gone-text"></p>
+      <label class="mark" for="gone-box"><input type="checkbox" id="gone-box"><span>Remove the gone files too</span></label>
+    </div>
+    <div id="links-part" hidden>
+      <p id="links-text"></p>
+      <ul id="links-list" tabindex="0" aria-label="Linked documents"></ul>
+      <label class="mark" for="links-box"><input type="checkbox" id="links-box"><span>Remove these documents too, with their links</span></label>
+    </div>
+    <p id="question-warning"><b>This is permanent. Only a backup brings it back.</b></p>
+    <button type="button" id="answer-no">No, go back</button>
+    <button type="button" id="answer-yes">Ingest</button>
+  </div>
+  <div id="way" hidden></div>
+  <div id="notes"></div>
+  <p id="todo" role="status"></p>
+  <button type="button" id="ingest" disabled>Ingest</button>
+</footer>
+<script src="/folders-model.js"></script>
+<script src="/folders.js"></script>
+</body>
+</html>
