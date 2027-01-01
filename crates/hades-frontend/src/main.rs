@@ -55,7 +55,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serve the viewer on this machine, and print the link that opens it.
+    /// Serve the viewer and the folder screen on this machine, and print the link
+    /// that opens them.
     Serve(ServeArgs),
     /// Map the home folder into the user's own database over MCP. It sends
     /// names, sizes and times, and no file content. `map choose` names what is

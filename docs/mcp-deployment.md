@@ -1037,10 +1037,11 @@ no other process uses that entry: an agent on the same machine gets an entry of 
 own, for example `reader`. Then the daemon's log tells them apart, and one can be
 taken away without the other.
 
-`hades-viewer serve` only reads, and shows the one database that the entry holds. It
-needs no provisioning. `hades-viewer map`, with `choose` and `upload`, writes the map of
-the home folder and sends the chosen files. It needs the tier `provision`. Both use one
-identity folder.
+`hades-viewer serve` shows the one database that the entry holds. Reading needs no
+provisioning. Its [folder screen](frontend-workspace.md#choose-your-folders-on-the-page)
+writes, and so does `hades-viewer map`, with `choose` and `upload`: they write the map of
+the home folder and send the chosen files. Writing needs the tier `provision`. All use
+one identity folder. `hades-viewer serve --no-folders` only reads.
 
 The page in the browser sees neither the token nor the key. It talks to `hades-viewer`
 on loopback, which talks to this endpoint. See

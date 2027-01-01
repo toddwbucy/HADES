@@ -141,7 +141,8 @@ in the database and stays, and the daemon and the two MCP tools work as before. 
 
 ## Current graph-workspace boundaries
 
-The page reads and never writes. Editing, embedding submission, job progress, durable
+The reading page never writes. Only [the folder screen](#choose-your-folders-on-the-page)
+does. Editing in the graph, durable
 conversation sessions, automatic agent notifications, and live change subscriptions
 remain future work. Copying a reference does not trigger agent execution. Reload the
 page to see changes made elsewhere; the map then starts from the address bar's object.
@@ -162,6 +163,79 @@ limits](viewer-limits.md). The page's texts for a refusal:
 | This database has no index for finding the passages of a document or file. | the operator applies a schema file to the database, `config/schemas/codebase.yaml` or, with a home map, `config/schemas/home.yaml`. Until then a search hit opens its document, and no text can be read |
 | This is too large to show here. | the reply is over the endpoint's limit |
 | a text with a code in brackets, such as `(REFUSED)` | the endpoint's own answer. Ask the backend's operator |
+
+## Choose your folders on the page
+
+This page is for choosing what goes into your graph. You do not need the commands
+below for it.
+
+**Open it**
+
+1. Start the viewer and open the link, as in [Start the workspace](#start-the-workspace).
+2. Press **Choose folders**, at the top of the page.
+
+You see the folders of your home folder. Press **▶** to see the folders inside one.
+Tick **Show hidden folders** to see the ones whose name starts with a dot.
+
+**Mark**
+
+Each folder has two boxes.
+
+- **Map** puts the names into your graph. No file content is sent.
+- **Embed** also sends the files and reads them, so that search finds them.
+
+A mark counts for all that is inside the folder. You can take one folder out again:
+untick its box. A hidden folder, and a folder on another disk, takes no mark from
+above. Tick it on its own.
+
+Nothing happens while you tick. The line at the bottom, **To do**, says what would
+happen.
+
+Your first Ingest makes the map hold **only** what you marked. What was on the map
+before and has no mark comes off it. The page asks you first.
+
+**Ingest**
+
+Press **Ingest**. When something would be removed, a question opens.
+
+- **No, go back** changes nothing.
+- **Yes, ingest and remove** does it. **It is permanent. Only a backup brings it back.**
+  See [Deleting is permanent](#deleting-is-permanent).
+
+The question can have two more boxes. Both are off until you tick them.
+
+- **Remove the gone files too**: files that you deleted on your disk, and that the
+  database still holds.
+- **Remove these documents too, with their links**: documents that stay because
+  somebody linked to them.
+
+You can close the page while Ingest runs. It goes on while the viewer runs.
+
+**A mark on a folder that is not there**
+
+The page lists it. If it is on a disk that is not connected, connect it first.
+Else press **Take the mark off**.
+
+**Folders that you cannot mark**
+
+- A folder that your settings file names as `private` or `closed`.
+- A folder that holds keys: `.ssh`, `.gnupg`, `.aws`, `.kube`, `.password-store`,
+  `.local/share/keyrings`, `.mozilla` and `.config/hades`.
+- `.claude`, except its `plans` folder and the `memory` folder of each project.
+- Build output and ignored folders, such as `node_modules`.
+- A folder that cannot be read.
+
+One limit: a folder with keys that was never under a mark, and that you rename or
+move into a marked folder, is not recognised.
+
+**Where your marks are kept**
+
+The **Map** marks are two lists in your [settings file](#what-is-private-the-settings-file):
+`mapped` and `not_mapped`. The page writes them at Ingest and keeps the file of
+before as `map.yaml.before`. `hades-viewer map` follows the same two lists. The
+**Embed** marks are kept in your database, as with `map choose`.
+
+**To leave this screen out**, start with `hades-viewer serve --no-folders`.
 
 ## Map the home folder
 

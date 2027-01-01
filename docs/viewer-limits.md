@@ -19,6 +19,9 @@ smaller one counts.
 | Embedding vectors | never sent to the page |
 | After SIGINT or SIGTERM | answers under way get 3 seconds, then the process ends with code 0 |
 
+The folder screen has its own bounds: a request body of 1 MiB, 2,000 marks in it, and
+300 seconds for one route. One Ingest runs at a time.
+
 A list or a text that is cut says so in the page. A neighborhood that reached 100
 connections says that there may be more, because the endpoint does not tell whether it
 stopped there. A slot is free again when its answer is there, when the route's time is
