@@ -37,6 +37,7 @@ context for the whole session, so the surface has to earn its size.
 | `home_list` / `home_apply` | page and change the stored map of a client's home folder, only for a [client with its own account](#the-home-map). An agent entry reads it and does not change it |
 | `home_choose` / `home_put` | choose what is read from the home folder, and take the front end's copy of a chosen file, for the same clients. Both are refused to an agent entry |
 | `home_ingest` / `home_forget` | read the chosen files into the client's database, and remove what was read from files that are gone or not chosen, for the same clients. Both are refused to an agent entry, a dry run too |
+| `conversation_put` / `conversation_forget` | store and remove parts of the client's own conversations with an agent, for the same clients. Both are refused to an agent entry, a dry run too |
 
 The eleven workspace tools are listed for every client. The three that read are
 open to every client. The others write scratch space in the caller's own database,
@@ -58,7 +59,8 @@ not replace authored rows. An authored edge can become dangling if an ingested
 endpoint is later deleted. `home_apply` writes only the three collections of the
 home map, and `home_choose` only its choices. `home_put` writes a kept copy and
 marks its row. `home_ingest` writes the rows that it reads from chosen files, and
-`home_forget` removes only such rows. The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
+`home_forget` removes only such rows. `conversation_put` and `conversation_forget` write
+and remove only parts of conversations, with their passages and links. The [Data Ownership](codebase-graph-ontology.md#8-data-ownership)
 section describes the remaining source and adapter ownership boundaries.
 A client whose entry is an [agent entry](#agent-entries) can change only
 workspaces, and none of the above.
@@ -494,9 +496,10 @@ gets the same two refusals, about its user's database.
 One that holds none gets `this client holds no database`, and a `tier: read`
 client that holds one is stopped by its tier first.
 
-The ten provisioning writes (`db_schema_init`, `kg_create`, `kg_add_node`,
+The twelve provisioning writes (`db_schema_init`, `kg_create`, `kg_add_node`,
 `kg_add_edge`, `reading_propose`, `home_apply`, `home_choose`, `home_put`,
-`home_ingest` and `home_forget`) need `tier: provision` and land only in the client's own database. A call that names another database gets
+`home_ingest`, `home_forget`, `conversation_put` and `conversation_forget`) need
+`tier: provision` and land only in the client's own database. A call that names another database gets
 the "not held" refusal above. The service layer checks again and would refuse
 with `'{command}' runs only in this client's own database '{own}'; '{name}' is not it`.
 A `tier: provision` client still needs the endpoint started with provisioning
@@ -516,7 +519,8 @@ one row for each folder and file, with names, sizes and times and no file
 content. The map is in the client's own database.
 
 - `home_list` works for either tier, and for an [agent](#agent-entries) of the client.
-- `home_apply`, `home_choose`, `home_put`, `home_ingest` and `home_forget` need
+- `home_apply`, `home_choose`, `home_put`, `home_ingest`, `home_forget`,
+  `conversation_put` and `conversation_forget` need
   `tier: provision` on the
   client's entry, and an endpoint
   started with provisioning on (`--mcp-db-prefix` and `--mcp-ingest-root`). A
@@ -525,6 +529,11 @@ content. The map is in the client's own database.
   forgotten, with its user's credential.
 - A client without an account that gets past its tier is refused with
   `ACCESS_DENIED` and `the home map is held only for a client with its own database account, and this connection has none`.
+
+`conversation_put` and `conversation_forget` take the user's talks with Claude Code from
+[`hades-viewer conversations`](frontend-workspace.md#read-your-claude-conversations). The
+endpoint logs neither the text nor the names in a call. What the front end did not
+recognize as a secret is in the text, in the user's own database and in its backups.
 
 A new database has no collections for the map. Both calls then fail with
 `NOT_FOUND` and a message that starts with
@@ -545,12 +554,20 @@ The shared `hades` login cannot do this: it must hold `none` on that database
 
 The command refuses a database that is in use. That means one of these
 collections already holds a row: `documents`, `chunks`, `embeddings`,
-`home_folders`, `home_files`, `home_choices`, `home_contains_edges` or
-`home_reading_edges`. The refusal names the collection. Rows in the `codebase_*`
+`home_folders`, `home_files`, `home_choices`, `home_contains_edges`,
+`home_reading_edges`, `conversations`, `pull_requests` or one of the three
+`conversation_*_edges`. The refusal names the collection. Rows in the `codebase_*`
 collections do not count, so a database that holds only ingested code needs
-nothing more. For a database that is in use, add `--force`. Collections and
-graphs that exist are then kept, a missing lookup index is added, and no document
-outside `hades_schema` is written. In `hades_schema`, the rows of this file replace
+nothing more. For a database that is in use, add `--force`. One that got the file before
+the conversations were in it needs that once more. Collections and graphs that exist are
+then kept, a missing lookup index is added, and no document outside `hades_schema` is
+written. A named graph that exists, such as `home_map`, gets the edge definitions that it
+lacks, so that a walk by the graph follows the links of conversations. No definition or
+vertex collection of it is removed or changed. One with the same edge collection and other
+vertex collections is left as it is, and the output names it under
+`named_graph_edges_differing`. Under a proxy-only deployment the proxy refuses the adding
+of a definition, so the apply passes, names it under `named_graph_edges_missing` and warns
+that a walk by the graph does not follow that edge. In `hades_schema`, the rows of this file replace
 those with the same key, with or without `--force`. The `relation_order` of a
 schema applied before is one of them.
 
@@ -1600,11 +1617,12 @@ hades daemon \
   --mcp-ingest-root <allowed-source-root>
 ```
 
-Twelve tools are Provisioning tier: `create_database`, `db_schema_init`,
+Fourteen tools are Provisioning tier: `create_database`, `db_schema_init`,
 `ingest_start`, `kg_create`, `kg_add_node`, `kg_add_edge`, `reading_propose`,
-`home_apply`, `home_choose`, `home_put`, `home_ingest` and `home_forget` (`DaemonCommand::access_tier`,
+`home_apply`, `home_choose`, `home_put`, `home_ingest`, `home_forget`,
+`conversation_put` and `conversation_forget` (`DaemonCommand::access_tier`,
 `crates/hades-core/src/dispatch.rs`).
-`ingest_status` is Agent tier, so any client may poll a job. All twelve are
+`ingest_status` is Agent tier, so any client may poll a job. All fourteen are
 advertised on every endpoint and authorized on none by default, so a client
 without provisioning gets `ACCESS_DENIED` naming the tier the tool needs
 rather than concluding the capability does not exist. An [agent entry](#agent-entries)

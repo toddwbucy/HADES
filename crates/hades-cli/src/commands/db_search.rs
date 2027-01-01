@@ -7,10 +7,11 @@
 //! in `dispatch::handlers::db_query` so the CLI and the remote surfaces
 //! cannot drift apart. See #187.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use hades_core::config::HadesConfig;
 use hades_core::db::ArangoPool;
+use hades_core::db::search_filter::{Filter, FilterValue, Scalar};
 use hades_core::db::vector_rank::Ranking;
 use hades_core::dispatch::{self, DaemonCommand};
 
@@ -28,6 +29,7 @@ pub async fn run_query(
     structural: bool,
     figure_limit: u32,
     exact: bool,
+    filter: Option<Filter>,
     format: &str,
 ) -> Result<()> {
     let fmt = OutputFormat::parse(format)?;
@@ -60,12 +62,32 @@ pub async fn run_query(
             // out-of-range value with the same error the daemon and MCP give.
             figure_limit: Some(figure_limit),
             ranking: if exact { Ranking::Exact } else { Ranking::Auto },
+            filter,
         },
     )
     .await?;
 
     output::print_output("db.query", data, &fmt);
     Ok(())
+}
+
+/// The conditions of a search from `--filter field=value` or `--filter-json` (g16).
+pub fn parse_filter(pairs: &[String], json: Option<&str>) -> Result<Option<Filter>> {
+    if let Some(json) = json {
+        let filter = serde_json::from_str(json).context("--filter-json")?;
+        return Ok(Some(filter));
+    }
+    let mut filter = Filter::new();
+    for pair in pairs {
+        let Some((field, value)) = pair.split_once('=') else {
+            bail!("--filter takes FIELD=VALUE, and '{pair}' has no '='");
+        };
+        let value = FilterValue::Is(Scalar::Text(value.to_owned()));
+        if filter.insert(field.to_owned(), value).is_some() {
+            bail!("--filter names '{field}' twice; --filter-json takes a list of values");
+        }
+    }
+    Ok((!filter.is_empty()).then_some(filter))
 }
 
 /// The `HADES_DEFAULT_COLLECTION` profile name, if the environment names one.
@@ -82,6 +104,22 @@ fn default_collection_from_env() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::parse_filter;
+    use serde_json::json;
+
+    #[test]
+    fn a_filter_of_the_command_line() {
+        let pairs = |given: &[&str]| given.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let made = parse_filter(&pairs(&["project=HADES", "title=a=b"]), None).unwrap();
+        assert_eq!(json!(made), json!({"project": "HADES", "title": "a=b"}));
+        assert!(parse_filter(&[], None).unwrap().is_none());
+        let made = parse_filter(&[], Some(r#"{"kind": {"not": "conversation"}}"#)).unwrap();
+        assert_eq!(json!(made), json!({"kind": {"not": "conversation"}}));
+        assert!(parse_filter(&pairs(&["project"]), None).is_err());
+        assert!(parse_filter(&pairs(&["a=1", "a=2"]), None).is_err());
+        assert!(parse_filter(&[], Some("[1]")).is_err());
+    }
+
     /// The env var must not be read anywhere the daemon can reach.
     ///
     /// `db.query` runs in-process for the CLI *and* inside the shared daemon and

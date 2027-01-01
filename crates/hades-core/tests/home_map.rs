@@ -87,7 +87,16 @@ async fn home_yaml_applies_to_an_empty_database() {
             .map(|d| d["collection"].as_str().unwrap())
             .collect();
         relations.sort_unstable();
-        assert_eq!(relations, ["home_contains_edges", "home_reading_edges"]);
+        assert_eq!(
+            relations,
+            [
+                "conversation_file_edges",
+                "conversation_part_edges",
+                "conversation_pull_edges",
+                "home_contains_edges",
+                "home_reading_edges",
+            ]
+        );
 
         // An empty map is not "in use", so a second apply needs no force.
         let again = schema_apply::apply(
