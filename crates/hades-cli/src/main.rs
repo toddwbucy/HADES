@@ -985,6 +985,8 @@ fn run() -> anyhow::Result<()> {
             rerank,
             figure_limit,
             exact,
+            ref filter,
+            ref filter_json,
             ..
         }) => {
             if rerank {
@@ -994,6 +996,7 @@ fn run() -> anyhow::Result<()> {
                 eprintln!("hint: use --hybrid and/or --structural for improved ranking");
                 process::exit(1);
             }
+            let filter = commands::db_search::parse_filter(filter, filter_json.as_deref())?;
             init_tracing();
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(commands::db_search::run_query(
@@ -1005,6 +1008,7 @@ fn run() -> anyhow::Result<()> {
                 structural,
                 figure_limit,
                 exact,
+                filter,
                 &format,
             ))
         }

@@ -11,7 +11,6 @@ description = "Async graph-aware batch prefetcher for training integration"
 hades-core = { path = "../hades-core" }
 hades-proto = { path = "../hades-proto" }
 safetensors.workspace = true
-memmap2.workspace = true
 rand.workspace = true
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }

@@ -2,7 +2,7 @@
 //!
 //! Serializes [`GraphData`] plus edge splits and negative samples into
 //! the [safetensors](https://huggingface.co/docs/safetensors) format.
-//! The file can be memory-mapped for zero-copy reads by the training loop.
+//! The trainer reads that file; [`MappedGraph`] reads it back on this side.
 //!
 //! ## Safetensors layout
 //!
@@ -29,7 +29,6 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use memmap2::Mmap;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use safetensors::tensor::{Dtype, SafeTensors, TensorView};
@@ -611,41 +610,39 @@ pub fn serialize_graph_for_inference(graph: &GraphData) -> Result<Vec<u8>, Tenso
     Ok(bytes)
 }
 
-/// Write inference-only safetensors to disk (atomic write).
+/// Replace `path` with `bytes`, mode 0644, through a temp file of its own.
 ///
-/// Uses a unique temp file in the target directory to avoid collisions
-/// with concurrent writers, then atomically persists to the final path.
+/// The temp file has a fresh name and is opened exclusively, so a link planted
+/// in the folder is never followed and two writers never share a file (#334).
+///
+/// The mode is set on the open file before the rename, never by path after it.
+/// The training service runs as another account and must read these files via
+/// `LoadGraph`, and `NamedTempFile` creates them 0600. World-read is deliberate:
+/// unless the checkpoint folder is setgid to the service group, that bit is the
+/// only thing that lets the service read them. 0640 would break
+/// `graph-embed` there.
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), TensorError> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(std::io::Error::from)?;
+    Ok(())
+}
+
+/// Write inference-only safetensors to disk (atomic write).
 pub fn serialize_graph_for_inference_to_file(
     path: &Path,
     graph: &GraphData,
 ) -> Result<(), TensorError> {
     let bytes = serialize_graph_for_inference(graph)?;
-
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(&bytes)?;
-    tmp.flush()?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(std::io::Error::from)?;
-
-    // `NamedTempFile` creates the file mode 0600 (owner-only). The training
-    // service runs as a separate user and must *read* this file via LoadGraph,
-    // so widen it to 0644. Without this, cross-user `graph-embed update` fails
-    // at LoadGraph with a permission error surfaced as FileNotFoundError.
-    //
-    // World-read (0o004) is deliberate, not drift: when the CLI user's group
-    // doesn't match the service's (the common case, unless the checkpoint dir
-    // is setgid to the service group), the world bit is the *only* thing that
-    // lets the service read the file. The sibling training artifact
-    // (`serialize_to_file` via `File::create`, typically 0664) is likewise
-    // world-readable. Restricting to 0640 would reintroduce this bug. The file
-    // is a transient inference graph in the checkpoint dir; its node features
-    // already live in the database the operator can read.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))?;
-    }
+    write_atomically(path, &bytes)?;
 
     info!(
         path = %path.display(),
@@ -658,9 +655,8 @@ pub fn serialize_graph_for_inference_to_file(
 
 /// Serialize a graph to a safetensors file on disk.
 ///
-/// Uses atomic write semantics: data is written to a temporary file in the
-/// same directory, flushed, then renamed to the target path. This prevents
-/// concurrent `MappedGraph::open()` from seeing a partial file.
+/// Uses atomic write semantics, so `MappedGraph::open()` never sees a partial
+/// file.
 pub fn serialize_to_file(
     path: &Path,
     graph: &GraphData,
@@ -669,15 +665,7 @@ pub fn serialize_to_file(
     config: &SplitConfig,
 ) -> Result<(), TensorError> {
     let bytes = serialize_graph(graph, split, neg, config)?;
-
-    // Write to a temp file, then atomically rename
-    let tmp_path = path.with_extension("safetensors.tmp");
-    let mut file = fs::File::create(&tmp_path)?;
-    file.write_all(&bytes)?;
-    file.flush()?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp_path, path)?;
+    write_atomically(path, &bytes)?;
 
     info!(
         path = %path.display(),
@@ -689,43 +677,29 @@ pub fn serialize_to_file(
 }
 
 // ---------------------------------------------------------------------------
-// Memory-mapped reader
+// Reader
 // ---------------------------------------------------------------------------
 
-/// Memory-mapped safetensors file for zero-copy tensor access.
+/// A safetensors file read into memory, with typed accessors.
 ///
-/// The file is mapped into memory and tensors are accessed as byte slices
-/// without copying. The `MappedGraph` holds the mmap and provides typed
-/// accessors for the training loop.
-///
-/// # Safety
-///
-/// The underlying file must not be modified or truncated while the map is
-/// active. External modification can cause SIGBUS or undefined behavior.
-/// [`serialize_to_file`] uses atomic write (write-to-tmp + rename) to
-/// reduce risk, but concurrent non-atomic writers or file truncation can
-/// still corrupt the mapping. For full safety, use exclusive file locking
-/// or open a read-only snapshot.
+/// It owns a copy of the file. It was a memory map behind a safe `open`, so a
+/// later write or truncation of the file was undefined behavior (#334). The
+/// name stays because it is part of the crate's interface.
 pub struct MappedGraph {
-    mmap: Mmap,
+    bytes: Vec<u8>,
 }
 
 impl MappedGraph {
-    /// Open a safetensors file via memory mapping.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure the file is not concurrently modified.
-    /// See [`MappedGraph`] for details.
+    /// Read a safetensors file.
     pub fn open(path: &Path) -> Result<Self, TensorError> {
-        let file = fs::File::open(path)?;
-        let mmap = unsafe { Mmap::map(&file)? };
-        Ok(Self { mmap })
+        Ok(Self {
+            bytes: fs::read(path)?,
+        })
     }
 
     /// Get the raw safetensors data.
     fn data(&self) -> &[u8] {
-        &self.mmap
+        &self.bytes
     }
 
     /// Parse the safetensors header and access tensors.
@@ -1436,5 +1410,52 @@ mod tests {
         assert_eq!(split.val_idx.len(), 20);
         assert_eq!(split.test_idx.len(), 20);
         assert_eq!(split.train_idx.len(), 60);
+    }
+
+    #[test]
+    fn test_opened_graph_does_not_follow_later_writes() {
+        use std::io::{Seek, SeekFrom};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.safetensors");
+        let graph = test_graph();
+        serialize_graph_for_inference_to_file(&path, &graph).unwrap();
+        let opened = MappedGraph::open(&path).unwrap();
+        let before = opened.read_u32_tensor("edge_src").unwrap();
+
+        // Overwrite the whole file in place, as a writer that does not rename.
+        let len = fs::metadata(&path).unwrap().len() as usize;
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(&vec![0xff; len]).unwrap();
+        file.sync_all().unwrap();
+
+        assert_eq!(opened.read_u32_tensor("edge_src").unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_writes_do_not_follow_a_planted_link_and_are_readable() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other-file");
+        fs::write(&other, b"keep me").unwrap();
+        // The temp name the writer used to take.
+        symlink(&other, dir.path().join("graph.safetensors.tmp")).unwrap();
+        let graph = test_graph();
+        let trained = dir.path().join("graph.safetensors");
+        let inferred = dir.path().join("inference.safetensors");
+
+        prepare_and_serialize(&trained, &graph, &SplitConfig::default()).unwrap();
+        serialize_graph_for_inference_to_file(&inferred, &graph).unwrap();
+
+        assert_eq!(fs::read(&other).unwrap(), b"keep me");
+        // The trainer is another account and has to read both files.
+        for path in [&trained, &inferred] {
+            let meta = fs::symlink_metadata(path).unwrap();
+            assert!(meta.is_file(), "{}", path.display());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+        }
     }
 }

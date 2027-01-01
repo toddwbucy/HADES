@@ -34,7 +34,9 @@ pub enum SchemaCmd {
 
         /// Skip the in-use guard. Allows applying to a database that
         /// already has data in declared collections; existing
-        /// documents are overwritten by `_key`.
+        /// documents are overwritten by `_key`. A named graph that exists
+        /// gets the edge definitions that it lacks; none of its own is
+        /// removed or changed.
         #[arg(short = 'y', long)]
         force: bool,
     },

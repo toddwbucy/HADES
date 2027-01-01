@@ -239,7 +239,7 @@ fn check_private(path: &Path, meta: &Metadata) -> anyhow::Result<()> {
 /// The path is looked up once. The type, the owner, the mode and the content
 /// all come from that one handle, as for the backend's password files (s34): a
 /// check on the path says nothing about the file a later open finds.
-fn read_checked(
+pub(crate) fn read_checked(
     path: &Path,
     cap: u64,
     check: impl FnOnce(&Metadata) -> anyhow::Result<()>,

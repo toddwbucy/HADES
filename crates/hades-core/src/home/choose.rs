@@ -297,7 +297,7 @@ async fn edit(
 ///
 /// Sent straight to the cursor endpoint, because `query::query` sets no memory
 /// limit. One value is one batch, so no cursor stays open on the server.
-pub(super) async fn statement(
+pub(crate) async fn statement(
     db: &ArangoPool,
     aql: &str,
     bind: Value,

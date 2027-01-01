@@ -9,6 +9,7 @@
       "documents": 2,
       "chunks": 3,
       "embeddings": 3,
+      "filter_fields": ["source_rel"],
       "recent": [
         {
           "_key": "paper_a",
@@ -26,6 +27,7 @@
       "documents": 1,
       "chunks": 2,
       "embeddings": 2,
+      "filter_fields": ["language"],
       "recent": [
         {"_key": "src_search_rs", "title": null, "processing_timestamp": null}
       ]

@@ -6,6 +6,7 @@ pub mod code;
 #[cfg(test)]
 mod command_table;
 pub mod config;
+pub mod conversations;
 pub mod daemon_client;
 pub mod db;
 pub mod dispatch;

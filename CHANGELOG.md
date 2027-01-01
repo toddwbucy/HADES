@@ -25,8 +25,44 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   connection, and gives up on scanned detection for a page with over 16 MiB of content
   or 1,024 nested graphics states (that PDF converts with OCR `auto`).
 
+### Security
+
+- The embedder, the trainer and the adapter are tighter (#331, #334). The legacy
+  embedder loads the model from this machine only, so a first install fetches it
+  once by hand ([installation](docs/installation.md#fetch-the-embedding-model-once)),
+  and it refuses a request body over 64 MiB with `PE_REQUEST_TOO_LARGE`. The
+  trainer unit has its own cache folder and can no longer write under
+  `/var/cache/hades`. The services need PyTorch 2.6 or later, and `make install`
+  applies the model constraints. The units write no core dumps. The WeaverTools
+  adapter ignores proxy settings. Graph files are written through a private temp
+  file. An installed host changes by the steps in
+  [deploy/systemd](deploy/systemd/README.md#upgrade-a-host-to-the-offline-embedder-and-the-confined-trainer).
+
 ### Added
 
+- `hades-viewer conversations` (g16): the talk of the user's Claude Code sessions goes into
+  the user's own database, as documents that a search finds, with links to the files of
+  the home map and to pull requests. Private paths and recognized secrets are taken out
+  before anything is sent. Two new entries of the settings file, `secrets` and
+  `conversations`, name files whose values are taken out and the folder of the sessions.
+  A run sends only what is new, `--dry-run` and `--show` look first, and `forget` takes a
+  conversation out for good. A folder that is made private later takes its conversations
+  out at the next run. What the settings held back once stays held back when they
+  change, until `--again` names the conversation. `--recheck` follows a restore of
+  the database.
+- `conversation_put` and `conversation_forget`, two MCP tools and daemon commands (g16).
+  Both need the user's own login. `config/schemas/home.yaml` has five more collections for
+  them, and a database that holds an older version needs
+  `hades schema apply config/schemas/home.yaml --force` once.
+- `hades schema apply --force` adds the edge definitions that a named graph which exists
+  lacks, so an older database gets the conversation links in its graph `home_map` (g16).
+  It removes and changes none. Without `--force` the graph is left alone and the output
+  names what is missing.
+- A search can filter by any field that the database's schema declares in `lookup_fields`:
+  `filter` in `db_query`, and `--filter` and `--filter-json` in `hades db query` (g16). One
+  value, any of some values, not, and a range. `orient` lists the fields as
+  `filter_fields`. A filtered search ranks every matching vector exactly.
+- `lookup_fields` of a schema file takes a list field, written as `tags[*]` (g16).
 - The three MCP check scripts present a client certificate (g9 step 4, s46):
   `check_mcp_workflow.py`, `check_retrieval_eval.py` and `check_mcp_account_wall.py`
   take `--client-cert-file` and `--client-key-file`. The account check takes one pair
