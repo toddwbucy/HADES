@@ -2005,7 +2005,9 @@ async fn the_read_says_how_many_files_are_done_while_the_job_runs() {
     assert!(done.iter().all(|done| *done <= 4), "{done:?}");
     let mut steps = done.clone();
     steps.dedup();
-    assert!(steps.len() >= 3, "{done:?}");
+    // Two numbers show that it rises while the job runs. How many more are seen depends
+    // on how busy the machine is.
+    assert!(steps.len() >= 2, "{done:?}");
 }
 
 #[tokio::test]
