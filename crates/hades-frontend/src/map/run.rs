@@ -7,7 +7,7 @@ use anyhow::Context;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::diff::{Kept, diff, hash_candidates};
+use super::diff::{Kept, Plan, diff, hash_candidates};
 use super::open::{open_entry, open_root};
 use super::settings::Settings;
 use super::upload::hash;
@@ -28,9 +28,9 @@ const SMALL_REMOVAL: u64 = 4;
 /// Whether a run takes so much off the map that it is more likely a mistake: more
 /// than half of it, or anything at all when the mapped folder is empty.
 ///
-/// Both numbers are without the rows that the settings take off the map.
+/// Both numbers are without the rows that the settings make private or closed.
 /// Privacy wins over this stop: a name that is private now must not stay because
-/// nobody reads the log of a timer.
+/// nobody reads the log of a timer. A row that only loses its mark counts.
 fn is_large_removal(gone: u64, present: u64, empty: bool) -> bool {
     (gone > SMALL_REMOVAL && gone > present / 2) || (empty && gone > 0)
 }
@@ -42,6 +42,24 @@ fn is_large_removal(gone: u64, present: u64, empty: bool) -> bool {
 fn is_large_taking_back(files: u64, read: u64) -> bool {
     const MANY: u64 = 100;
     files >= MANY || is_large_removal(files, read, false)
+}
+
+/// What a plan takes away, of which the large removal is judged: the rows that go
+/// for another reason than private and closed, and the present rows without those.
+fn judged_removal(plan: &Plan, stored: &Stored) -> (u64, u64) {
+    let present = stored.rows.iter().filter(|row| row.present).count() as u64;
+    let mut ops = Ops::default();
+    ops.count(&plan.ops);
+    let gone = ops.gone - plan.by_settings - plan.gone_before;
+    (gone, present - plan.by_settings)
+}
+
+/// Whether a run with this plan stops before it sends anything, unless the large
+/// removal is accepted.
+pub(crate) fn would_stop(walk: &Walk, plan: &Plan, stored: &Stored) -> bool {
+    let (gone, present) = judged_removal(plan, stored);
+    // One entry is the mapped folder itself.
+    is_large_removal(gone, present, walk.entries.len() <= 1)
 }
 
 /// What the person is told then, after "it would".
@@ -56,8 +74,8 @@ fn large_removal(gone: u64, present: u64, by_settings: u64) -> String {
     format!(
         "take {gone} of the {present} folders and files off the stored map{others}. That is \
          right only if they are meant to go. Likely causes: a disk or a network folder that is \
-         not mounted now, a --root that is not the folder mapped before, or a large folder that \
-         was deleted or is ignored now. If it is meant, add --allow-large-removal"
+         not mounted now, a --root that is not the folder mapped before, a large folder that \
+         was deleted or is ignored now, or an entry of mapped that is misspelled. If it is meant, add --allow-large-removal"
     )
 }
 
@@ -294,6 +312,17 @@ pub struct Asked {
     pub allow_large_removal: bool,
     /// Gets a line for the person before something is sent.
     pub tell: Option<fn(&str)>,
+    /// The most that may go, for a person who was told before. A run that would
+    /// take more stops before it sends anything.
+    pub no_more_than: Option<Removal>,
+}
+
+/// What a run takes off the map: the rows that go, and the files that were read and
+/// lose their text for the settings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Removal {
+    pub gone: u64,
+    pub read: u64,
 }
 
 /// Brings the stored map in step with `walk`.
@@ -379,11 +408,12 @@ async fn passes<B: MapBackend>(
         // One entry is the mapped folder itself.
         let empty = walk.entries.len() <= 1;
         let by_settings = plan.by_settings;
-        let (gone, others) = (
-            ops.gone - by_settings - plan.gone_before,
-            present - by_settings,
-        );
-        let stops = !asked.allow_large_removal && is_large_removal(gone, others, empty);
+        let (gone, others) = judged_removal(&plan, &stored);
+        let stops = !asked.allow_large_removal && would_stop(walk, &plan, &stored);
+        let takes = Removal {
+            gone: ops.gone,
+            read: plan.taken_back,
+        };
         let stop_text = large_removal(gone, others, by_settings);
         summary.kept = plan.kept.iter().map(|kept| kept.rows).sum();
         summary.kept_in = plan.kept;
@@ -404,6 +434,13 @@ async fn passes<B: MapBackend>(
             !stops,
             "this run stopped before it sent these changes, because it would {stop_text}. Add \
              --dry-run to look first"
+        );
+        anyhow::ensure!(
+            asked
+                .no_more_than
+                .is_none_or(|most| takes.gone <= most.gone && takes.read <= most.read),
+            "this run stopped before it sent anything, because more would go than was said. \
+             Look again at what it would do"
         );
         let read = stored.rows.iter().filter(|row| row.is_read()).count() as u64;
         if let Some(tell) = asked.tell
@@ -883,11 +920,13 @@ pub(super) mod tests {
         dry_run: false,
         allow_large_removal: false,
         tell: None,
+        no_more_than: None,
     };
     const DRY: Asked = Asked {
         dry_run: true,
         allow_large_removal: false,
         tell: None,
+        no_more_than: None,
     };
 
     pub(in crate::map) async fn map_with(
@@ -1865,8 +1904,8 @@ pub(super) mod tests {
         assert_in_no_request(&backend, &["unmarked"]);
     }
 
-    /// As a folder that was made private: what was read of it goes too, and neither
-    /// the stop for a large removal nor the count of deleted files sees it.
+    /// As a folder that was made private, what was read of it goes too and is no
+    /// deleted file. It counts for the stop, which a private one does not.
     #[tokio::test]
     async fn a_folder_that_lost_its_mark_leaves_no_row() {
         let dir = tempfile::tempdir().unwrap();
@@ -1885,9 +1924,14 @@ pub(super) mod tests {
         let dry = run(&backend, &walk(root, &settings), &settings, DRY)
             .await
             .unwrap();
-        assert_eq!(dry.would_stop, Some(false));
+        assert_eq!(dry.would_stop, Some(true));
         assert!(dry.would_take_back > Some(0));
-        let summary = map_with(&backend, root, &settings).await;
+        let accepted = Asked {
+            allow_large_removal: true,
+            ..REAL
+        };
+        let seen = walk(root, &settings);
+        let summary = run(&backend, &seen, &settings, accepted).await.unwrap();
         assert_eq!(summary.stored, 2);
         assert_eq!(summary.gone_and_read, 0);
         let stored = backend.model.borrow().stored();
@@ -1928,26 +1972,108 @@ pub(super) mod tests {
     }
 
     /// A folder that is not mapped and that was renamed is not listed any more, and
-    /// its rows still know it.
+    /// its rows still know it. What was read of it goes, and stays no gone file.
     #[tokio::test]
     async fn a_row_of_a_folder_that_is_not_mapped_goes_by_its_identity() {
+        for made_again in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            put(root, "Docs/before/x.md", "text");
+            let backend = InMemory::new();
+            let settings = marked(&["Docs"], &[]);
+            map_with(&backend, root, &settings).await;
+            backend.model.borrow_mut().set_read("Docs/before/x.md");
+            std::fs::rename(root.join("Docs/before"), root.join("Docs/after")).unwrap();
+            if made_again {
+                put(root, "Docs/before/y.md", "text");
+            }
+            backend.applies.borrow_mut().clear();
+            let settings = marked(&["Docs"], &["Docs/after"]);
+            let summary = map_with(&backend, root, &settings).await;
+            assert_eq!(summary.gone_and_read, 0, "{made_again}");
+            let stored = backend.model.borrow().stored();
+            assert!(
+                !stored.rows.iter().any(|row| row.name == "x.md"),
+                "{made_again}"
+            );
+            assert_in_no_request(&backend, &["after"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_stored_below_a_folder_that_cannot_be_read_stays_on_the_way() {
+        if is_superuser() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        put(root, "Docs/before/x.md", "text");
+        put(dir.path(), "a/b/c/x.md", "text");
         let backend = InMemory::new();
-        let settings = marked(&["Docs"], &[]);
-        map_with(&backend, root, &settings).await;
-        std::fs::rename(root.join("Docs/before"), root.join("Docs/after")).unwrap();
-        put(root, "Docs/before/y.md", "text");
+        let settings = marked(&["a/b/c"], &[]);
+        map_with(&backend, dir.path(), &settings).await;
+        backend.model.borrow_mut().set_read("a/b/c/x.md");
+        let _locked = Locked::new(dir.path().join("a/b"));
+        let summary = map_with(&backend, dir.path(), &settings).await;
+        assert_eq!((summary.sent.ops.gone, summary.stored), (0, 4));
+    }
+
+    /// A misspelled entry of `mapped` would take all that was read, and for good.
+    #[tokio::test]
+    async fn rows_that_lose_their_mark_count_for_the_large_removal_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        for number in 0..9 {
+            put(dir.path(), &format!("Documents/f{number}"), "text");
+        }
+        put(dir.path(), "kept/a", "text");
+        let backend = InMemory::new();
+        map_with(&backend, dir.path(), &marked(&["Documents", "kept"], &[])).await;
+        backend.model.borrow_mut().set_read("Documents/f0");
         backend.applies.borrow_mut().clear();
-        let settings = marked(&["Docs"], &["Docs/after"]);
-        map_with(&backend, root, &settings).await;
-        let stored = backend.model.borrow().stored();
-        assert!(
-            !stored.rows.iter().any(|row| row.name == "x.md"),
-            "{:?}",
-            stored.rows.len()
-        );
-        assert_in_no_request(&backend, &["after"]);
+        for settings in [
+            marked(&["Documnets", "kept"], &[]),
+            marked(&["Documents", "kept"], &["Documents"]),
+        ] {
+            let seen = walk(dir.path(), &settings);
+            let dry = run(&backend, &seen, &settings, DRY).await.unwrap();
+            assert_eq!(dry.would_stop, Some(true));
+            let error = run(&backend, &seen, &settings, REAL).await.unwrap_err();
+            assert!(
+                error.to_string().contains("--allow-large-removal"),
+                "{error}"
+            );
+            assert!(backend.applies.borrow().is_empty());
+        }
+        // Private ones stop nothing, as before.
+        let settings = Settings {
+            private: vec!["Documents".into()],
+            ..marked(&["Documents", "kept"], &[])
+        };
+        let summary = map_with(&backend, dir.path(), &settings).await;
+        assert_eq!(summary.stored, 2);
+    }
+
+    #[tokio::test]
+    async fn a_run_takes_no_more_than_was_said() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a/x", "text");
+        put(dir.path(), "a/y", "text");
+        let backend = InMemory::new();
+        map(&backend, dir.path()).await;
+        std::fs::remove_file(dir.path().join("a/x")).unwrap();
+        std::fs::remove_file(dir.path().join("a/y")).unwrap();
+        backend.applies.borrow_mut().clear();
+        let settings = Settings::default();
+        let seen = walk(dir.path(), &settings);
+        let asked = Asked {
+            no_more_than: Some(Removal { gone: 1, read: 0 }),
+            ..REAL
+        };
+        let error = run(&backend, &seen, &settings, asked).await.unwrap_err();
+        assert!(error.to_string().contains("more would go"), "{error}");
+        assert!(backend.applies.borrow().is_empty());
+        let asked = Asked {
+            no_more_than: Some(Removal { gone: 2, read: 0 }),
+            ..REAL
+        };
+        run(&backend, &seen, &settings, asked).await.unwrap();
     }
 }

@@ -65,7 +65,9 @@ pub(crate) async fn choose<B: MapBackend>(
         let mut places = Vec::new();
         for (names, number) in paths.iter().zip(1..) {
             let private = is_private(settings, names);
-            let unmarked = settings.place(&names.join("/")) == Place::Off;
+            // A folder that is only the way holds nothing that could be read, and a
+            // choice on the home folder would cover every mark.
+            let unmarked = settings.place(&names.join("/")) != Place::On;
             // One that was chosen before it became private, or lost its mark, can
             // still be taken back.
             anyhow::ensure!(
@@ -322,6 +324,27 @@ mod tests {
         choose(&backend, &settings, &paths, &remove).await.unwrap();
         let paths = [names("Papers/a.pdf"), names("Papers")];
         let asked = Choosing::default();
+        choose(&backend, &settings, &paths, &asked).await.unwrap();
+    }
+
+    /// Nothing is read of a folder that is only the way, and a choice on the home
+    /// folder would cover every mark.
+    #[tokio::test]
+    async fn a_folder_on_the_way_cannot_be_chosen() {
+        let (_dir, backend) = mapped().await;
+        let settings = Settings {
+            mapped: Some(vec!["Papers/deep".into()]),
+            ..Settings::default()
+        };
+        for paths in [[names("Papers")], [Vec::new()]] {
+            let asked = Choosing::default();
+            let error = choose(&backend, &settings, &paths, &asked).await;
+            let error = format!("{:#}", error.unwrap_err());
+            assert!(error.contains("path 1 has no mark"), "{error}");
+        }
+        assert!(backend.chooses.borrow().is_empty());
+        let asked = Choosing::default();
+        let paths = [names("Papers/deep")];
         choose(&backend, &settings, &paths, &asked).await.unwrap();
     }
 }

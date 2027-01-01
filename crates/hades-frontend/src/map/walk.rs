@@ -22,7 +22,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use ignore::gitignore::Gitignore;
 
 use super::rules::{Dialect, Global, Level, global_rules, ignored, in_repo, parse_rules};
-use super::settings::{GIT_FOLDER, Identity, Marked, Place, Settings, folder_if_there, identity};
+use super::settings::{GIT_FOLDER, Identity, Marked, Place, Settings, identity, may_be_there};
 use super::{SKIP_DIRS, read_capped};
 
 /// The longest name the map takes, in bytes.
@@ -254,6 +254,7 @@ fn walk_through(
         .context("the folder to map cannot be read")?;
     anyhow::ensure!(meta.is_dir(), "the folder to map is not a folder");
     let marked = mark(&root)?;
+    let settings = &*settings.with_apart(&marked.apart);
 
     let mut told = Told::default();
     for config in &global.includes {
@@ -682,8 +683,8 @@ impl Walker<'_> {
             return Ok(false);
         }
         for mark in self.settings.marks_below(rel) {
-            let found = folder_if_there(&self.root, mark);
-            if found.map_err(|error| Stop::Failed(error.into()))?.is_some() {
+            let found = may_be_there(&self.root, mark);
+            if found.map_err(|error| Stop::Failed(error.into()))? {
                 return Ok(false);
             }
         }
@@ -2785,5 +2786,84 @@ mod tests {
         ] {
             assert!(paths(&walk).contains(&path.to_owned()), "{path}");
         }
+    }
+
+    /// Renamed, the folder would go on the map under its marked parent. So does one
+    /// that is renamed while the walk is under way.
+    #[test]
+    fn a_folder_of_not_mapped_that_is_gone_stops_the_walk() {
+        let dir = a_home();
+        let settings = marks(&["Docs"], &["Docs/letters"]);
+        let rename = || {
+            fs::rename(
+                dir.path().join("Docs/letters"),
+                dir.path().join("Docs/post"),
+            )
+        };
+        let mut calls = 0;
+        let mark = &mut |root: &Path| {
+            calls += 1;
+            if calls == 2 {
+                rename().unwrap();
+            }
+            settings.check_folders(root)
+        };
+        let open = &mut open_ignore_file;
+        let walked = walk_with(dir.path(), &settings, Global::none(), open, mark);
+        let error = format!("{:#}", walked.unwrap_err());
+        assert!(error.contains("entry 1 of not_mapped"), "{error}");
+        let error = refusal(dir.path(), &settings);
+        assert!(error.contains("entry 1 of not_mapped"), "{error}");
+        assert!(!error.contains("letters"), "{error}");
+    }
+
+    /// Marking more below a disk must not close it: the way to the mark is open, and a
+    /// disk takes no mark from above.
+    #[test]
+    fn a_disk_on_the_way_to_a_mark_shows_only_the_way() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [
+            "a/disk/sub/x.md",
+            "a/disk/file.md",
+            "a/disk/other/y.md",
+            "a/z.md",
+        ] {
+            put(dir.path(), file, "text");
+        }
+        let settings = marks(&["a", "a/disk/sub"], &[]);
+        // As the settings' check gives it where `a/disk` starts another disk.
+        let mark = &mut |_: &Path| {
+            Ok(Marked {
+                apart: vec!["a/disk".into()],
+                ..Marked::default()
+            })
+        };
+        let open = &mut open_ignore_file;
+        let walk = walk_with(dir.path(), &settings, Global::none(), open, mark).unwrap();
+        assert_eq!(
+            paths(&walk),
+            ["a", "a/disk", "a/disk/sub", "a/disk/sub/x.md", "a/z.md"]
+        );
+        let other = marks(&["a", "a/disk/sub"], &[]);
+        let other = Settings {
+            apart: vec!["a/disk".into()],
+            ..other
+        };
+        assert_eq!(verdict("disk", "a/disk", 2, 1, &other), Verdict::Open);
+    }
+
+    /// A folder that cannot be looked into now may still hold the mark.
+    #[test]
+    fn a_way_through_a_folder_that_cannot_be_read_is_not_dropped() {
+        if is_superuser() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a/b/c/x.md", "text");
+        let settings = marks(&["a/b/c"], &[]);
+        let _locked = Locked::new(dir.path().join("a/b"));
+        let walk = try_map(dir.path(), &settings).unwrap();
+        assert_eq!(paths(&walk), ["a", "a/b"]);
+        assert_eq!(closed(&walk, "a/b"), Some("unreadable"));
     }
 }

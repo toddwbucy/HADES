@@ -1,6 +1,7 @@
 //! The user's settings for the map (g13 step 1). They stay on the machine,
 //! because they decide what leaves it.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::Metadata;
 use std::io::{self, ErrorKind};
@@ -32,9 +33,13 @@ use crate::mcp_client::{check_not_writable, check_owner, effective_user};
 ///   stops. An entry for a folder that was deleted must be taken out. The one
 ///   exception is a `private` folder that this user may not look at, such as
 ///   another user's mount: it is known by its name alone.
-/// - An entry of `mapped` or `not_mapped` that names no folder stops nothing. The
+/// - An entry of `mapped` that names no folder stops nothing: it maps nothing. The
 ///   folder screen writes them, and a folder can be deleted or renamed since.
 ///   `not_mapped` stands only beside `mapped`.
+/// - An entry of `not_mapped` below a folder of `mapped` that is there must name
+///   something that is there. If not, the run stops, as for `private`: a renamed
+///   folder would go on the map under its marked parent. The nearest entry of
+///   `mapped` above it counts. One that names a file keeps that file here.
 /// - A `.git` folder is not taken in `private` or `closed`, and neither is its
 ///   `info`. The folder that holds the `.git` is.
 /// - A comment stands on a line of its own, or after a value in quotes. A name
@@ -42,7 +47,7 @@ use crate::mcp_client::{check_not_writable, check_owner, effective_user};
 ///   `!` or `&`, which YAML reads as a mark and not as a part of the name.
 ///
 /// The fields hold the paths with those backslashes taken out.
-#[derive(Debug, Default, PartialEq, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     /// Hidden folders, and folders on another file system, to map all the same.
@@ -67,6 +72,10 @@ pub struct Settings {
     /// The folder of Claude Code's sessions, when it is not `.claude/projects`. It is
     /// written as an entry of `secrets` is.
     pub conversations: Option<String>,
+    /// Not of the file: the places that [`Marked::apart`] found, once a caller has put
+    /// them here.
+    #[serde(skip)]
+    pub(crate) apart: Vec<String>,
 }
 
 /// Reads the settings file, or gives the empty settings when none is named.
@@ -268,8 +277,8 @@ impl Settings {
     /// folder, which is `""` for that folder itself.
     ///
     /// The nearest folder at or above it that one of the two lists names decides, and
-    /// with none it is off. A hidden folder takes no mark from above. In both lists, a
-    /// folder is off.
+    /// with none it is off. A hidden folder takes no mark from above, and neither does
+    /// one of [`Settings::disks_on_the_way`]. In both lists, a folder is off.
     pub(crate) fn place(&self, rel: &str) -> Place {
         let Some(mapped) = &self.mapped else {
             return Place::On;
@@ -280,7 +289,7 @@ impl Settings {
         for name in rel.split('/').filter(|name| !name.is_empty()) {
             end += usize::from(end > 0) + name.len();
             let path = &rel[..end];
-            on &= !name.starts_with('.');
+            on &= !name.starts_with('.') && !names(&self.apart, path);
             if names(&self.not_mapped, path) {
                 on = false;
             } else if names(mapped, path) {
@@ -336,10 +345,22 @@ impl Settings {
     /// A private folder that the system will not show to this user has no
     /// identity here. The walk skips it by its name, before it looks at it.
     ///
-    /// An entry of `not_mapped` that names no folder stops nothing. One that does
-    /// gives its identity, as a private one does.
+    /// An entry of `not_mapped` that names a folder gives its identity, as a private
+    /// one does. One in doubt is an error ([`Settings::not_mapped_in_doubt`]).
     pub(super) fn check_folders(&self, root: &Path) -> anyhow::Result<Marked> {
         let mut marked = self.check_private_and_closed(root)?;
+        let doubt = self.not_mapped_in_doubt(root);
+        if let Some(index) = doubt
+            .context("the settings: an entry of not_mapped cannot be read")?
+            .first()
+        {
+            anyhow::bail!(
+                "the settings: entry {} of not_mapped is not there, and the marked folder above \
+                 it is. It may have a new name, which would go on the map. Correct the entry, or \
+                 take it off the list if the folder is gone",
+                index + 1
+            );
+        }
         for (index, entry) in self.not_mapped.iter().enumerate() {
             let found = folder_if_there(root, entry).with_context(|| {
                 let number = index + 1;
@@ -351,6 +372,71 @@ impl Settings {
             }
         }
         Ok(marked)
+    }
+
+    /// The places in `not_mapped`, by their index, that name nothing although the
+    /// marked folder above them is there. The folder that was meant would go on the map.
+    pub(crate) fn not_mapped_in_doubt(&self, root: &Path) -> io::Result<Vec<usize>> {
+        let mut doubt = Vec::new();
+        for (index, entry) in self.not_mapped.iter().enumerate() {
+            let above = |mark: &&String| {
+                let rest = entry.strip_prefix(mark.as_str());
+                rest.is_some_and(|rest| rest.starts_with('/'))
+            };
+            let marks = self.mapped.iter().flatten();
+            let Some(mark) = marks.filter(above).max_by_key(|mark| mark.len()) else {
+                continue;
+            };
+            // With the marked folder gone, there is nothing to hide.
+            if folder_if_there(root, mark)?.is_some() && !is_there(root, entry)? {
+                doubt.push(index);
+            }
+        }
+        Ok(doubt)
+    }
+
+    /// The folders on the way to a mark where another disk starts and that no entry
+    /// of `mapped` or `open` names. `dev_of` gives the device of the folder at a
+    /// place, and `None` where there is no folder.
+    ///
+    /// Such a folder takes no mark from above, so only the way down goes there. If it
+    /// stayed closed, `mapped: [a, a/disk/sub]` would take off what `[a/disk/sub]`
+    /// maps: marking more must not remove rows.
+    pub(crate) fn disks_on_the_way(
+        &self,
+        root_dev: u64,
+        dev_of: &dyn Fn(&str) -> Option<u64>,
+    ) -> Vec<String> {
+        let mut found = Vec::new();
+        for mark in self.marks_below("") {
+            let mut above = root_dev;
+            for (end, _) in mark.match_indices('/') {
+                let way = &mark[..end];
+                let Some(dev) = dev_of(way) else {
+                    break;
+                };
+                let named = self.names_as_mapped(way) || self.open.iter().any(|e| e == way);
+                if dev != above && !named {
+                    found.push(way.to_owned());
+                }
+                above = dev;
+            }
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    /// The settings with the places that [`Settings::disks_on_the_way`] found, which
+    /// [`Settings::place`] then asks about.
+    pub(crate) fn with_apart<'a>(&'a self, apart: &[String]) -> Cow<'a, Settings> {
+        if self.apart == apart {
+            return Cow::Borrowed(self);
+        }
+        Cow::Owned(Settings {
+            apart: apart.to_vec(),
+            ..self.clone()
+        })
     }
 
     /// [`Settings::check_folders`] without the marks of the map, which the reader of
@@ -378,10 +464,17 @@ impl Settings {
         };
         let closed = identities("closed", &self.closed)?;
         let private = identities("private", &self.private)?;
+        let dev_of = |rel: &str| {
+            let meta = root.join(rel).symlink_metadata().ok();
+            meta.filter(Metadata::is_dir).map(|meta| meta.dev())
+        };
+        let root_dev = root.symlink_metadata();
+        let root_dev = root_dev.context("the folder to map cannot be read")?.dev();
         Ok(Marked {
             closed,
             private,
             not_mapped: Vec::new(),
+            apart: self.disks_on_the_way(root_dev, &dev_of),
             born,
         })
     }
@@ -399,6 +492,8 @@ pub(super) struct Marked {
     pub(super) private: Vec<Identity>,
     /// Of the entries of `not_mapped` that name a folder.
     pub(super) not_mapped: Vec<Identity>,
+    /// See [`Settings::disks_on_the_way`].
+    pub(super) apart: Vec<String>,
     /// When these folders were made, where the file system says so. A disk gives the
     /// number of a deleted folder to a new one, and what the map holds of the old one
     /// must not be taken for what the new one hides (g13 step 3).
@@ -445,6 +540,51 @@ pub(super) fn folder_if_there(
         found = Some((identity(&meta), meta.created().ok().map(stamp)));
     }
     Ok(found)
+}
+
+/// Whether the folder at `path` below `root` may be there. One that the system
+/// will not show to this user may be: the walk reaches the folder that refuses,
+/// closes it as unreadable and keeps what is stored below it.
+pub(super) fn may_be_there(root: &Path, path: &str) -> io::Result<bool> {
+    let mut at = root.to_path_buf();
+    for part in path.split('/') {
+        at.push(part);
+        match at.symlink_metadata() {
+            Ok(meta) if !meta.is_dir() => return Ok(false),
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(true),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
+/// Whether something is at `path` below `root`, reached through real folders. What
+/// may not be looked at is there: nothing of it can be sent either.
+fn is_there(root: &Path, path: &str) -> io::Result<bool> {
+    let mut at = root.to_path_buf();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        at.push(part);
+        let last = parts.peek().is_none();
+        match at.symlink_metadata() {
+            Ok(meta) if !last && !meta.is_dir() => return Ok(false),
+            Ok(_) => {}
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                return Ok(false);
+            }
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(true),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
 }
 
 pub(super) fn identity(meta: &Metadata) -> Identity {
@@ -1139,5 +1279,73 @@ mod tests {
             ..marks(&["e/diary/in"], &[])
         };
         assert_eq!(settings.place(""), Place::Off);
+    }
+
+    /// A folder that was renamed, or a mistyped entry, would go on the map under its
+    /// marked parent.
+    #[test]
+    fn an_entry_of_not_mapped_that_names_no_folder_stops_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("a/Secret")).unwrap();
+        std::fs::create_dir_all(root.join("a/caf\u{e9}")).unwrap();
+        std::fs::write(root.join("a/Secret/f.md"), "x").unwrap();
+        std::os::unix::fs::symlink("Secret", root.join("a/link")).unwrap();
+        let check = |mapped: &[&str], not_mapped: &[&str]| {
+            marks(mapped, not_mapped).check_folders(root).map(|_| ())
+        };
+        for entry in [
+            "a/Secret-old",
+            "a/secret",
+            "a/cafe\u{301}",
+            "a/Secret/gone/deeper",
+            "a/link/Secret",
+            "a/Secret/f.md/Secret",
+        ] {
+            let error = check(&["a"], &["a/Secret", entry]).expect_err(entry);
+            let error = format!("{error:#}");
+            assert!(error.contains("entry 2 of not_mapped"), "{error}");
+            assert!(error.contains("take it off"), "{error}");
+            assert!(!error.to_lowercase().contains("secret"), "{error}");
+        }
+        for (mapped, not_mapped) in [
+            // The marked folder above is gone too.
+            (&["gone"][..], "gone/Secret"),
+            // The nearest one above is the one that counts.
+            (&["a", "a/gone"], "a/gone/Secret"),
+            // No mark above it.
+            (&["a/Secret"], "b/Secret"),
+            (&[], "Secret"),
+            // A file, and a link: both stay here.
+            (&["a"], "a/Secret/f.md"),
+            (&["a"], "a/link"),
+        ] {
+            check(mapped, &[not_mapped]).expect(not_mapped);
+        }
+    }
+
+    /// A disk that a mark goes through takes no mark from above, so only the way goes.
+    #[test]
+    fn a_disk_on_the_way_to_a_mark_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["a/disk/sub/deep", "a/other", "b"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+        // `a/disk` and what it holds are on another disk than the rest.
+        let dev_of = |rel: &str| Some(1 + u64::from(rel.starts_with("a/disk")));
+        let found = |mapped: &[&str], not_mapped: &[&str]| {
+            marks(mapped, not_mapped).disks_on_the_way(1, &dev_of)
+        };
+        assert_eq!(found(&["a", "a/disk/sub/deep"], &[]), ["a/disk"]);
+        assert_eq!(found(&["a/disk/sub"], &[]), ["a/disk"]);
+        // Named, it is mapped with all that is in it.
+        for mapped in [&["a", "a/disk"][..], &["a"], &["a/other", "b"]] {
+            assert_eq!(found(mapped, &[]), Vec::<String>::new(), "{mapped:?}");
+        }
+        // A mark that counts for nothing opens no way.
+        assert_eq!(
+            found(&["a/disk/sub"], &["a/disk/sub"]),
+            Vec::<String>::new()
+        );
     }
 }

@@ -332,6 +332,8 @@ pub fn diff(
     hashes: &HashMap<usize, String>,
     new_key: &mut dyn FnMut() -> String,
 ) -> Result<Plan, WalkChanged> {
+    // Where another disk starts on the way to a mark, as the walk had it.
+    let settings = &*settings.with_apart(&walk.marked.apart);
     let entries = &walk.entries;
     let mut identities: HashMap<Identity<'_>, usize> = HashMap::with_capacity(entries.len());
     let mut folders = HashSet::new();
@@ -470,7 +472,8 @@ struct Judged {
     /// They stay as they are, and so do the folders they are in.
     kept: HashSet<usize>,
     kept_in: Vec<Kept>,
-    /// How many go because of the settings: see [`Plan::by_settings`].
+    /// How many go because the settings make them private or closed: see
+    /// [`Plan::by_settings`].
     by_settings: u64,
     /// The rows that the settings take off the map, and why: `private` or `closed`.
     /// Also rows that are gone already, because they hold a name.
@@ -533,31 +536,40 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
         let identity = (start_entry.dev, start_entry.ino);
         let mut by_settings = closed == Some("settings") || walk.marked.closed.contains(&identity);
         let mut reason = "closed";
-        if above.is_some_and(|folder| was_in_hidden(walk, rows, &entry_of, folder)) {
-            (stays, by_settings) = (false, true);
+        // Apart from private and closed: a row that only loses its mark counts for
+        // the stop, because one misspelled entry of `mapped` does that to a tree.
+        let mut unmarked = false;
+        let was = above.and_then(|folder| was_in_hidden(walk, rows, &entry_of, folder));
+        if let Some(hidden) = was {
+            stays = false;
+            by_settings |= hidden;
+            unmarked |= !hidden;
         }
         for &step in way.iter().rev() {
             let row = &rows.rows[step];
             // A file goes only from a folder that has its mark: one that has become
             // the way to a mark keeps its name and none of its files.
-            let unmarked = row.kind == RowKind::File && settings.place(&place) != Place::On;
+            let only_way_file = row.kind == RowKind::File && settings.place(&place) != Place::On;
             place = join(&place, &row.name);
             let is_in = |list: &[(u64, u64)]| {
                 stored_identity(row)
                     .is_some_and(|(dev, ino, btime)| walk.marked.holds(list, (dev, ino), btime))
             };
-            let private = unmarked
-                || is_in(&walk.marked.private)
-                || (is_in(&walk.marked.not_mapped) && settings.place(&place) != Place::Way);
+            let off = settings.place(&place) == Place::Off;
+            let not_mapped = is_in(&walk.marked.not_mapped) && settings.place(&place) != Place::Way;
+            let private = is_in(&walk.marked.private) || settings.private.contains(&place);
+            let lost = only_way_file || not_mapped || off;
             let closed = step != at && is_in(&walk.marked.closed);
             // Not on another file system, as far as anyone knows.
             let verdict = verdict(&row.name, &place, 0, 0, settings);
-            if private || matches!(verdict, Verdict::Private) {
+            if private || lost || matches!(verdict, Verdict::Private) {
                 reason = "private";
             }
+            unmarked |= lost;
+            stays &= !lost && !matches!(verdict, Verdict::Private);
             match verdict {
                 _ if private || closed => (stays, by_settings) = (false, true),
-                Verdict::Private => (stays, by_settings) = (false, true),
+                Verdict::Private => {}
                 Verdict::Closed(reason) if step != at => {
                     stays = false;
                     by_settings |= reason == "settings";
@@ -568,7 +580,7 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
             stays &= !only_way || on_the_way(&place, settings);
             only_way = goes_only_on(only_way, &row.name, &place, settings);
         }
-        if by_settings && !stays {
+        if (by_settings || unmarked) && !stays {
             judged.withheld.insert(at, reason);
         }
         if !present {
@@ -596,39 +608,40 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
 /// Whether what the map holds in the matched row `folder` is now in a private or
 /// closed folder. A new folder that took the place of a renamed one has its row,
 /// and what the row holds went with the renamed one.
+///
+/// `Some(true)` for a private or closed folder, `Some(false)` for one of
+/// `not_mapped`.
 fn was_in_hidden(
     walk: &Walk,
     rows: &Rows<'_>,
     entry_of: &HashMap<usize, usize>,
     folder: usize,
-) -> bool {
+) -> Option<bool> {
     let mut at = Some(folder);
     // A map with a ring in it is not walked for ever.
     for _ in 0..=rows.rows.len() {
-        let Some(folder) = at else {
-            return false;
-        };
+        let folder = at?;
         let row = &rows.rows[folder];
         if let Some((dev, ino, btime)) = stored_identity(row) {
             let marked = &walk.marked;
             let is_in = |list| marked.holds(list, (dev, ino), btime);
             if is_in(&marked.private) || is_in(&marked.closed) {
-                return true;
+                return Some(true);
             }
             // The walk met this very folder, so it is in nothing that is hidden.
             let entry = entry_of.get(&folder).map(|entry| &walk.entries[*entry]);
             if entry.is_some_and(|entry| (entry.dev, entry.ino) == (dev, ino)) {
-                return false;
+                return None;
             }
             // Only for one that the walk did not meet: a folder that is not mapped
             // can be the way to a mark, and what was deleted there keeps its text.
             if is_in(&marked.not_mapped) {
-                return true;
+                return Some(false);
             }
         }
         at = rows.by_key.get(row.parent.as_str()).copied();
     }
-    false
+    None
 }
 
 /// Whether the folder at `place` is open only as the way down to an opened one.
