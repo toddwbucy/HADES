@@ -64,12 +64,13 @@ def test_body_over_the_cap_is_refused_before_the_model(server, content):  # noqa
     response, backend = send(server, content)
     assert response.status_code == 413
     assert response.json()["error"]["code"] == "PE_REQUEST_TOO_LARGE"
-    assert not hasattr(backend, "calls")
+    assert backend.text_calls == 0
 
 
 def test_body_under_the_cap_is_served(server):  # noqa: F811
-    response, _ = send(server, b'{"model":"fixture","input":"small"}')
+    response, backend = send(server, b'{"model":"fixture","input":"small"}')
     assert response.status_code == 200
+    assert backend.text_calls == 1
     assert len(response.json()["data"]) == 1
 
 
