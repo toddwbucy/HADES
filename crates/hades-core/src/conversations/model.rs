@@ -379,6 +379,9 @@ mod tests {
             fields(FORGET_REPLY),
             ["conversation", "keys", "links", "parts", "removed"]
         );
+        // The call is no dry run and names two parts, so this reply removed them.
+        let reply: Value = serde_json::from_str(FORGET_REPLY).unwrap();
+        assert_eq!(reply["removed"], true);
     }
 
     #[test]

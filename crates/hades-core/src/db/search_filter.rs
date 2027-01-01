@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::ArangoClient;
 use super::error::ArangoError;
 use super::index;
 use super::pool::ArangoPool;
@@ -136,8 +137,8 @@ struct Declared {
 
 /// The fields of a collection that a persistent index begins with. A collection that is
 /// not there has none.
-async fn declared(pool: &ArangoPool, collection: &str) -> Result<Vec<Declared>, HandlerError> {
-    let indexes = match index::list_indexes(pool, collection).await {
+async fn declared(client: &ArangoClient, collection: &str) -> Result<Vec<Declared>, HandlerError> {
+    let indexes = match index::list_indexes_via(client, collection).await {
         Ok(indexes) => indexes,
         Err(ArangoError::Api {
             status: 404,
@@ -183,7 +184,7 @@ pub async fn declared_fields(
     pool: &ArangoPool,
     collection: &str,
 ) -> Result<Vec<String>, HandlerError> {
-    let names: BTreeSet<String> = declared(pool, collection)
+    let names: BTreeSet<String> = declared(pool.reader(), collection)
         .await?
         .into_iter()
         .map(|field| field.name)
@@ -206,7 +207,13 @@ pub async fn matching(
     filter: &Filter,
 ) -> Result<Matching, HandlerError> {
     check(filter)?;
-    build(collection, filter, &declared(pool, collection).await?)
+    // The writer route, which the ranking takes too (s32). A search must not fail here
+    // when only the read-only proxy is down.
+    build(
+        collection,
+        filter,
+        &declared(pool.writer(), collection).await?,
+    )
 }
 
 fn build(
@@ -218,7 +225,9 @@ fn build(
     let mut conditions = Vec::new();
     let mut hints: BTreeSet<&String> = BTreeSet::new();
     for (n, (field, value)) in filter.iter().enumerate() {
-        let Some(found) = declared.iter().find(|one| one.name == *field) else {
+        // The list sorts after the single value and wins: two schema files can declare
+        // both, and equality would no longer find a row that holds a list.
+        let Some(found) = declared.iter().rfind(|one| one.name == *field) else {
             let names: BTreeSet<&str> = declared.iter().map(|one| one.name.as_str()).collect();
             let names: Vec<&str> = names.into_iter().collect();
             return Err(refused(format!(
@@ -297,7 +306,7 @@ fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cursor_mock::Mock;
+    use crate::cursor_mock::{Mock, Reply};
 
     fn filter(value: Value) -> Filter {
         serde_json::from_value(value).unwrap()
@@ -379,6 +388,28 @@ mod tests {
         }
         assert_eq!(made.bind["f0"], json!(["meta", "kind"]));
         assert_eq!(made.bind["@filtered"], "documents");
+    }
+
+    /// As a search itself (s32): it still answers when only the read-only proxy is down.
+    #[tokio::test]
+    async fn a_filter_never_uses_the_reader_route() {
+        let index = json!({"id": "documents/1", "name": "i", "type": "persistent",
+            "fields": ["kind"]});
+        let mut mock = Mock::new(vec![Reply::page(json!({"indexes": [index]}))]).await;
+        let absent = mock._dir.path().join("absent.sock");
+        let reader = ArangoClient::with_socket(absent, "fixture", "fixture", "fixture");
+        mock.pool = ArangoPool::new(reader, mock.pool.writer().clone());
+        let ask = filter(json!({"kind": "x"}));
+        matching(&mock.pool, "documents", &ask).await.unwrap();
+        mock.event("GET index?collection=documents").await;
+    }
+
+    /// Two schema files can declare both, and a row with a list must still match.
+    #[test]
+    fn a_field_declared_twice_is_a_list() {
+        let both = fields(&[("tags", false), ("tags", true)]);
+        let made = build("documents", &filter(json!({"tags": "blue"})), &both).unwrap();
+        assert!(made.keys.contains("@v0 IN d.@f0[*]"), "{}", made.keys);
     }
 
     #[test]

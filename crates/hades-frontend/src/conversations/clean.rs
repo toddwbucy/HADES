@@ -809,6 +809,9 @@ fn values_of(path: &Path) -> anyhow::Result<Vec<String>> {
         let bare = line.strip_prefix("- ").unwrap_or(line).trim_start();
         // What the line holds as its secrets. None of them may be short.
         let mut cores: Vec<String> = Vec::new();
+        // Further values of the line. A short one is left, and no other.
+        let mut listed: Vec<String> = Vec::new();
+        let is_a_name = |value: &String| is_announcing(value);
         for found in ADDRESS.captures_iter(bare) {
             cores.push(found[1].to_string());
         }
@@ -832,8 +835,9 @@ fn values_of(path: &Path) -> anyhow::Result<Vec<String>> {
                 }
                 more.extend(core.split(':').map(str::to_string));
                 let (named, others) = values_inside(value);
+                anyhow::ensure!(!others.iter().any(is_a_name), "{}", names_only(number));
                 cores.extend(named);
-                more.extend(others);
+                listed = others;
                 more.extend([value.to_string(), without_escapes(core)]);
                 cores.push(core.to_string());
             }
@@ -868,14 +872,25 @@ fn values_of(path: &Path) -> anyhow::Result<Vec<String>> {
                  be taken out of ordinary words too. A secret file holds secrets alone"
             );
         }
+        anyhow::ensure!(!cores.iter().any(is_a_name), "{}", names_only(number));
         let decoded: Vec<String> = cores.iter().filter_map(|core| from_percent(core)).collect();
-        // The word `password` itself has to stay: the rules behind this one look for it.
+        // A word such as `password` has to stay: the rules behind this one look for it.
         more.retain(|value| !short(value) && !names_a_secret(value.trim_matches([':', '='])));
-        cores.retain(|core| !is_announcing(core));
-        values.extend(cores.into_iter().chain(decoded).chain(more));
+        listed.retain(|value| !short(value));
+        values.extend(cores.into_iter().chain(decoded).chain(listed).chain(more));
     }
     anyhow::ensure!(!values.is_empty(), "it holds no value");
     Ok(values)
+}
+
+/// Why a line is refused whose value is a word such as `password`. That word is not in
+/// the message, because it can be the secret.
+fn names_only(number: usize) -> String {
+    format!(
+        "line {number} holds as its value a word that people write for a secret. Taken out of \
+         ordinary text it would hide other secrets less well, so it cannot be protected. \
+         Change that secret, or take the line out"
+    )
 }
 
 /// The values inside a value: the ones behind a name such as `password` in a `DSN` or a
@@ -1182,6 +1197,8 @@ fn without_known_shapes(text: &str) -> (String, u64) {
     static TAG: LazyLock<Regex> = pattern!(&format!(
         r"(?P<keep><[^<>/\r\n]{{0,40}}{WORD}[^<>\r\n]{{0,40}}>)[^<\r\n]+(?P<at></)"
     ));
+    // An address and nothing else. One that stands beside another value keeps nothing.
+    static ADDRESS: LazyLock<Regex> = pattern!(r"^[A-Za-z][A-Za-z0-9+.-]*://\S*$");
     let (text, keys) = without_key_blocks(text);
     let (mut text, addresses) = without_logins(&text);
     let mut count = keys + addresses;
@@ -1209,6 +1226,7 @@ fn without_known_shapes(text: &str) -> (String, u64) {
             let value = &found[0][keep.len()..found[0].len() - at.len()];
             // What an earlier step took out is not counted twice, and an address behind
             // `-u` is no login.
+            let is_address = ADDRESS.is_match(value.trim_matches(MARKS));
             let is_out = value.trim_start_matches(MARKS).starts_with("[secret");
             // `image:v1.2.3@sha256:…` has a version there.
             let is_version = std::ptr::eq(pattern, &BARE_LOGIN)
@@ -1228,7 +1246,7 @@ fn without_known_shapes(text: &str) -> (String, u64) {
                 _ if std::ptr::eq(pattern, &TAG) => is_said(value),
                 _ => value.trim_matches(MARKS).is_empty(),
             };
-            if is_out || is_version || is_none || value.contains("://") {
+            if is_out || is_version || is_none || is_address {
                 return found[0].to_string();
             }
             count += 1;
@@ -2687,6 +2705,32 @@ mod tests {
         ] {
             assert!(knowing(short).is_err(), "{short}");
         }
+        // This word cannot be taken out, and nobody is to think that it is.
+        for word in [
+            "A=password",
+            "A=\"password\" # prod",
+            "A='password';",
+            "export A=password",
+            "machine h login ann password secret",
+            "postgres://ann:password@db/x",
+            "localhost:5432:db:ann:password",
+            "A=[\"password\", \"madeupvalue123\"]",
+            "password",
+            "- password",
+        ] {
+            let Err(error) = knowing(&format!("B=madeupvalue123\n{word}")) else {
+                panic!("{word}");
+            };
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("entry 1 of secrets: line 2 holds"),
+                "{error}"
+            );
+            assert!(
+                !error.contains(word) && !error.contains("password"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -2888,6 +2932,18 @@ mod tests {
             "openssl rsa -passin pass:Planted1x",
             "echo Planted1x | sudo -S ls",
             "Cookie: session=Planted1x; b=Planted1x",
+            // An address beside a secret keeps nothing.
+            "Cookie: session=Planted1x; return_to=https://app.example/a",
+            "Set-Cookie: id=Planted1x; Path=/; Report=https://app.example",
+            "Authorization: Digest username=\"a\", response=\"Planted1x\", uri=\"https://h/a\"",
+            "Authorization: OAuth realm=\"https://h/\", oauth_signature=\"Planted1x\"",
+            "curl -u 'ann:Planted1x https://h' host",
+            "curl -u ann:Planted1x://a host",
+            "sshpass -p 'Planted1x https://h' ssh h",
+            "mysql -u ann -p'Planted1x https://h' db",
+            "echo 'Planted1x https://h' | sudo -S ls",
+            "CREATE USER a IDENTIFIED BY 'Planted1x https://h';",
+            "<db-password>Planted1x https://h</db-password>",
             "https://h/a?sig=Planted1x&b=c",
             "_auth=Planted1x",
             "signing_key: Planted1x",
@@ -3082,6 +3138,26 @@ mod tests {
             "the token of `laptop` and the token to `reader`",
         ] {
             assert_eq!(plain().clean(said).0, said);
+        }
+    }
+
+    /// An element of a list and a second value of a line are values, also when a word
+    /// such as `password` is in them.
+    #[test]
+    fn each_value_of_a_line_is_taken_out() {
+        for (line, secret) in [
+            (
+                "A=[\"hunterpassword\", \"madeupvalue123\"]",
+                "hunterpassword",
+            ),
+            (
+                "export A=madeupvalue123 B=my-secret-phrase",
+                "my-secret-phrase",
+            ),
+        ] {
+            let cleaner = knowing(line).unwrap();
+            let (cleaned, _) = cleaner.clean(&format!("I typed {secret} there"));
+            assert_eq!(cleaned, format!("I typed {REMOVED} there"), "{line}");
         }
     }
 

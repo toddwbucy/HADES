@@ -105,7 +105,8 @@ async fn remove(
     conversation: &str,
     parts: Vec<String>,
 ) -> Result<(), HandlerError> {
-    let profile = CollectionProfile::default_profile();
+    // The profile that `put` stores in.
+    let profile = CollectionProfile::documents();
     let written = [
         DOCUMENTS,
         profile.chunks,

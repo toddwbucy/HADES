@@ -794,7 +794,9 @@ conversations: ~/.claude/projects
 - The file belongs to you or to root, nobody else can write it, and it is no link. It
   has at most 64 KiB. A file in JSON form is refused.
 - A named file that cannot be read stops the run. So does a value of fewer than 8
-  characters, because it would take ordinary words out.
+  characters, because it would take ordinary words out, and a value that is only a word
+  such as `password`, because it cannot be protected. The message names the line and not
+  the value.
 
 ### What goes in, and what stays out
 
