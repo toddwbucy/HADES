@@ -166,6 +166,13 @@ impl CollectionProfile {
             .map(|(_, p)| *p)
     }
 
+    /// The profile of the `documents` collection, whatever
+    /// `HADES_DEFAULT_COLLECTION` says. For a caller that also names that
+    /// collection in its own queries, where another profile would part them (g16).
+    pub fn documents() -> &'static CollectionProfile {
+        &DEFAULT
+    }
+
     /// Get the default profile.
     ///
     /// Reads `HADES_DEFAULT_COLLECTION` env var, falling back to `"default"`

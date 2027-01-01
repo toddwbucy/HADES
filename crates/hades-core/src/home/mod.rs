@@ -15,7 +15,7 @@
 
 mod apply;
 pub mod choice;
-mod choose;
+pub(crate) mod choose;
 mod covered;
 pub mod fault;
 pub mod files;
@@ -35,7 +35,11 @@ pub mod view;
 
 pub use apply::apply;
 pub use choose::{choices, choose};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use forget::purge_after_for_test;
 pub use forget::{FORGET_PAGE, forget};
+pub(crate) use ingest::end_dead_reads;
 pub use ingest::{HomeRead, ingest};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -78,7 +82,7 @@ fn database_error(source: ArangoError, doing: &str) -> HandlerError {
 }
 
 /// Why the work of a transaction did not reach the commit.
-enum Stop {
+pub(crate) enum Stop {
     Refused(HandlerError),
     Database(ArangoError),
 }
@@ -94,7 +98,7 @@ impl From<ArangoError> for Stop {
 ///
 /// Both sides of the pool that `work` gets are the transaction's own client, so
 /// no query of it can run outside the locks.
-async fn in_transaction<T, F, Fut>(
+pub(crate) async fn in_transaction<T, F, Fut>(
     pool: &ArangoPool,
     written: &[&str],
     read: &[&str],

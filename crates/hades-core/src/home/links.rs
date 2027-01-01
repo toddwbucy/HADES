@@ -25,10 +25,11 @@ use super::reading::{DOCUMENTS, document_id};
 use super::rules::valid_key;
 use super::view::ReadLock;
 use super::{CONTAINS, HOME_SOURCE, READING, ROOT_KEY};
+use crate::conversations::{PART_FILES, PART_PULLS, PARTS};
 use crate::db::collections::{CODEBASE, CollectionProfile};
 use crate::db::query::{self, FoldLimits};
 use crate::db::{ArangoError, ArangoErrorKind, ArangoPool, crud};
-use crate::dispatch::{HandlerError, purge_document};
+use crate::dispatch::{HandlerError, Held, purge_document, purge_document_while};
 
 /// Readings that are handled together: one query for each edge collection covers
 /// them.
@@ -40,8 +41,9 @@ const MAX_LINKS: u64 = 10_000;
 /// "collection or view not found".
 pub(super) const GONE: u32 = super::COLLECTION_NOT_FOUND;
 
-/// The edges that the pipelines and the map write. They go with their reading.
-pub(super) fn is_authored(collection: &str) -> bool {
+/// The edges that the pipelines, the map and the reader of conversations write. They go
+/// with their reading, or with their part of a conversation.
+pub(crate) fn is_authored(collection: &str) -> bool {
     ![
         CODEBASE.defines_edges,
         CODEBASE.calls_edges,
@@ -49,6 +51,9 @@ pub(super) fn is_authored(collection: &str) -> bool {
         CODEBASE.imports_edges,
         CONTAINS,
         READING,
+        PARTS,
+        PART_FILES,
+        PART_PULLS,
     ]
     .contains(&collection)
 }
@@ -161,6 +166,9 @@ pub enum Purged {
     NotOurs,
     /// It stays, because these authored links end at it.
     Linked(BTreeMap<String, u64>),
+    /// It stays, because what the caller decided by is not so any more. Only
+    /// [`purge_reading_while`] gives it.
+    Outdated,
 }
 
 /// Take the reading `id` of the file `file` out of the graph, with all its parts.
@@ -170,6 +178,18 @@ pub async fn purge_reading(
     file: &str,
     id: &str,
     with_links: bool,
+) -> Result<Purged, HandlerError> {
+    purge_reading_while(pool, file, id, with_links, None).await
+}
+
+/// [`purge_reading`], which with `held` removes only while that still holds at the
+/// removal itself.
+pub(super) async fn purge_reading_while(
+    pool: &ArangoPool,
+    file: &str,
+    id: &str,
+    with_links: bool,
+    held: Option<&Held<'_>>,
 ) -> Result<Purged, HandlerError> {
     match whose(pool, file, id).await? {
         Whose::Nobodys => return Ok(Purged::Absent),
@@ -181,7 +201,16 @@ pub async fn purge_reading(
     if !with_links && !links.is_empty() {
         return Ok(Purged::Linked(links));
     }
-    purge_document(pool, id).await?;
+    match held {
+        None => {
+            purge_document(pool, id).await?;
+        }
+        Some(held) => {
+            if !purge_document_while(pool, id, held).await? {
+                return Ok(Purged::Outdated);
+            }
+        }
+    }
     Ok(Purged::Removed(links.values().sum()))
 }
 
@@ -317,6 +346,7 @@ pub async fn purge_old(
                     Ok(Purged::Linked(_)) => out.kept_for_links += 1,
                     Ok(Purged::Removed(_) | Purged::Absent) => gone.push(id.to_owned()),
                     Ok(Purged::NotOurs) => not_ours.push(id),
+                    Ok(Purged::Outdated) => {}
                     // The edge keeps the id for the next try.
                     Err(error) => failures.note(error)?,
                 }
@@ -519,7 +549,7 @@ async fn purge_all(
             }
             // Perhaps a try before this one removed it, and stopped then.
             Ok(Purged::Absent) => {}
-            Ok(Purged::NotOurs | Purged::Linked(_)) => continue,
+            Ok(Purged::NotOurs | Purged::Linked(_) | Purged::Outdated) => continue,
             Err(error) => {
                 failures.note(error)?;
                 continue;
