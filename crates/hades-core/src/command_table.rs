@@ -454,6 +454,19 @@ const TABLE: &[Row] = &[
         AccessTier::Provisioning,
         WriteScope::Other,
     ),
+    // Conversations
+    (
+        "conversation.put",
+        r#"{"conversation":"c","part":"t0001","sha256":"0"}"#,
+        AccessTier::Provisioning,
+        WriteScope::Other,
+    ),
+    (
+        "conversation.forget",
+        r#"{"conversation":"c","dry_run":true}"#,
+        AccessTier::Provisioning,
+        WriteScope::Other,
+    ),
     // Codebase
     ("codebase.stats", "{}", AccessTier::Agent, WriteScope::None),
 ];
@@ -493,6 +506,7 @@ const WRITING_FORMS: &[(&str, &str)] = &[
         r#"{"files":["00000000000000000000000000000001"]}"#,
     ),
     ("home.forget", "{}"),
+    ("conversation.forget", r#"{"conversation":"c"}"#),
     ("task.update", r#"{"key":"k","status":"closed"}"#),
     ("task.dep", r#"{"key":"k","add":"d"}"#),
     ("task.dep", r#"{"key":"k","remove":"d"}"#),

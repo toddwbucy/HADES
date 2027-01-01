@@ -30,6 +30,7 @@ include!("fixtures/libclang_edge_ownership_outcomes.rs");
 include!("fixtures/drift_unparsed_outcomes.rs");
 include!("fixtures/provisioning_scope_outcomes.rs");
 include!("fixtures/home_read_outcomes.rs");
+include!("fixtures/conversation_outcomes.rs");
 
 struct Embedder {
     fail: Arc<AtomicBool>,

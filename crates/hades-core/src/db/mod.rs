@@ -11,6 +11,7 @@ pub mod index;
 pub mod keys;
 mod pool;
 pub mod query;
+pub mod search_filter;
 pub mod segment;
 pub mod transaction;
 mod transport;

@@ -971,7 +971,7 @@ mod home_read_outcomes {
 
     /// Every row of a user's database, and every file of the user's folder with its
     /// size.
-    async fn all_of(pool: &ArangoPool, folder: &Path) -> (Value, Vec<String>) {
+    pub(super) async fn all_of(pool: &ArangoPool, folder: &Path) -> (Value, Vec<String>) {
         let ask = async |aql: &str, bind: Value| {
             query::query(pool, aql, Some(&bind), Some(10_000), false, ExecutionTarget::Reader)
                 .await
