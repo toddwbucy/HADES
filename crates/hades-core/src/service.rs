@@ -371,7 +371,7 @@ pub fn apply_transport_authority(cmd: &mut DaemonCommand, policy: &ConnectionPol
         DaemonCommand::HomePut(params) => params.files = policy.user_files.clone(),
         // Its `files` are the row keys that the caller names.
         DaemonCommand::HomeIngest(params) => params.user_files = policy.user_files.clone(),
-        DaemonCommand::HomeForget(params) => params.files = policy.user_files.clone(),
+        DaemonCommand::HomeForget(params) => params.user_files = policy.user_files.clone(),
         DaemonCommand::HomeList(params) => {
             let files = policy.user_files.as_ref();
             params.max_file = files.map(|files| files.limits().max_file);
@@ -1930,11 +1930,11 @@ mod provisioning_target_tests {
                 DaemonCommand::HomeIngest(p) if p.user_files == given && p.files == named
             ));
             let mut forget = DaemonCommand::HomeForget(crate::home::model::ForgetParams {
-                files: Some(others.clone()),
+                user_files: Some(others.clone()),
                 ..Default::default()
             });
             apply_transport_authority(&mut forget, &policy);
-            assert!(matches!(&forget, DaemonCommand::HomeForget(p) if p.files == given));
+            assert!(matches!(&forget, DaemonCommand::HomeForget(p) if p.user_files == given));
             let mut figure = DaemonCommand::DbFigure(dispatch::DbFigureParams {
                 figure_key: "f".into(),
                 scope: AttachScope::Unrestricted,
@@ -1949,7 +1949,8 @@ mod provisioning_target_tests {
             ("home.ingest", "user_files", json!("x")),
             ("home.ingest", "user_files", place.clone()),
             ("home.ingest", "files", place.clone()),
-            ("home.forget", "files", json!(["x"])),
+            ("home.forget", "user_files", json!("x")),
+            ("home.forget", "user_files", place.clone()),
             ("home.forget", "files", place),
             ("home.forget", "file", json!("x")),
         ] {
@@ -1958,10 +1959,12 @@ mod provisioning_target_tests {
             assert_eq!(resp.error_code.as_deref(), Some("UNKNOWN_COMMAND"));
         }
         // A list is only ever a list of row keys.
-        let request = json!({"command": "home.ingest", "params": {"files": ["../other"]}});
-        let resp = sent_by_the_owner(Some(files.clone()), &request).await;
-        assert_eq!(resp.error_code.as_deref(), Some("INVALID_PARAMS"));
-        assert!(!resp.error.unwrap().contains("../other"));
+        for command in ["home.ingest", "home.forget"] {
+            let request = json!({"command": command, "params": {"files": ["../other"]}});
+            let resp = sent_by_the_owner(Some(files.clone()), &request).await;
+            assert_eq!(resp.error_code.as_deref(), Some("INVALID_PARAMS"));
+            assert!(!resp.error.unwrap().contains("../other"));
+        }
         assert!(holds_nothing(&dir));
     }
 

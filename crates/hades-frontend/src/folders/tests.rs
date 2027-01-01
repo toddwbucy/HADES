@@ -47,6 +47,8 @@ struct Backend {
     forget_page: Mutex<Option<usize>>,
     /// Called before `home_forget` answers, with its arguments.
     on_forget: Mutex<Option<OnForget>>,
+    /// A backend from before `home_forget` took a list of files.
+    no_list: std::sync::atomic::AtomicBool,
     /// With it a job takes a check for each file that it reads, and one more: the
     /// rows turn current one by one.
     slow: std::sync::atomic::AtomicBool,
@@ -81,6 +83,7 @@ impl Default for Backend {
             failed_counts: Default::default(),
             forget_page: Mutex::default(),
             on_forget: Mutex::default(),
+            no_list: Default::default(),
             gate: Semaphore::new(1_000),
             listing: Semaphore::new(1_000),
         }
@@ -336,8 +339,21 @@ impl MapBackend for Backend {
             hook(self, &arguments);
             *self.on_forget.lock().unwrap() = Some(hook);
         }
+        // As the endpoint refuses an argument that its tool does not have.
+        if self.no_list.load(Relaxed) && arguments.get("files").is_some() {
+            return Err(ToolError {
+                code: "REFUSED".into(),
+                message: "failed to deserialize parameters: unknown field `files`, expected one \
+                          of `db`, `dry_run`, `with_links`, `gone_only`, `cursor`"
+                    .into(),
+            });
+        }
         let flag = |name: &str| arguments[name].as_bool().unwrap();
         let (dry, with_links, gone_only) = (flag("dry_run"), flag("with_links"), flag("gone_only"));
+        let listed: Option<HashSet<String>> = arguments
+            .get("files")
+            .map(|files| serde_json::from_value(files.clone()).unwrap());
+        let named = |key: &str| listed.as_ref().is_none_or(|listed| listed.contains(key));
         let chosen = self.chosen_files();
         let links = self.links.lock().unwrap().clone();
         let rows: HashMap<String, _> = self
@@ -357,7 +373,9 @@ impl MapBackend for Backend {
         let (mut removed, mut kept, mut readings) = (0, 0, Vec::new());
         let after = arguments["cursor"].as_str().unwrap_or_default();
         let page = self.forget_page.lock().unwrap().unwrap_or(usize::MAX);
-        let mut left = edges.keys().filter(|key| key.as_str() > after).peekable();
+        let mut left = (edges.keys())
+            .filter(|key| key.as_str() > after && named(key))
+            .peekable();
         let mut next = None;
         for (looked, key) in (&mut left).take(page).enumerate() {
             if looked + 1 == page {
@@ -387,10 +405,19 @@ impl MapBackend for Backend {
                 "links": counts, "done": done,
             }));
         }
-        Ok(
-            json!({"dry_run": dry, "removed": removed, "kept_for_links": kept,
-                  "next": next.filter(|_| left.peek().is_some()), "readings": readings}),
-        )
+        let next = next.filter(|_| left.peek().is_some());
+        let mut reply = json!({"dry_run": dry, "removed": removed, "kept_for_links": kept,
+                               "next": next, "readings": readings});
+        // At the end of a list, as `home_forget`: what a call without it would remove.
+        if listed.is_some() && next.is_none() {
+            let others = edges.keys().filter(|key| {
+                let gone = rows.get(*key).is_none_or(|row| !row.present);
+                let loose = gone || (!chosen.contains(*key) && !gone_only);
+                !named(key) && loose && (with_links || !links.contains_key(*key))
+            });
+            reply["others"] = json!(others.count());
+        }
+        Ok(reply)
     }
 }
 
@@ -1805,41 +1832,25 @@ async fn a_reading_that_the_question_did_not_count_is_not_removed() {
     assert_eq!(run["notes"].as_array().unwrap().len(), 1, "{run}");
 }
 
-/// A reading that turns up while the pages are removed ends the removal before its
-/// page is written.
-#[tokio::test]
-async fn the_removal_asks_before_each_page_that_it_writes() {
-    let (screen, run, stray) = embed_off_with(|screen, stray| {
-        *screen.backend.forget_page.lock().unwrap() = Some(1);
-        let mut dry = 0;
-        *screen.backend.on_forget.lock().unwrap() = Some(Box::new(move |backend, asked| {
-            // The first dry run is the one that counts the groups.
-            dry += u32::from(asked["dry_run"] == true);
-            if dry == 2 {
-                let mut edges = backend.edges.lock().unwrap();
-                edges.insert(stray.clone(), "x.md".into());
-            }
-        }));
-    })
-    .await;
-    assert!(holds_edge(&screen, &stray), "{run}");
-    // No write comes but right after the dry run of the same page.
-    let calls = screen.backend.calls.lock().unwrap();
-    for (at, (name, asked)) in calls.iter().enumerate() {
-        if *name == "home_forget" && asked["dry_run"] == false {
-            let (before, before_asked) = &calls[at - 1];
-            assert_eq!(*before, "home_forget", "{calls:?}");
-            assert_eq!(before_asked["dry_run"], true, "{calls:?}");
-            assert_eq!(before_asked["cursor"], asked["cursor"], "{calls:?}");
-        }
-    }
+/// The three of `Docs`, by their keys.
+fn docs(screen: &Screen) -> Vec<String> {
+    let mut keys: Vec<String> = ["a", "b", "c"]
+        .map(|name| screen.backend.key(&format!("Docs/{name}.md")))
+        .to_vec();
+    keys.sort();
+    keys
 }
 
-/// Between the dry run of a page and its write the backend picks again. What then
-/// went with it is told.
+fn notes(run: &Value) -> usize {
+    run["notes"].as_array().unwrap().len()
+}
+
+/// A file that turns up between the dry run and the write is not in the list, and
+/// stays. No page is listed again before a write.
 #[tokio::test]
-async fn a_reading_that_went_with_a_page_is_told() {
+async fn the_write_names_the_confirmed_files_and_nothing_else_goes() {
     let (screen, run, stray) = embed_off_with(|screen, stray| {
+        *screen.backend.forget_page.lock().unwrap() = Some(1);
         *screen.backend.on_forget.lock().unwrap() = Some(Box::new(move |backend, asked| {
             if asked["dry_run"] == false {
                 let mut edges = backend.edges.lock().unwrap();
@@ -1848,9 +1859,100 @@ async fn a_reading_that_went_with_a_page_is_told() {
         }));
     })
     .await;
-    assert!(!holds_edge(&screen, &stray));
-    let notes = run["notes"].to_string();
-    assert!(notes.contains("did not count"), "{run}");
+    assert!(holds_edge(&screen, &stray), "{run}");
+    assert!(docs(&screen).iter().all(|key| !holds_edge(&screen, key)));
+    assert_eq!(notes(&run), 1, "{run}");
+    let calls = screen.backend.calls.lock().unwrap();
+    let writes: Vec<&Value> = (calls.iter())
+        .filter(|(name, asked)| *name == "home_forget" && asked["dry_run"] == false)
+        .map(|(_, asked)| asked)
+        .collect();
+    assert_eq!(writes.len(), 3, "{calls:?}");
+    let first = calls
+        .iter()
+        .position(|(_, asked)| asked.get("files").is_some());
+    let after = calls[first.unwrap()..].iter();
+    for (name, asked) in after.filter(|(name, _)| *name == "home_forget") {
+        assert_eq!(
+            (
+                asked["dry_run"].clone(),
+                asked["files"].as_array().unwrap().len()
+            ),
+            (json!(false), 3),
+            "{name} {asked}"
+        );
+    }
+}
+
+/// A file of the list that is chosen again before the write stays, and the run says
+/// that not all of them went.
+#[tokio::test]
+async fn a_listed_file_that_is_chosen_again_stays() {
+    let (screen, run, _) = embed_off_with(|screen, _| {
+        let again = screen.backend.key("Docs/a.md");
+        *screen.backend.on_forget.lock().unwrap() = Some(Box::new(move |backend, asked| {
+            if asked["dry_run"] == false {
+                let mut choices = backend.choices.lock().unwrap();
+                choices.insert((again.clone(), "include".into()), Vec::new());
+            }
+        }));
+    })
+    .await;
+    assert!(
+        holds_edge(&screen, &screen.backend.key("Docs/a.md")),
+        "{run}"
+    );
+    assert!(
+        !holds_edge(&screen, &screen.backend.key("Docs/b.md")),
+        "{run}"
+    );
+    let summary = run["summary"].to_string();
+    assert!(summary.contains("1 was not removed"), "{run}");
+    assert_eq!(notes(&run), 1, "{run}");
+}
+
+/// A backend that does not know the list would take all: nothing is removed by it.
+#[tokio::test]
+async fn an_older_backend_removes_nothing_and_the_run_says_so() {
+    let (screen, run, _) = embed_off_with(|screen, _| {
+        screen.backend.no_list.store(true, Relaxed);
+    })
+    .await;
+    assert_eq!(run["error"], Value::Null, "{run}");
+    assert!(docs(&screen).iter().all(|key| holds_edge(&screen, key)));
+    let summary = run["summary"].to_string();
+    assert!(summary.contains("3 were not removed"), "{run}");
+    assert_eq!(notes(&run), 1, "{run}");
+    assert!(run["notes"].to_string().contains("older"), "{run}");
+    let calls = screen.backend.calls.lock().unwrap();
+    // One try with the list, and no write without one.
+    let writes = (calls.iter())
+        .filter(|(name, asked)| *name == "home_forget" && asked["dry_run"] == false)
+        .collect::<Vec<_>>();
+    assert_eq!(writes.len(), 1, "{calls:?}");
+    assert!(writes[0].1.get("files").is_some(), "{calls:?}");
+}
+
+/// The list holds what is not embedded, so it goes without the files that are gone.
+#[tokio::test]
+async fn what_is_not_embedded_goes_while_the_gone_files_stay() {
+    let screen = screen(&["Docs/a.md", "Docs/lost.md"]).await;
+    screen.take(&marks(&["Docs"], &["Docs"])).await;
+    let lost = screen.backend.key("Docs/lost.md");
+    std::fs::remove_file(screen.path("Docs/lost.md")).unwrap();
+    let mapped = marks(&["Docs"], &[]);
+    let plan = screen.plan(&mapped).await;
+    assert_eq!(plan["remove"]["not_embedded"], 1, "{plan}");
+    let run = screen.ingest(&plan, [true, false, false]).await;
+    assert_eq!(run["error"], Value::Null, "{run}");
+    assert!(
+        !holds_edge(&screen, &screen.backend.key("Docs/a.md")),
+        "{run}"
+    );
+    assert!(holds_edge(&screen, &lost), "{run}");
+    let summary = run["summary"].to_string();
+    assert!(summary.contains("of 1 file."), "{run}");
+    assert_eq!(run["notes"], json!([]), "{run}");
 }
 
 /// Starts an Ingest of these marks, and gives what `run` said of the read part every

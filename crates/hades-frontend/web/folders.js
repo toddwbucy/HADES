@@ -334,7 +334,7 @@
     $('gone-box').checked = false;
     $('gone-text').textContent = [
       gone ? `${many(gone, 'file is', 'files are')} gone from your disk. The text is still in the database.` : '',
-      // The backend removes these only together with the gone files.
+      // These are gone files and linked documents, so both answers are needed.
       both ? `${many(both, 'linked document belongs to a file', 'linked documents belong to files')} that ${both === 1 ? 'is' : 'are'} gone. To remove ${both === 1 ? 'it' : 'them'}, tick this box and the one below.` : '',
     ].filter(Boolean).join(' ');
     $('links-part').hidden = !linked;

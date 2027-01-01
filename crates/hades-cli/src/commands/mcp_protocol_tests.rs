@@ -736,6 +736,9 @@ async fn home_forget_reaches_the_dispatcher_with_the_fixture() {
     let frame = dispatched_frame("home_forget", json!({})).await;
     let none = json!({"dry_run": false, "with_links": false, "gone_only": false, "cursor": null});
     assert_eq!(frame["params"], none);
+    let named = json!({"files": ["0123456789abcdef0123456789abcdef"]});
+    let frame = dispatched_frame("home_forget", named.clone()).await;
+    assert_eq!(frame["params"]["files"], named["files"]);
 }
 
 /// `dryrun`, dropped without a word, would start what was only to be counted.
@@ -745,12 +748,32 @@ async fn home_ingest_and_forget_refuse_a_field_they_do_not_know() {
         ("home_ingest", json!({"dryrun": true})),
         ("home_ingest", json!({"user_files": {"dir": "/"}})),
         ("home_forget", json!({"dryrun": true})),
-        ("home_forget", json!({"files": ["x"]})),
+        ("home_forget", json!({"user_files": {"dir": "/"}})),
     ] {
         let fake = ok_fake();
         call_tool(&router(fake.clone()), 48, tool, arguments).await;
         assert!(fake.calls().is_empty(), "{tool}");
     }
+}
+
+/// A front end that sends an argument which this backend does not have is told so,
+/// and it knows an older backend by these words (g13, s76).
+#[tokio::test]
+async fn an_argument_that_home_forget_does_not_have_is_refused_by_its_name() {
+    let fake = ok_fake();
+    let value = call_tool(
+        &router(fake.clone()),
+        48,
+        "home_forget",
+        json!({"nope": []}),
+    )
+    .await;
+    assert_eq!(value["result"]["isError"], json!(true), "{value}");
+    let text = value["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("unknown field `nope`"), "{value}");
+    assert!(fake.calls().is_empty());
 }
 
 /// A field that is dropped without a word would choose more than was asked for:

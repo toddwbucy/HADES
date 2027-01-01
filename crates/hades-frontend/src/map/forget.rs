@@ -4,7 +4,7 @@
 //! does one that was moved to where the map does not look. Which files these are, the
 //! backend says. This program shows them, and removes only with `--yes`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use super::run::{MapBackend, read_whole_map};
 use super::walk::join;
 use super::wire::{ROOT_KEY, Stored, StoredRow};
+use crate::mcp_client::ToolError;
 
 /// What the person asked for.
 #[derive(Debug, Default, Clone, Copy)]
@@ -67,6 +68,9 @@ struct Page {
     names_left: bool,
     next: Option<String>,
     readings: Vec<Reading>,
+    /// With a list, at its end: how many a call without it would remove too.
+    #[serde(default)]
+    others: u64,
 }
 
 async fn page<B: MapBackend>(
@@ -78,6 +82,10 @@ async fn page<B: MapBackend>(
         .forget(request(asked, cursor))
         .await
         .context("home_forget")?;
+    read(reply)
+}
+
+fn read(reply: Value) -> anyhow::Result<Page> {
     // The parser's own error can repeat a name of the map.
     serde_json::from_value(reply)
         .ok()
@@ -122,75 +130,66 @@ pub async fn forget<B: MapBackend>(
     }
 }
 
+/// The most files that `home_forget` takes in one list.
+const PART: usize = 2_000;
+
 /// What [`forget_only`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Only {
-    /// Nothing but what was confirmed went.
-    Done,
-    /// A page held another file, and was not written. Nothing after it was either.
-    Stopped,
-    /// Another file went with a page that was written, and nothing after it.
-    More,
+    /// Nothing but files of the list went. `others` is how many files outside the
+    /// last part the backend would have removed without a list.
+    Done { others: u64 },
+    /// The backend does not know the list, and nothing was removed.
+    TooOld,
 }
 
-/// Removes, page by page, and only the files of `confirmed`.
+/// Removes the files of `confirmed` that the backend still finds loose, and no other.
 ///
-/// `home_forget` picks its files again at each call and takes no list and no bound.
-/// So each page is listed first, and written only when each file that the write
-/// would take is confirmed. What stays open is the time between the two calls for
-/// one page: a file that becomes loose then, and falls on that page, goes with it,
-/// and is only seen afterwards.
+/// The list goes in parts, and the backend's own query takes only what is in it. A
+/// backend that is older than the list refuses an argument that it does not know, so
+/// it removes nothing at the first call, and no call without the list follows.
 ///
 /// `forgotten` holds what was removed also when this ends with an error. No place
 /// is added, because the map is not read in between.
 pub async fn forget_only<B: MapBackend>(
     backend: &B,
     asked: Asked,
-    confirmed: &HashSet<&str>,
+    confirmed: &BTreeSet<&str>,
     forgotten: &mut Forgotten,
 ) -> anyhow::Result<Only> {
     forgotten.dry_run = false;
     let places = HashMap::new();
-    let dry = Asked {
-        yes: false,
-        ..asked
-    };
-    let mut cursor: Option<String> = None;
-    loop {
-        let listed = page(backend, dry, cursor.as_deref()).await?;
-        let linked = |reading: &Reading| reading.links.values().any(|links| *links > 0);
-        let mut takes = listed
-            .readings
-            .iter()
-            .filter(|reading| asked.with_links || !linked(reading))
-            .peekable();
-        let next = if takes.peek().is_none() {
-            // Nothing to take, so nothing is written, whatever has turned up since.
-            let next = listed.next.clone();
-            forgotten.kept_for_links += listed.kept_for_links;
-            next
-        } else {
-            if takes.any(|reading| !confirmed.contains(reading.file.as_str())) {
-                return Ok(Only::Stopped);
+    let files: Vec<&str> = confirmed.iter().copied().collect();
+    let mut others = 0;
+    for (at, part) in files.chunks(PART).enumerate() {
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut arguments = request(asked, cursor.as_deref());
+            arguments["files"] = json!(part);
+            let reply = match backend.forget(arguments).await {
+                Err(error) if at == 0 && cursor.is_none() && knows_no_list(&error) => {
+                    return Ok(Only::TooOld);
+                }
+                reply => reply.context("home_forget")?,
+            };
+            let page = read(reply)?;
+            let next = page.next.clone();
+            others = page.others;
+            forgotten.add(page, &places);
+            if next.is_none() {
+                break;
             }
-            let written = page(backend, asked, cursor.as_deref()).await?;
-            let more = written
-                .readings
-                .iter()
-                .any(|reading| reading.done && !confirmed.contains(reading.file.as_str()));
-            let next = written.next.clone();
-            forgotten.add(written, &places);
-            if more {
-                return Ok(Only::More);
-            }
-            next
-        };
-        if next.is_none() {
-            return Ok(Only::Done);
+            anyhow::ensure!(next != cursor, "home_forget gave the same page twice");
+            cursor = next;
         }
-        anyhow::ensure!(next != cursor, "home_forget gave the same page twice");
-        cursor = next;
     }
+    Ok(Only::Done { others })
+}
+
+/// How the endpoint refuses `files` when its `home_forget` does not have it. It has
+/// refused every argument that it does not know since the tool exists.
+fn knows_no_list(error: &ToolError) -> bool {
+    error.message.contains("unknown field `files`")
 }
 
 /// The arguments of one `home_forget`.
@@ -240,7 +239,6 @@ mod tests {
     use super::super::run::tests::{InMemory, map};
     use super::super::testing::put;
     use super::*;
-    use crate::mcp_client::ToolError;
 
     fn page(files: &[&str], removed: u64, next: Option<&str>) -> Result<Value, ToolError> {
         let readings: Vec<Value> = files
@@ -377,5 +375,81 @@ mod tests {
         let forgotten = run(&backend, Asked::default()).await;
         assert_eq!((forgotten.kept_for_links, forgotten.readings.len()), (1, 1));
         assert_eq!(forgotten.readings[0].links["notes_edges"], 2);
+    }
+
+    fn keys(count: usize) -> Vec<String> {
+        (0..count).map(|n| format!("{n:032x}")).collect()
+    }
+
+    fn confirmed(files: &[String]) -> BTreeSet<&str> {
+        files.iter().map(String::as_str).collect()
+    }
+
+    fn last(others: u64) -> Result<Value, ToolError> {
+        Ok(
+            json!({"dry_run": false, "removed": 1, "kept_for_links": 0, "next": null,
+                  "readings": [], "others": others}),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_long_list_is_sent_in_parts_that_the_backend_takes() {
+        let files = keys(4_001);
+        // The first part takes two calls.
+        let backend = backend(vec![page(&[], 1, Some("c1")), last(9), last(7), last(3)]);
+        let mut forgotten = Forgotten::default();
+        let ended = forget_only(&backend, YES, &confirmed(&files), &mut forgotten).await;
+        assert_eq!(ended.unwrap(), Only::Done { others: 3 });
+        assert_eq!(forgotten.removed, 4);
+        let sent = backend.forgets.borrow();
+        let parts: Vec<_> = (sent.iter())
+            .map(|body| {
+                let files = body["files"].as_array().unwrap();
+                (files.len(), files[0].clone(), body.get("cursor").cloned())
+            })
+            .collect();
+        let at = |n: usize| json!(files[n]);
+        assert_eq!(
+            parts,
+            [
+                (2_000, at(0), None),
+                (2_000, at(0), Some(json!("c1"))),
+                (2_000, at(2_000), None),
+                (1, at(4_000), None),
+            ]
+        );
+        assert!(sent.iter().all(|body| body["dry_run"] == false), "{sent:?}");
+    }
+
+    /// An empty list is refused by the backend, so none is sent.
+    #[tokio::test]
+    async fn no_confirmed_file_makes_no_call() {
+        let backend = backend(vec![]);
+        let mut forgotten = Forgotten::default();
+        let ended = forget_only(&backend, YES, &BTreeSet::new(), &mut forgotten).await;
+        assert_eq!(ended.unwrap(), Only::Done { others: 0 });
+        assert!(backend.forgets.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_the_refusal_of_the_list_makes_a_backend_an_older_one() {
+        let files = keys(1);
+        let refused = |message: &str| {
+            Err(ToolError {
+                code: "REFUSED".into(),
+                message: message.into(),
+            })
+        };
+        let older = backend(vec![refused(
+            "failed to deserialize parameters: unknown field `files`, expected one of `db`",
+        )]);
+        let mut forgotten = Forgotten::default();
+        let ended = forget_only(&older, YES, &confirmed(&files), &mut forgotten).await;
+        assert_eq!(ended.unwrap(), Only::TooOld);
+        assert_eq!(older.forgets.borrow().len(), 1);
+
+        let other = backend(vec![refused("busy: a read is running")]);
+        let ended = forget_only(&other, YES, &confirmed(&files), &mut forgotten).await;
+        assert!(ended.unwrap_err().to_string().contains("home_forget"));
     }
 }

@@ -41,7 +41,7 @@ context for the whole session, so the surface has to earn its size.
 | `workspace_delete` | erases a discarded workspace, its entries and its history. Refused to an agent entry |
 | `home_list` / `home_apply` | page and change the stored map of a client's home folder, only for a [client with its own account](#the-home-map). An agent entry reads it and does not change it |
 | `home_choose` / `home_put` | choose what is read from the home folder, and take the front end's copy of a chosen file, for the same clients. Both are refused to an agent entry |
-| `home_ingest` / `home_forget` | read the chosen files into the client's database, and remove what was read from files that are gone or not chosen, for the same clients. Both are refused to an agent entry, a dry run too |
+| `home_ingest` / `home_forget` | read the chosen files into the client's database, and remove what was read from files that are gone or not chosen (all of them, or only the ones a `files` list names), for the same clients. Both are refused to an agent entry, a dry run too |
 | `conversation_put` / `conversation_forget` | store and remove parts of the client's own conversations with an agent, for the same clients. Both are refused to an agent entry, a dry run too |
 
 The eleven workspace tools are listed for every client. The three that read are
