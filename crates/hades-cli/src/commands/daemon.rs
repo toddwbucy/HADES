@@ -11,7 +11,7 @@
 //! socket peers are local operators, so connections here run under
 //! [`ConnectionPolicy::local_admin`].
 
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -564,6 +564,8 @@ async fn serve_unix(socket: &str, pool: &Arc<ArangoPool>, config: &Arc<HadesConf
 
     let listener =
         UnixListener::bind(socket).with_context(|| format!("failed to bind {socket}"))?;
+    close_to_others(Path::new(socket))
+        .with_context(|| format!("failed to restrict the mode of {socket}"))?;
     tracing::info!(socket, "daemon listening");
 
     // Accept loop with graceful shutdown.
@@ -574,7 +576,7 @@ async fn serve_unix(socket: &str, pool: &Arc<ArangoPool>, config: &Arc<HadesConf
         tokio::select! {
             result = listener.accept() => {
                 let (stream, _addr) = result.context("accept failed")?;
-                let Some(permit) = super::transport_limits::try_connection() else {
+                let Some(permit) = super::transport_limits::try_local_connection() else {
                     // Refuse before allocating a request buffer or spawning work.
                     drop(stream);
                     continue;
@@ -600,6 +602,16 @@ async fn serve_unix(socket: &str, pool: &Arc<ArangoPool>, config: &Arc<HadesConf
     tracing::info!("socket removed, daemon stopped");
 
     Ok(())
+}
+
+/// Take every "other" bit off the socket. Every peer gets the local admin
+/// ceiling, so who may connect is the file mode, and `bind` leaves that to the
+/// umask. Owner and group keep what they have: the system unit's operators
+/// connect through the group.
+fn close_to_others(socket: &Path) -> std::io::Result<()> {
+    let mut permissions = std::fs::metadata(socket)?.permissions();
+    permissions.set_mode(permissions.mode() & !0o007);
+    std::fs::set_permissions(socket, permissions)
 }
 
 // ---------------------------------------------------------------------------
@@ -790,6 +802,48 @@ mod tests {
                 .is_err(),
             "the MCP endpoint was left serving after startup failed"
         );
+    }
+
+    #[test]
+    fn closing_the_socket_to_others_keeps_owner_and_group() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for (before, after) in [(0o777, 0o770), (0o755, 0o750), (0o770, 0o770)] {
+            std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(before)).unwrap();
+            close_to_others(file.path()).unwrap();
+            let mode = std::fs::metadata(file.path()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, after, "from {before:o}");
+        }
+    }
+
+    /// Only the owner and the group may hold any bit of the socket, whatever
+    /// the umask of the process left on it.
+    #[tokio::test]
+    async fn the_daemon_socket_gives_others_no_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hades.sock");
+        let path = socket.to_str().unwrap().to_string();
+        let mut config = HadesConfig::default();
+        config.database.name = Some("fixture".to_string());
+        let config = Arc::new(config);
+        let pool = Arc::new(ArangoPool::from_config(&config).unwrap());
+        let server = tokio::spawn(async move { serve_unix(&path, &pool, &config).await });
+        // Without a connection: one would hold a slot of the count that the
+        // test of the connection caps takes whole, and one can succeed before
+        // the mode is set.
+        let mut mode = None;
+        let closed = timeout(Duration::from_secs(5), async {
+            while mode.is_none_or(|mode| mode & 0o007 != 0) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                mode = std::fs::metadata(&socket)
+                    .ok()
+                    .map(|found| found.permissions().mode());
+            }
+        })
+        .await;
+        server.abort();
+        assert!(closed.is_ok(), "no socket, or others hold bits: {mode:?}");
     }
 
     // --- s11: flags and startup order --------------------------------------

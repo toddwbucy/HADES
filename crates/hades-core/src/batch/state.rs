@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
@@ -77,7 +78,19 @@ impl BatchState {
                 .create(parent)?;
         }
         let tmp_path = path.with_extension("json.tmp");
-        fs::write(&tmp_path, json)?;
+        // The default checkpoint sits in the folder the CLI runs in, which may
+        // be the tree being ingested. Whatever that tree left at the temporary
+        // name is removed, not written through, and `create_new` refuses a name
+        // that comes back in between.
+        match fs::remove_file(&tmp_path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?
+            .write_all(json.as_bytes())?;
         fs::rename(&tmp_path, path)?;
         Ok(())
     }
@@ -146,6 +159,21 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn save_does_not_write_through_a_link_at_the_temporary_name() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("state.json");
+        let other = dir.path().join("other");
+        fs::write(&other, "keep").unwrap();
+        std::os::unix::fs::symlink(&other, path.with_extension("json.tmp")).unwrap();
+
+        BatchState::new().save(&path).unwrap();
+
+        assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
+        assert!(fs::symlink_metadata(&path).unwrap().is_file());
+        assert!(BatchState::load(&path).unwrap().is_some());
     }
 
     #[test]
