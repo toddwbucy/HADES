@@ -539,8 +539,14 @@ impl<B: MapBackend> Folders<B> {
         };
         missing.extend(not_mapped.iter().filter(stale).cloned());
 
-        let places: Vec<String> = plan::places(&rows).into_keys().collect();
-        let asked = mapped.iter().chain(&not_mapped).chain(&places);
+        // A disk matters where a mark or a choice is, and above it. The map may hold
+        // far more places than that, and each look is a few calls on the disk.
+        let chosen: Vec<String> = plan::places(&rows)
+            .into_iter()
+            .filter(|(_, key)| choices.has(key))
+            .map(|(place, _)| place)
+            .collect();
+        let asked = mapped.iter().chain(&not_mapped).chain(&chosen);
         let other_disks = disks_among(asked.map(String::as_str), &|place| {
             starts_a_disk(&self.home, place)
         });

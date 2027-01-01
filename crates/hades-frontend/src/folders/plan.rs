@@ -528,13 +528,22 @@ async fn count<B: MapBackend>(
             unchosen.insert(key);
         }
     }
-    // Files that this run finds gone: their text stays until the person says.
+    // Files that this run finds gone: their text stays until the person says. One that
+    // the backend lists already counts too, whatever covers it: its read may have
+    // failed, and `home_forget` then takes it with the gone ones.
+    let listed: HashSet<&str> = forgotten
+        .readings
+        .iter()
+        .map(|reading| reading.file.as_str())
+        .collect();
     for op in &compared.ops {
         let Some(key) = op["key"].as_str() else {
             continue;
         };
         let read = before.get(key).is_some_and(|row| {
-            !row.folder && row.present && (has_reading(row.state.as_deref()) || was_covered(key))
+            !row.folder
+                && row.present
+                && (has_reading(row.state.as_deref()) || was_covered(key) || listed.contains(key))
         });
         if op["op"] == "gone" && op.get("reason").is_none() && read && !linked.contains(key) {
             gone.insert(key);

@@ -158,7 +158,9 @@ fn written(entry: &str) -> String {
     let quoted = Value::String(literal).to_string();
     let mut out = String::new();
     for character in quoted.chars() {
-        if character.is_control() || matches!(character, '\u{fffe}' | '\u{ffff}') {
+        if character.is_control()
+            || matches!(character, '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}')
+        {
             out.push_str(&format!("\\u{:04x}", u32::from(character)));
         } else {
             out.push(character);
@@ -411,6 +413,11 @@ impl Choices {
         Self(nodes)
     }
 
+    /// Whether anything is chosen or left out at a node.
+    pub fn has(&self, node: &str) -> bool {
+        self.0.contains_key(node)
+    }
+
     /// Whether the choice of a folder was made with a pattern. The page shows it and
     /// does not change it.
     pub fn typed(&self, node: &str) -> bool {
@@ -622,15 +629,28 @@ pub fn changes(
         false => Cover::No,
     };
     let mut covers: HashMap<&str, Cover> = HashMap::new();
+    // Where a choice by type that holds at a folder was made. "" is the home folder.
+    let mut made: HashMap<&str, &str> = HashMap::new();
     for (place, key) in folders {
-        let above = above(&covers, place, root);
+        let above_at = upwards(place)
+            .skip(1)
+            .find_map(|at| covers.get(at).map(|cover| (at, *cover)));
+        let above = above_at.map_or(root, |(_, cover)| cover);
+        let source = above_at.and_then(|(at, _)| made.get(at).copied());
+        let source = source.unwrap_or("");
         let want = chain(&marks.embedded, &marks.not_embedded, place, apart);
         let named = |list: &[String]| list.iter().any(|entry| entry == place);
         // Below a choice by type only what the marks name is set.
         let rule = if choices.typed(key) {
             None
         } else if above == Cover::Typed {
-            (named(&marks.embedded) || named(&marks.not_embedded)).then_some(want)
+            // A folder that takes nothing from above, and all below it, takes no
+            // choice by type from there either.
+            let shut = !want
+                && upwards(place)
+                    .take_while(|at| *at != source)
+                    .any(|at| own(at, apart));
+            (shut || named(&marks.embedded) || named(&marks.not_embedded)).then_some(want)
         } else {
             (want != (above == Cover::Yes)).then_some(want)
         };
@@ -640,6 +660,10 @@ pub fn changes(
             None => above,
         };
         covers.insert(place, cover);
+        if cover == Cover::Typed {
+            let from = if choices.typed(key) { place } else { source };
+            made.insert(place, from);
+        }
         if let Some(rule) = rule {
             desired.insert(key, rule);
         }

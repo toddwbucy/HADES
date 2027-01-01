@@ -148,18 +148,22 @@ impl MapBackend for Backend {
         let ops = arguments["ops"].as_array().unwrap();
         // What was read of a row that the settings take off goes with it, and the
         // reply says of how many files.
-        let read: Vec<String> = self
-            .stored()
-            .rows
-            .into_iter()
-            .filter(|row| row.is_read())
-            .map(|row| row.key)
-            .collect();
+        let taken: Vec<&Value> = ops.iter().filter(|op| op.get("reason").is_some()).collect();
+        let read: HashSet<String> = match taken.is_empty() {
+            true => HashSet::new(),
+            false => self
+                .stored()
+                .rows
+                .into_iter()
+                .filter(|row| row.is_read())
+                .map(|row| row.key)
+                .collect(),
+        };
         let mut withheld = 0;
-        for op in ops.iter().filter(|op| op.get("reason").is_some()) {
+        for op in taken {
             let key = op["key"].as_str().unwrap();
             let edge = self.edges.lock().unwrap().remove(key).is_some();
-            withheld += u64::from(edge || read.iter().any(|read| read == key));
+            withheld += u64::from(edge || read.contains(key));
         }
         let mut model = self.model.lock().unwrap();
         let mut reply = model
@@ -1386,6 +1390,10 @@ fn a_name_with_a_control_character_is_written_and_read_back() {
         "a\u{85}b",
         "a\u{9f}",
         "a\u{fffe}",
+        "a \u{2028} b",
+        "a \u{2029}b",
+        "a\u{2028} ",
+        " \u{2029}",
     ] {
         let at = std::path::Path::new("map.yaml");
         let entry = [name.to_owned()];
@@ -1563,4 +1571,103 @@ async fn the_summary_says_when_no_file_could_be_read() {
     assert_eq!(run["summary"], "Mapped 1 folder and 1 file.");
     let run = screen.take(&marks(&["Docs"], &["Docs"])).await;
     assert_eq!(run["summary"], "No file was read.");
+}
+
+/// A file whose read failed leaves a reading. When no choice covers it any more and it
+/// is deleted, the run counts it with the gone ones, and refuses nothing.
+#[tokio::test]
+async fn a_failed_file_that_no_choice_covers_and_that_is_gone_is_counted() {
+    let screen = screen(&["Docs/a.md", "Docs/lost.md"]).await;
+    screen
+        .backend
+        .fails
+        .lock()
+        .unwrap()
+        .insert("lost.md".into());
+    screen.take(&marks(&["Docs"], &["Docs"])).await;
+    // Another command takes the choice back, and the file is deleted.
+    screen.backend.choices.lock().unwrap().clear();
+    std::fs::remove_file(screen.path("Docs/lost.md")).unwrap();
+    let mapped = marks(&["Docs"], &[]);
+    let plan = screen.plan(&mapped).await;
+    assert_eq!(plan["remove"]["gone"], 1, "{plan}");
+    assert_eq!(plan["remove"]["not_embedded"], 1, "{plan}");
+    let run = screen.ingest(&plan, [true, true, false]).await;
+    assert_eq!(run["error"], Value::Null, "{run}");
+    assert_eq!(run["notes"], json!([]), "{run}");
+    assert!(screen.backend.edges.lock().unwrap().is_empty());
+}
+
+/// The disks are looked for at the marks, at the choices and above both, not at
+/// every row of the map.
+#[tokio::test]
+async fn disks_are_looked_for_where_a_mark_or_a_choice_is() {
+    let screen = screen(&["Docs/chosen/a.md", "Docs/plain/b.md"]).await;
+    screen.take(&marks(&["Docs"], &["Docs/chosen"])).await;
+    crate::map::settings::made_up_disk(&screen.path("Docs/chosen"));
+    crate::map::settings::made_up_disk(&screen.path("Docs/plain"));
+    let answer = screen.ok("marks", json!({})).await;
+    assert_eq!(answer["other_disks"], json!(["Docs/chosen"]), "{answer}");
+}
+
+/// A choice by type stops where the marks stop: at a hidden folder and at another
+/// disk, which take nothing from above.
+#[tokio::test]
+async fn a_choice_by_type_does_not_reach_a_folder_that_takes_nothing_from_above() {
+    let screen = screen(&[
+        "Projects/a.md",
+        "Projects/disk/b.md",
+        "Projects/.own/c.md",
+        "Projects/.way/inner/d.md",
+    ])
+    .await;
+    crate::map::settings::made_up_disk(&screen.path("Projects/disk"));
+    let mapped = [
+        "Projects",
+        "Projects/disk",
+        "Projects/.own",
+        "Projects/.way/inner",
+    ];
+    screen.take(&marks(&mapped, &[])).await;
+    // As `map choose --types md` makes it.
+    let node = (screen.backend.key("Projects"), "include".to_owned());
+    let types = vec!["*.md".to_owned()];
+    screen.backend.choices.lock().unwrap().insert(node, types);
+
+    let wanted = screen.ok("marks", json!({})).await["marks"].clone();
+    let plan = screen.plan(&wanted).await;
+    assert_eq!(plan["embed"]["files"], 1, "{plan}");
+    let run = screen.ingest(&plan, [true, false, false]).await;
+    assert_eq!(run["error"], Value::Null, "{run}");
+    let state = |place: &str| screen.backend.state(place);
+    assert_eq!(state("Projects/a.md"), Some("current".into()));
+    for place in [
+        "Projects/disk/b.md",
+        "Projects/.own/c.md",
+        "Projects/.way/inner/d.md",
+    ] {
+        assert_eq!(state(place), Some("mapped".into()), "{place}");
+    }
+    let again = screen.ok("marks", json!({})).await;
+    assert_eq!(again["by_type"], json!(["Projects"]), "{again}");
+    let plan = screen.plan(&again["marks"]).await;
+    for (part, fields) in [
+        (
+            "map",
+            &["add", "take_off", "files", "files_off", "other"][..],
+        ),
+        ("embed", &["files"]),
+        ("remove", &["unmapped", "not_embedded", "gone", "linked"]),
+    ] {
+        for field in fields {
+            assert_eq!(plan[part][field], 0, "{part}.{field} of {plan}");
+        }
+    }
+
+    // Their boxes still work.
+    let mut all = again["marks"].clone();
+    all["embedded"] = json!(["Projects/disk", "Projects/.own"]);
+    screen.take(&all).await;
+    assert_eq!(state("Projects/disk/b.md"), Some("current".into()));
+    assert_eq!(state("Projects/.own/c.md"), Some("current".into()));
 }

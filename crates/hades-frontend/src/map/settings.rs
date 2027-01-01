@@ -2,7 +2,7 @@
 //! because they decide what leaves it.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::Metadata;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
@@ -696,19 +696,19 @@ pub(crate) fn disks_among<'a>(
     places: impl Iterator<Item = &'a str>,
     starts: &dyn Fn(&str) -> Option<bool>,
 ) -> Vec<String> {
-    let mut found = Vec::new();
+    let mut seen: HashMap<&str, Option<bool>> = HashMap::new();
     for place in places {
         let ends = place.match_indices('/').map(|(end, _)| end);
         for end in ends.chain([place.len()]) {
-            match starts(&place[..end]) {
-                Some(true) => found.push(place[..end].to_owned()),
-                Some(false) => {}
-                None => break,
+            let at = &place[..end];
+            if seen.entry(at).or_insert_with(|| starts(at)).is_none() {
+                break;
             }
         }
     }
+    let disks = seen.into_iter().filter(|(_, starts)| *starts == Some(true));
+    let mut found: Vec<String> = disks.map(|(place, _)| place.to_owned()).collect();
     found.sort();
-    found.dedup();
     found
 }
 
@@ -1598,6 +1598,22 @@ mod tests {
         }
         let marked = Settings::default().check_folders(dir.path()).unwrap();
         assert!(marked.keys.is_empty() && marked.claude.is_empty());
+    }
+
+    /// A stored map holds many places below the same folders, and each look is a few
+    /// calls on the disk.
+    #[test]
+    fn each_folder_is_looked_at_once() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let starts = |rel: &str| {
+            asked.borrow_mut().push(rel.to_owned());
+            (rel != "a/gone").then_some(rel == "a/b")
+        };
+        let places = ["a/b/c", "a/b/d", "a/b", "a/gone/x", "a/gone/y"];
+        assert_eq!(disks_among(places.into_iter(), &starts), ["a/b"]);
+        let mut asked = asked.into_inner();
+        asked.sort();
+        assert_eq!(asked, ["a", "a/b", "a/b/c", "a/b/d", "a/gone"]);
     }
 
     /// A disk that a mark goes through takes no mark from above, so only the way goes.

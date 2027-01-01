@@ -193,11 +193,14 @@ happen.
 
 Your first Ingest makes the map hold **only** what you marked. What was on the map
 before and has no mark comes off it. The page asks you first. A folder that your
-settings file lists as `closed` keeps its name there.
+settings file lists as `closed` keeps its name there. One whose name starts with a
+dot does not: it comes off too.
 
 **Ingest**
 
 Press **Ingest**. When something would be removed, a question opens.
+
+The number of files in the question can be a little too high, never too low.
 
 - **No, go back** changes nothing.
 - **Yes, ingest and remove** does it. **It is permanent. Only a backup brings it back.**
