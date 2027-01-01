@@ -1,14 +1,16 @@
-//! The local HTTP server: the page's files, and seven read-only routes.
+//! The local HTTP server: the page's files, seven read-only routes, and the five of
+//! the folder screen (`folders`).
 //!
 //! Each route is one method of [`Calls`], so what a page can ask of the endpoint
 //! is the list in `calls.rs`. Who may ask at all is decided in `access.rs`:
 //! [`router`] puts every route and every file behind its guard, and nothing is
-//! added after it. No route writes.
+//! added after it. Of the seven none writes.
 //!
 //! The process connects to the endpoint before it opens its port. A wrong
 //! folder or address is then an error in the terminal, and not a page that
 //! shows nothing (g9 step 2).
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -26,11 +28,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::access::{Access, guard};
-use crate::calls::{CallError, Calls, Endpoint, seen_text};
+use crate::calls::{CallError, Calls, Endpoint, Start, seen_text};
+use crate::folders::{self, Folders};
+use crate::map::run::MapBackend;
+use crate::map::walk::Git;
 use crate::mcp_client::{McpClient, load_identity};
 use crate::payload::BoundedJson;
 use crate::shutdown::shutdown_requested;
-use crate::transport_limits::AdmittedListener;
+use crate::transport_limits::{AdmittedListener, CONNECTION_LIFETIME};
 
 /// How long one route may take. The endpoint ends a call at 60 s and the client
 /// at 70 s, so the page gets their answer and not a cut line.
@@ -85,9 +90,28 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     ),
 ];
 
+/// The files of the folder screen, which `--no-folders` leaves out.
+const FOLDER_ASSETS: &[(&str, &str, &[u8])] = &[
+    ("/folders", HTML, include_bytes!("../web/folders.html")),
+    ("/folders.css", CSS, include_bytes!("../web/folders.css")),
+    (
+        "/folders-model.js",
+        JS,
+        include_bytes!("../web/folders-model.js"),
+    ),
+    ("/folders.js", JS, include_bytes!("../web/folders.js")),
+];
+
 /// Serves the viewer until a signal ends it. Nothing listens before the
 /// endpoint has answered.
-pub async fn serve(endpoint: &str, identity_dir: &Path, bind: &str) -> Result<()> {
+///
+/// `home` is the folder of the folder screen, and `None` leaves the screen out.
+pub async fn serve(
+    endpoint: &str,
+    identity_dir: &Path,
+    bind: &str,
+    home: Option<OsString>,
+) -> Result<()> {
     let requested = Access::loopback(bind)?;
     let identity = load_identity(identity_dir)?;
     let client = tokio::select! {
@@ -97,13 +121,16 @@ pub async fn serve(endpoint: &str, identity_dir: &Path, bind: &str) -> Result<()
         }
         () = shutdown_requested() => bail!("stopped before the viewer was ready"),
     };
-    run(Calls::new(client), requested, print_ready).await
+    let client = Arc::new(client);
+    let folders = Folders::of(client.clone(), home, Git::Machine);
+    run(Calls::new(client), folders, requested, print_ready).await
 }
 
 /// The part of [`serve`] after the connection. `announce` gets the one line that
 /// holds the link, once the port is open.
-async fn run<E: Endpoint>(
+async fn run<E: Endpoint, B: MapBackend + Send + Sync + 'static>(
     calls: Calls<E>,
+    folders: Option<Arc<Folders<B>>>,
     requested: SocketAddr,
     announce: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
@@ -116,21 +143,31 @@ async fn run<E: Endpoint>(
         .local_addr()
         .context("failed to read the bound address")?;
     let access = Arc::new(Access::new(addr, calls.database().to_owned()));
-    let app = router(Arc::new(calls), access.clone());
+    let screen = folders.clone().map(folders::routes);
+    let lifetime = match screen {
+        Some(_) => folders::ROUTE_TIME + Duration::from_secs(60),
+        None => CONNECTION_LIFETIME,
+    };
+    let app = router(Arc::new(calls), access.clone(), screen);
     tracing::info!(%addr, "hades-viewer serving");
     announce(&format!(
         "hades-viewer is ready. Open this link once: {}",
         access.link()
     ))?;
-    let server =
-        axum::serve(AdmittedListener(listener), app).with_graceful_shutdown(shutdown_requested());
-    tokio::select! {
+    let server = axum::serve(AdmittedListener(listener, lifetime), app)
+        .with_graceful_shutdown(shutdown_requested());
+    let served = tokio::select! {
         ended = server => ended.context("server error"),
         () = async {
             shutdown_requested().await;
             tokio::time::sleep(STOP_GRACE).await;
         } => Ok(()),
+    };
+    // A run ends between two requests to the endpoint, not in the middle of one.
+    while folders.as_ref().is_some_and(|folders| folders.running()) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    served
 }
 
 /// The ready line is the command's output, so it goes to stdout. It holds the
@@ -146,9 +183,17 @@ fn print_ready(line: &str) -> Result<()> {
 }
 
 /// Every route and every file, behind the guard.
-pub fn router<E: Endpoint>(calls: Arc<Calls<E>>, access: Arc<Access>) -> Router {
+pub fn router<E: Endpoint>(
+    calls: Arc<Calls<E>>,
+    access: Arc<Access>,
+    folders: Option<Router>,
+) -> Router {
+    let has_folders = folders.is_some();
     let mut routes = Router::new()
-        .route("/api/start", get(start::<E>))
+        .route(
+            "/api/start",
+            get(move |state: Held<E>| start::<E>(state, has_folders)),
+        )
         .route("/api/list", get(list::<E>))
         .route("/api/search", get(search::<E>))
         .route("/api/passage", get(passage::<E>))
@@ -157,11 +202,15 @@ pub fn router<E: Endpoint>(calls: Arc<Calls<E>>, access: Arc<Access>) -> Router 
         .route("/api/text", get(text::<E>))
         .route_layer(middleware::from_fn(route_deadline))
         .with_state(calls);
-    for &(path, kind, body) in ASSETS {
+    let screen = if has_folders { FOLDER_ASSETS } else { &[] };
+    for &(path, kind, body) in ASSETS.iter().chain(screen) {
         routes = routes.route(
             path,
             get(move || async move { ([(header::CONTENT_TYPE, kind)], body) }),
         );
+    }
+    if let Some(folders) = folders {
+        routes = routes.merge(folders);
     }
     guard(routes, access)
 }
@@ -200,8 +249,20 @@ fn read<T>(asked: Asked<T>) -> Result<T, CallError> {
         .map_err(|_| CallError::invalid("the request lacks a value, or holds one twice".into()))
 }
 
-async fn start<E: Endpoint>(State(calls): Held<E>) -> Response {
-    answer(calls.start().await)
+/// What the page needs first, and whether this viewer has the folder screen.
+#[derive(Serialize)]
+struct Started {
+    #[serde(flatten)]
+    start: Start,
+    folders: bool,
+}
+
+async fn start<E: Endpoint>(State(calls): Held<E>, folders: bool) -> Response {
+    let work = async {
+        let start = calls.start().await?;
+        Ok(Started { start, folders })
+    };
+    answer(work.await)
 }
 
 #[derive(Deserialize)]
@@ -297,6 +358,8 @@ mod tests {
     use super::*;
     use crate::calls::tests::{Fake, fails, fake, healthy};
 
+    const NO_SCREEN: Option<Arc<Folders<McpClient>>> = None;
+
     /// One request for each route, as the page sends it.
     const ROUTES: [&str; 7] = [
         "/api/start",
@@ -355,7 +418,7 @@ mod tests {
     async fn viewer(calls: Arc<Calls<Fake>>) -> Viewer {
         let access = Access::new(HOST.parse().unwrap(), calls.database().to_owned());
         let link = access.link();
-        let app = router(calls.clone(), Arc::new(access));
+        let app = router(calls.clone(), Arc::new(access), None);
         let opened = ask(
             &app,
             Method::GET,
@@ -394,7 +457,7 @@ mod tests {
     async fn the_api_routes_are_exactly_these() {
         let viewer = viewer(answers_all()).await;
         for (uri, keys) in ROUTES.into_iter().zip([
-            &["collections", "database", "graphs"][..],
+            &["collections", "database", "folders", "graphs"][..],
             &["rows", "total"],
             &["hits"],
             &["id"],
@@ -553,7 +616,7 @@ mod tests {
         let _admission = crate::transport_limits::ADMISSION_FIXTURE.lock().await;
         let (send, printed) = tokio::sync::oneshot::channel::<String>();
         let calls = Arc::into_inner(healthy()).unwrap();
-        let server = run(calls, "127.0.0.1:0".parse().unwrap(), |line| {
+        let server = run(calls, NO_SCREEN, "127.0.0.1:0".parse().unwrap(), |line| {
             send.send(line.to_owned()).unwrap();
             Ok(())
         });
@@ -609,7 +672,7 @@ mod tests {
     async fn a_link_that_cannot_be_printed_ends_the_start_and_is_not_repeated() {
         let link = Mutex::new(String::new());
         let calls = Arc::into_inner(healthy()).unwrap();
-        let ended = run(calls, "127.0.0.1:0".parse().unwrap(), |line| {
+        let ended = run(calls, NO_SCREEN, "127.0.0.1:0".parse().unwrap(), |line| {
             *link.lock().unwrap() = line.rsplit_once("key=").unwrap().1.to_owned();
             Err(anyhow!("stdout is closed"))
         })
@@ -626,7 +689,7 @@ mod tests {
     async fn a_refused_start_names_its_cause() {
         let dir = tempfile::tempdir().unwrap();
         let start = async |bind: &str| {
-            let error = serve("https://127.0.0.1:1/mcp", dir.path(), bind).await;
+            let error = serve("https://127.0.0.1:1/mcp", dir.path(), bind, None).await;
             format!("{:#}", error.unwrap_err())
         };
         let error = start("0.0.0.0:0").await;

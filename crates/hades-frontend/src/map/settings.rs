@@ -648,7 +648,7 @@ pub(crate) struct Marked {
     /// Of the entries of `not_mapped` that name a folder.
     pub(super) not_mapped: Vec<Identity>,
     /// See [`Settings::disks_on_the_way`].
-    pub(super) apart: Vec<String>,
+    pub(crate) apart: Vec<String>,
     /// Of the key folders, with `mapped`: nothing of one goes, whatever else says
     /// so. A key folder can have a second name, by a link or a bind mount.
     pub(crate) keys: Vec<Identity>,
@@ -658,6 +658,13 @@ pub(crate) struct Marked {
     /// number of a deleted folder to a new one, and what the map holds of the old one
     /// must not be taken for what the new one hides (g13 step 3).
     pub(super) born: Vec<(Identity, String)>,
+}
+
+impl Marked {
+    /// The identities of the private folders.
+    pub(crate) fn private_identities(self) -> Vec<Identity> {
+        self.private
+    }
 }
 
 impl Marked {

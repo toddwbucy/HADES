@@ -108,7 +108,7 @@ pub struct Walk {
     pub(super) went_away: Vec<(usize, String)>,
     /// The identities of the private and closed folders of the settings, and of
     /// those in `not_mapped`.
-    pub(super) marked: Marked,
+    pub(crate) marked: Marked,
 }
 
 /// The most notices that are kept, so that a large tree cannot make the list
@@ -434,7 +434,6 @@ pub(crate) struct Looked {
 pub(crate) struct Child {
     pub name: String,
     pub dev: u64,
-    pub ino: u64,
     /// An ignore rule matches it.
     pub ignored: bool,
 }
@@ -506,7 +505,6 @@ pub(crate) fn look_into(
             looked.folders.push(Child {
                 name: name.to_owned(),
                 dev: meta.dev(),
-                ino: meta.ino(),
                 ignored,
             });
         } else if !ignored && !name.starts_with('.') && (meta.is_file() || meta.is_symlink()) {
@@ -1087,7 +1085,7 @@ fn new_entry(parent: Option<usize>, name: &str, meta: &Metadata, kind: Kind) -> 
     }
 }
 
-pub(super) fn join(rel: &str, name: &str) -> String {
+pub(crate) fn join(rel: &str, name: &str) -> String {
     if rel.is_empty() {
         name.to_owned()
     } else {

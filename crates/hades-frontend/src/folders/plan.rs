@@ -1,0 +1,465 @@
+//! What Ingest would do with the marks of the page (g13).
+//!
+//! It walks the disk with the new marks, which are only in memory, and compares with
+//! the stored map by the code of `map`. Nothing is written and nothing is changed.
+//! The calls that it makes read the map, the choices and the readings.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use anyhow::Context;
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+
+use super::marks::{self, Choices, Marks, Stated};
+use super::{Folders, Refused};
+use crate::map::diff::{self, diff, hash_candidates};
+use crate::map::forget::{self, Forgotten};
+use crate::map::report;
+use crate::map::run::{Hashed, MapBackend, Removal, hash_all, new_key, read_whole_map, would_stop};
+use crate::map::settings::{Place, Settings};
+use crate::map::upload::never_taken;
+use crate::map::walk::{Kind, Walk, join, walk_under};
+use crate::map::wire::{ROOT_KEY, RowKind, Stored};
+
+/// The most documents that stay for a link that the page lists.
+const MAX_LINKED: usize = 100;
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct Plan {
+    /// The id by which `ingest` names it.
+    pub plan: String,
+    pub map: MapCounts,
+    pub embed: Embed,
+    pub remove: Remove,
+    pub linked: Vec<String>,
+    /// Folders that go in by their names only, on the way to a mark.
+    pub way: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+/// In folders.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct MapCounts {
+    pub add: u64,
+    pub take_off: u64,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct Embed {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// In files.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct Remove {
+    pub unmapped: u64,
+    pub not_embedded: u64,
+    pub gone: u64,
+    pub linked: u64,
+}
+
+impl Plan {
+    /// Whether the run needs a yes to the question, before any box of it is ticked.
+    pub fn removes(&self) -> bool {
+        self.map.take_off + self.remove.unmapped + self.remove.not_embedded > 0
+    }
+}
+
+/// A plan with what the run needs to hold to it.
+pub struct Computed {
+    pub plan: Plan,
+    pub marks: Marks,
+    /// What the disk, the settings file and the stored state said.
+    pub print: [u8; 32],
+    /// The settings file as it was, and as the run writes it.
+    pub old: Option<Vec<u8>>,
+    pub text: String,
+    /// The most that the map pass may take off.
+    pub removal: Removal,
+    /// How many ops the map pass sends.
+    pub ops: u64,
+}
+
+/// A stored row as it is after the map pass.
+#[derive(Clone)]
+pub struct Row {
+    pub folder: bool,
+    pub parent: String,
+    pub name: String,
+    pub present: bool,
+    pub state: Option<String>,
+    pub size: Option<u64>,
+    pub mtime: Option<String>,
+}
+
+pub fn has_reading(state: Option<&str>) -> bool {
+    matches!(state, Some("current" | "drifted"))
+}
+
+/// The rows after these ops.
+pub fn applied(stored: &Stored, ops: &[Value]) -> HashMap<String, Row> {
+    let mut rows: HashMap<String, Row> = stored
+        .rows
+        .iter()
+        .map(|row| {
+            let held = Row {
+                folder: row.kind == RowKind::Folder,
+                parent: row.parent.clone(),
+                name: row.name.clone(),
+                present: row.present,
+                state: row.state.clone(),
+                size: row.size,
+                mtime: row.mtime.clone(),
+            };
+            (row.key.clone(), held)
+        })
+        .collect();
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    for op in ops {
+        let Some(key) = op["key"].as_str() else {
+            continue;
+        };
+        if op["op"] == "add" {
+            let folder = op["node"]["kind"] == "folder";
+            let row = Row {
+                folder,
+                parent: text(&op["parent"]).unwrap_or_default(),
+                name: text(&op["name"]).unwrap_or_default(),
+                present: true,
+                state: (!folder).then(|| "mapped".to_owned()),
+                size: op["node"]["size"].as_u64(),
+                mtime: text(&op["node"]["mtime"]),
+            };
+            rows.insert(key.to_owned(), row);
+            continue;
+        }
+        let Some(row) = rows.get_mut(key) else {
+            continue;
+        };
+        match op["op"].as_str() {
+            // With a reason the text goes too.
+            Some("gone") => {
+                row.present = false;
+                if op.get("reason").is_some() {
+                    row.state = Some("mapped".to_owned());
+                }
+            }
+            Some("back") => row.present = true,
+            _ => {}
+        }
+        if let Some(parent) = text(&op["parent"]) {
+            row.parent = parent;
+        }
+        if let Some(name) = text(&op["name"]) {
+            row.name = name;
+        }
+    }
+    rows
+}
+
+/// The keys of the folders above a row, the nearest first.
+pub fn above<'a>(rows: &'a HashMap<String, Row>, key: &str) -> Vec<&'a str> {
+    let mut above = Vec::new();
+    let mut at = rows.get(key);
+    while let Some(row) = at {
+        // A map with a ring in it is not walked for ever.
+        if row.parent == ROOT_KEY || above.len() > rows.len() {
+            break;
+        }
+        above.push(row.parent.as_str());
+        at = rows.get(&row.parent);
+    }
+    above
+}
+
+/// The place of each present row, with its key.
+pub fn places(rows: &HashMap<String, Row>) -> BTreeMap<String, &str> {
+    let present = rows.iter().filter(|(_, row)| row.present);
+    present
+        .map(|(key, row)| {
+            let mut names = vec![row.name.as_str()];
+            names.extend(above(rows, key).iter().map(|key| {
+                let row = rows.get(*key);
+                row.map_or("", |row| row.name.as_str())
+            }));
+            names.reverse();
+            (names.join("/"), key.as_str())
+        })
+        .collect()
+}
+
+/// The place of each entry of the walk, the walked folder itself as `""`.
+fn walk_places(walk: &Walk) -> Vec<String> {
+    let mut places: Vec<String> = Vec::with_capacity(walk.entries.len());
+    for entry in &walk.entries {
+        let place = entry
+            .parent
+            .map_or_else(String::new, |parent| join(&places[parent], &entry.name));
+        places.push(place);
+    }
+    places
+}
+
+/// The folders of the map that are marked, by place, with their keys.
+pub fn marked_folders(
+    rows: &HashMap<String, Row>,
+    settings: &Settings,
+) -> BTreeMap<String, String> {
+    places(rows)
+        .into_iter()
+        .filter(|(place, key)| rows[*key].folder && settings.place(place) == Place::On)
+        .map(|(place, key)| (place, key.to_owned()))
+        .collect()
+}
+
+/// The stored choices. A list that was cut would make the run take choices off
+/// that it does not know of.
+pub async fn read_choices<B: MapBackend>(backend: &B) -> anyhow::Result<(Choices, Value)> {
+    let reply = backend.choose(json!({})).await.context("home_choose")?;
+    let stated: Vec<Stated> = serde_json::from_value(reply["choices"].clone())
+        .ok()
+        .context("the answer of home_choose has another shape than this program reads")?;
+    anyhow::ensure!(
+        reply["more"] != json!(true),
+        "the endpoint cut the list of choices, so this page cannot set them. Use `hades-viewer \
+         map choose`"
+    );
+    Ok((Choices::new(stated), reply["choices"].clone()))
+}
+
+/// Whether a file of this name and size can be read at all.
+pub fn taken(name: &str, size: u64, max_file: u64) -> bool {
+    /// As `home.put` has them: the extractor refuses them.
+    const NEVER: &[&str] = &[
+        "aac", "avi", "flac", "m4a", "mkv", "mov", "mp3", "mp4", "ogg", "wav", "webm",
+    ];
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    size <= max_file && !extension.is_some_and(|ext| NEVER.contains(&ext.as_str()))
+}
+
+/// What a run with these marks would do. Nothing is written.
+pub async fn compute<B: MapBackend>(
+    folders: &Folders<B>,
+    marks: &Marks,
+) -> Result<Computed, Refused> {
+    let home = folders.home.as_path();
+    let old = marks::read_file(home)?;
+    let saved = folders.settings()?;
+    folders.check_marks(marks, &saved)?;
+    let (mapped, not_mapped) = folders.lists(marks, &saved)?;
+
+    let text = std::str::from_utf8(old.as_deref().unwrap_or_default());
+    let text = text.ok().context("the settings file is not UTF-8 text")?;
+    // A file that says this already stays as the person wrote it.
+    let unchanged = saved.mapped.as_ref() == Some(&mapped) && saved.not_mapped == not_mapped;
+    let (new, settings) = if unchanged {
+        (text.to_owned(), saved)
+    } else {
+        marks::with_lists(text, &marks::settings_file(home), &mapped, &not_mapped)?
+    };
+    let doubt = settings
+        .not_mapped_in_doubt(home)
+        .context("a folder that is not mapped cannot be looked at")?;
+    if !doubt.is_empty() {
+        return Err(Refused::mark_missing());
+    }
+    let walk = walk_under(home, &settings, folders.git)?;
+
+    let backend = folders.backend.as_ref();
+    let stored = read_whole_map(backend).await?;
+    let mut hashes = HashMap::new();
+    let mut compared =
+        diff(&walk, &settings, &stored, &hashes, &mut new_key).map_err(anyhow::Error::from)?;
+    let candidates = hash_candidates(&walk, &compared, &stored);
+    if hash_all(&walk, &candidates, &mut hashes, &mut Hashed::default())? {
+        compared =
+            diff(&walk, &settings, &stored, &hashes, &mut new_key).map_err(anyhow::Error::from)?;
+    }
+    let (choices, stated) = read_choices(backend).await?;
+    let mut plan = count(
+        folders, marks, &settings, &walk, &stored, &compared, &choices,
+    )
+    .await?;
+
+    let before = applied(&stored, &[]);
+    let mut gone: Vec<&str> = compared
+        .ops
+        .iter()
+        .filter(|op| op["op"] == "gone")
+        .filter_map(|op| op["key"].as_str())
+        .collect();
+    gone.sort_unstable();
+    if plan.map.take_off == 0 && would_stop(&walk, &compared, &stored) {
+        // The question is the acceptance of a large removal, and it counts folders.
+        let from: HashSet<&str> = gone
+            .iter()
+            .filter_map(|key| before.get(*key))
+            .map(|row| row.parent.as_str())
+            .collect();
+        plan.map.take_off = from.len() as u64;
+        plan.notes.push(
+            "Much of the map goes with this run, although no folder does: many files are gone."
+                .into(),
+        );
+    }
+
+    let removal = Removal {
+        gone: gone.len() as u64,
+        read: compared.taken_back,
+    };
+    // What the line "To do" stood on. The sizes are left out: a file that grows
+    // all the time would make every plan old. The keys of new rows are drawn anew
+    // each time, so the walk is told by its places.
+    let said = json!([
+        stored.revision,
+        stated,
+        walk_places(&walk),
+        gone,
+        [plan.map.add, plan.map.take_off, plan.embed.files],
+        [plan.remove.unmapped, plan.remove.not_embedded],
+        [plan.remove.gone, plan.remove.linked],
+        plan.way,
+    ]);
+    let mut print = Sha256::new();
+    print.update(old.as_deref().unwrap_or_default());
+    print.update([0]);
+    print.update(said.to_string());
+    plan.plan = new_key();
+    Ok(Computed {
+        plan,
+        marks: marks.clone(),
+        print: print.finalize().into(),
+        old,
+        text: new,
+        removal,
+        ops: compared.ops.len() as u64,
+    })
+}
+
+async fn count<B: MapBackend>(
+    folders: &Folders<B>,
+    marks: &Marks,
+    settings: &Settings,
+    walk: &Walk,
+    stored: &Stored,
+    compared: &diff::Plan,
+    choices: &Choices,
+) -> anyhow::Result<Plan> {
+    let backend = folders.backend.as_ref();
+    let settings = &*settings.with_marked(&walk.marked);
+    let mut plan = Plan {
+        notes: report::notices(walk),
+        ..Plan::default()
+    };
+    let before = applied(stored, &[]);
+    let after = applied(stored, &compared.ops);
+    for op in &compared.ops {
+        let Some(key) = op["key"].as_str() else {
+            continue;
+        };
+        let folder = |rows: &HashMap<String, Row>| rows.get(key).is_some_and(|row| row.folder);
+        match op["op"].as_str() {
+            Some("add" | "back") if folder(&after) => plan.map.add += 1,
+            Some("gone") if folder(&before) && before[key].present => plan.map.take_off += 1,
+            _ => {}
+        }
+    }
+    plan.remove.unmapped = compared.taken_back;
+
+    let apart: HashSet<String> = walk.marked.apart.iter().cloned().collect();
+    let marked = marked_folders(&after, settings);
+    let choices = choices.after(&marks::changes(choices, &marked, marks, &apart));
+    let covered = |key: &str, row: &Row| choices.covers(key, &row.name, above(&after, key));
+
+    // Of what is read and gone, or read and not chosen now, the backend says which
+    // has a link.
+    let mut forgotten = Forgotten::default();
+    let dry = forget::Asked {
+        yes: false,
+        with_links: false,
+        not_chosen: true,
+    };
+    forget::forget(backend, dry, &mut forgotten).await?;
+    let mut linked: HashSet<&str> = HashSet::new();
+    let mut gone: HashSet<&str> = HashSet::new();
+    for reading in &forgotten.readings {
+        let key = reading.file.as_str();
+        let row = after.get(key);
+        if row.is_some_and(|row| row.present && covered(key, row)) {
+            continue;
+        }
+        if reading.links.values().any(|links| *links > 0) {
+            linked.insert(key);
+            if plan.linked.len() < MAX_LINKED {
+                let place = reading.place.as_ref().unwrap_or(&reading.name);
+                plan.linked.push(place.clone());
+            }
+        } else if reading.why == "gone" {
+            gone.insert(key);
+        }
+    }
+    // Files that this run finds gone: their text stays until the person says.
+    for op in &compared.ops {
+        let Some(key) = op["key"].as_str() else {
+            continue;
+        };
+        let read = before
+            .get(key)
+            .is_some_and(|row| !row.folder && row.present && has_reading(row.state.as_deref()));
+        if op["op"] == "gone" && op.get("reason").is_none() && read && !linked.contains(key) {
+            gone.insert(key);
+        }
+    }
+    plan.remove.gone = gone.len() as u64;
+    plan.remove.linked = linked.len() as u64;
+    plan.remove.not_embedded = after
+        .iter()
+        .filter(|(key, row)| {
+            !row.folder
+                && row.present
+                && has_reading(row.state.as_deref())
+                && !linked.contains(key.as_str())
+                && !covered(key, row)
+        })
+        .count() as u64;
+
+    let (never, max_file) = never_taken(backend).await?;
+    let rows = places(&after);
+    for (entry, place) in walk.entries.iter().zip(&walk_places(walk)) {
+        match entry.kind {
+            Kind::Folder { .. } => {
+                if !place.is_empty() && settings.place(place) == Place::Way {
+                    plan.way.push(place.clone());
+                }
+            }
+            Kind::File {
+                size,
+                ref mtime,
+                link,
+            } => {
+                let Some(key) = rows.get(place).copied() else {
+                    continue;
+                };
+                let row = &after[key];
+                let current = row.state.as_deref() == Some("current")
+                    && row.size == Some(size)
+                    && row.mtime.as_ref() == Some(mtime);
+                if !link
+                    && !current
+                    && covered(key, row)
+                    && !never.contains(key)
+                    && taken(&entry.name, size, max_file)
+                {
+                    plan.embed.files += 1;
+                    plan.embed.bytes += size;
+                }
+            }
+        }
+    }
+    plan.way.sort();
+    Ok(plan)
+}

@@ -594,8 +594,13 @@ pub(crate) mod testing {
 
     impl Locked {
         pub fn new(path: PathBuf) -> Self {
+            Self::with(path, 0o000)
+        }
+
+        /// The same with the rights that `left` names.
+        pub fn with(path: PathBuf, left: u32) -> Self {
             let mode = std::fs::metadata(&path).unwrap().mode();
-            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o000)).unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(left)).unwrap();
             Self(path, mode)
         }
     }

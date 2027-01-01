@@ -111,6 +111,13 @@ impl Model {
         self.rows.get_mut(&key).unwrap().row.content_hash = Some(hash.into());
     }
 
+    /// As after `home.forget`: nothing that was read of the file is held.
+    pub fn unread(&mut self, key: &str) {
+        let held = self.rows.get_mut(key).unwrap();
+        held.row.state = Some("mapped".into());
+        held.row.content_hash = None;
+    }
+
     /// Marks the present file at this place in the order of the keys, if there
     /// is one.
     pub fn set_read_at(&mut self, at: usize) {

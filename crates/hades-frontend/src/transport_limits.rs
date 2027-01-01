@@ -27,9 +27,10 @@ pub(super) fn try_connection() -> Option<OwnedSemaphorePermit> {
 }
 
 /// Absolute lifetime bounds stalled request/response I/O.
-const CONNECTION_LIFETIME: std::time::Duration = std::time::Duration::from_secs(120);
+pub(super) const CONNECTION_LIFETIME: std::time::Duration = std::time::Duration::from_secs(120);
 
-pub(super) struct AdmittedListener(pub tokio::net::TcpListener);
+/// The listener, with the longest that one connection may last.
+pub(super) struct AdmittedListener(pub tokio::net::TcpListener, pub std::time::Duration);
 
 impl axum::serve::Listener for AdmittedListener {
     type Io = AdmittedIo<tokio::net::TcpStream>;
@@ -39,7 +40,7 @@ impl axum::serve::Listener for AdmittedListener {
         loop {
             let (stream, addr) = axum::serve::Listener::accept(&mut self.0).await;
             if let Some(permit) = try_connection() {
-                return (AdmittedIo::new(stream, permit, CONNECTION_LIFETIME), addr);
+                return (AdmittedIo::new(stream, permit, self.1), addr);
             }
             // Refuse before HTTP parsing, task creation, or request allocation.
             drop(stream);
