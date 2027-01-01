@@ -1923,7 +1923,10 @@ async fn an_older_backend_removes_nothing_and_the_run_says_so() {
     let summary = run["summary"].to_string();
     assert!(summary.contains("3 were not removed"), "{run}");
     assert_eq!(notes(&run), 1, "{run}");
-    assert!(run["notes"].to_string().contains("older"), "{run}");
+    let told = run["notes"].to_string();
+    assert!(told.contains("older"), "{run}");
+    // The steps before it may have removed some.
+    assert!(told.contains("The last step removed nothing."), "{run}");
     let calls = screen.backend.calls.lock().unwrap();
     // One try with the list, and no write without one.
     let writes = (calls.iter())

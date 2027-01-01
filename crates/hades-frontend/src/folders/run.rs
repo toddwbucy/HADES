@@ -445,9 +445,9 @@ const MORE_THAN_SAID: &str = "Not everything was removed, because more would hav
 const CHANGED: &str = "Some of what the question counted stays, because it changed before it \
      could be removed. Look at the new line, then press Ingest again.";
 
-const OLDER_BACKEND: &str = "Nothing was removed. Your backend is older than this program, and \
-     cannot be held to the files that you confirmed. Update the backend, then press Ingest \
-     again.";
+const OLDER_BACKEND: &str = "The last step removed nothing. Your backend is older than this \
+     program, and cannot be held to the files that you confirmed. Update the backend, then \
+     press Ingest again.";
 
 /// What `home_forget` would take: by why, and by whether a link ends there. In the
 /// order not chosen, not chosen and linked, gone, gone and linked.

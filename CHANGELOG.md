@@ -20,9 +20,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 ### Changed
 
 - `home_forget` takes an optional `files` list of 1 to 2000 row keys and then removes no
-  other file; the reply counts in `others` what it left alone (s76). The folder screen
-  sends the files that its question counted, so nothing else can be removed by an
-  Ingest, and it no longer needs the tick box for gone files to remove what is not
+  other file; the reply counts in `others` the files outside the list that a call
+  without it would remove, and `others_partial` says that the count is not whole
+  (s76). The folder screen sends the files that its question counted, so nothing else can
+  be removed by an Ingest, and it no longer needs the tick box for gone files to remove what is not
   embedded. Against a backend without `files` it removes nothing and says so.
 
 ### Added

@@ -137,7 +137,8 @@ const PART: usize = 2_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Only {
     /// Nothing but files of the list went. `others` is how many files outside the
-    /// last part the backend would have removed without a list.
+    /// last part the backend would have removed without a list. It is 0 when an earlier
+    /// part left a name behind: its files are confirmed, and the count would hold them.
     Done { others: u64 },
     /// The backend does not know the list, and nothing was removed.
     TooOld,
@@ -160,8 +161,9 @@ pub async fn forget_only<B: MapBackend>(
     forgotten.dry_run = false;
     let places = HashMap::new();
     let files: Vec<&str> = confirmed.iter().copied().collect();
-    let mut others = 0;
+    let (mut others, mut left_before) = (0, false);
     for (at, part) in files.chunks(PART).enumerate() {
+        left_before |= forgotten.names_left;
         let mut cursor: Option<String> = None;
         loop {
             let mut arguments = request(asked, cursor.as_deref());
@@ -183,7 +185,9 @@ pub async fn forget_only<B: MapBackend>(
             cursor = next;
         }
     }
-    Ok(Only::Done { others })
+    Ok(Only::Done {
+        others: if left_before { 0 } else { others },
+    })
 }
 
 /// How the endpoint refuses `files` when its `home_forget` does not have it. It has
@@ -419,6 +423,29 @@ mod tests {
             ]
         );
         assert!(sent.iter().all(|body| body["dry_run"] == false), "{sent:?}");
+    }
+
+    /// A file of an earlier part whose name is not out yet stays loose, so the last part
+    /// counts it among the others, and it was confirmed all the same.
+    #[tokio::test]
+    async fn a_name_that_is_left_in_an_earlier_part_makes_no_other_file() {
+        let left = |others: u64| {
+            let mut reply = last(others).unwrap();
+            reply["names_left"] = json!(true);
+            Ok(reply)
+        };
+        let files = keys(2_001);
+        for (replies, others) in [
+            (vec![left(1), last(1)], 0),
+            // The last part leaves its own files out of its count.
+            (vec![last(1), left(1)], 1),
+        ] {
+            let mut forgotten = Forgotten::default();
+            let backend = backend(replies);
+            let ended = forget_only(&backend, YES, &confirmed(&files), &mut forgotten).await;
+            assert_eq!(ended.unwrap(), Only::Done { others });
+            assert!(forgotten.names_left);
+        }
     }
 
     /// An empty list is refused by the backend, so none is sent.
