@@ -17,6 +17,14 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ## [Unreleased]
 
+### Fixed
+
+- The extractor counts the pages of a PDF whatever its name says, so
+  `HADES_EXTRACTOR_MAX_PAGES` holds for one named like another format. The extractor
+  now refuses an input over 512 MiB (`MAX_INPUT_BYTES`), takes 32 calls at once on a
+  connection, and gives up on scanned detection for a page with over 16 MiB of content
+  or 1,024 nested graphics states (that PDF converts with OCR `auto`).
+
 ### Security
 
 - The embedder, the trainer and the adapter are tighter (#331, #334). The legacy

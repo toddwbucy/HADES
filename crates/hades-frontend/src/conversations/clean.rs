@@ -3388,6 +3388,12 @@ mod tests {
     fn a_long_line_is_cleaned_in_good_time() {
         let begin = ["-----BEGIN RSA ", "PRIVATE KEY-----"].concat();
         let cleaner = private(&["Secret"]);
+        let time_of = |piece: &str, bytes: usize| {
+            let text = piece.repeat(bytes / piece.len());
+            let began = std::time::Instant::now();
+            cleaner.clean(&text);
+            began.elapsed()
+        };
         for piece in [
             "token= x ",
             "token ",
@@ -3421,18 +3427,20 @@ mod tests {
             "password: [",
             "password: String = ",
         ] {
-            // The first is what took a time that grew with the square of the length.
-            let (bytes, limit) = match piece {
-                "token= x " => (3_000_000, 60),
-                _ => (300_000, 20),
-            };
-            let text = piece.repeat(bytes / piece.len());
-            let began = std::time::Instant::now();
-            cleaner.clean(&text);
-            let took = began.elapsed();
+            let took = time_of(piece, 300_000);
             eprintln!("{piece:?}: {took:?}");
-            assert!(took.as_secs() < limit, "{piece:?}: {took:?}");
+            assert!(took.as_secs() < 20, "{piece:?}: {took:?}");
         }
+        // This one took a time that grew with the square of the length. It is measured
+        // against itself, because the machine that runs the test can be a slow one: 8
+        // times the length takes about 8 times as long, and 64 times by the square.
+        let (short, long) = (
+            time_of("token= x ", 375_000),
+            time_of("token= x ", 3_000_000),
+        );
+        let grew = long.as_secs_f64() / short.as_secs_f64();
+        eprintln!("8 times the length: {grew:.1} times as long ({short:?}, {long:?})");
+        assert!(grew < 20.0, "{grew:.1} times as long: {short:?}, {long:?}");
     }
 
     /// Texts of pieces that the rules look for, put together by a fixed rule.
