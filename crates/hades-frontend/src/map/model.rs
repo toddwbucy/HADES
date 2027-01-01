@@ -111,11 +111,23 @@ impl Model {
         self.rows.get_mut(&key).unwrap().row.content_hash = Some(hash.into());
     }
 
-    /// As after `home.forget`: nothing that was read of the file is held.
-    pub fn unread(&mut self, key: &str) {
+    /// As after `home.put`: the row says which bytes the backend has.
+    pub fn set_bytes(&mut self, key: &str) {
         let held = self.rows.get_mut(key).unwrap();
-        held.row.state = Some("mapped".into());
-        held.row.content_hash = None;
+        held.row.content_hash = Some(super::diff::tests::hash_of(1));
+    }
+
+    /// As after `home.forget`: nothing that was read of the file is held. The row
+    /// keeps the hash of the copy, as on the backend. A gone row leaves.
+    pub fn unread(&mut self, key: &str) {
+        let Some(held) = self.rows.get_mut(key) else {
+            return;
+        };
+        if held.row.present {
+            held.row.state = Some("mapped".into());
+        } else {
+            self.rows.remove(key);
+        }
     }
 
     /// Marks the present file at this place in the order of the keys, if there

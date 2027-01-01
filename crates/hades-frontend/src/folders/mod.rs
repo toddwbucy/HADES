@@ -14,6 +14,7 @@ mod tests;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -27,17 +28,20 @@ use axum::routing::post;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use self::marks::{Choices, Keys, Marks};
 use self::plan::Computed;
-use self::run::{Slot, Yes};
+use self::run::{Claim, Slot, Yes};
 use crate::map::run::{MapBackend, read_whole_map};
-use crate::map::settings::{Identity, Place, Settings, folder_if_there};
+use crate::map::settings::{
+    Identity, Place, Settings, disks_among, folder_if_there, starts_a_disk,
+};
 use crate::map::upload::never_taken;
 use crate::map::walk::{Git, join, look_into};
-use crate::map::wire::Stored;
+use crate::map::wire::{ROOT_KEY, RowKind, Stored};
 use crate::map::{SKIP_DIRS, find_settings, report, settings_now};
 use crate::mcp_client::ToolError;
 use crate::payload::BoundedJson;
@@ -78,6 +82,33 @@ impl Refused {
             "MARK_MISSING",
             "A folder that you took off the map is not there any more. It may have a new name. \
              Take its mark off below, and check the folders around it.",
+        )
+    }
+
+    pub fn marks_old() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "MARKS_OLD",
+            "The marks were changed somewhere else. Load them again",
+        )
+    }
+
+    fn stopped() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "PLAN_STOPPED",
+            "Another page asked what Ingest would do. Change a mark to ask again here",
+        )
+    }
+
+    pub fn too_many_choices(would: usize, most: usize) -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "TOO_MANY_CHOICES",
+            format!(
+                "your Embed marks would make {would} choices, and one database holds at most \
+                 {most}. Tick Embed on a folder higher up, and untick fewer folders inside it"
+            ),
         )
     }
 
@@ -124,19 +155,25 @@ pub struct Folders<B> {
     git: Git,
     slot: Arc<Slot>,
     planned: Mutex<Option<Planned>>,
+    /// The number of the newest plan that was asked for.
+    asked: AtomicU64,
+    /// At most one plan is worked out at a time.
+    planning: tokio::sync::Mutex<()>,
     view: Mutex<View>,
 }
 
 struct Planned {
     id: String,
     marks: Marks,
-    seen: Vec<String>,
+    from: String,
     print: [u8; 32],
 }
 
 #[derive(Serialize)]
 struct MarksAnswer {
     marks: Marks,
+    /// See [`Saved::id`].
+    state: String,
     missing: Vec<String>,
     by_type: Vec<String>,
     other_disks: Vec<String>,
@@ -181,10 +218,8 @@ struct ListBody {
 #[serde(deny_unknown_fields)]
 struct PlanBody {
     marks: Marks,
-    /// The entries of `not_mapped` that this page was given. Of what the file
-    /// holds, only one of these is taken off when the marks lack it.
-    #[serde(default)]
-    seen: Vec<String>,
+    /// The state that the marks of the page come from.
+    from: String,
 }
 
 #[derive(Deserialize)]
@@ -195,6 +230,30 @@ struct IngestBody {
     remove_gone: bool,
     #[serde(default)]
     with_links: bool,
+}
+
+/// What of the saved lists a page is given, and what it never gets: marks on locked
+/// folders, and the entry of a key folder that is there.
+struct Saved<'a> {
+    settings: &'a Settings,
+    mapped_held: Vec<String>,
+    not_mapped_held: Vec<String>,
+}
+
+impl Saved<'_> {
+    /// Stands for the two lists and the choices as they are, and for what of the lists
+    /// a page does not get. A page may change only what it was given.
+    fn id(&self, choices: &Choices) -> String {
+        let said = json!([
+            self.settings.mapped,
+            self.settings.not_mapped,
+            self.mapped_held,
+            self.not_mapped_held,
+            format!("{choices:?}"),
+        ]);
+        let hash = Sha256::digest(said.to_string());
+        hash.iter().take(16).map(|b| format!("{b:02x}")).collect()
+    }
 }
 
 fn held<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -213,6 +272,8 @@ impl<B: MapBackend> Folders<B> {
                 git,
                 slot: Arc::default(),
                 planned: Mutex::default(),
+                asked: AtomicU64::new(0),
+                planning: tokio::sync::Mutex::default(),
                 view: Mutex::default(),
             })
         })
@@ -330,27 +391,63 @@ impl<B: MapBackend> Folders<B> {
         Ok(())
     }
 
-    /// The two lists as the settings file is to hold them.
+    fn saved<'a>(&self, settings: &'a Settings, keys: &Keys, private: &[Identity]) -> Saved<'a> {
+        let real = |place: &str| matches!(folder_if_there(&self.home, place), Ok(Some(_)));
+        let mapped = settings.mapped.iter().flatten();
+        let mapped_held = mapped
+            .filter(|entry| self.locked(settings, keys, private, entry).is_some())
+            .cloned()
+            .collect();
+        // The entry of a key folder that is there is of no use to the person.
+        let not_mapped_held = settings
+            .not_mapped
+            .iter()
+            .filter(|entry| keys.locks(entry) && real(entry))
+            .cloned()
+            .collect();
+        Saved {
+            settings,
+            mapped_held,
+            not_mapped_held,
+        }
+    }
+
+    /// The two lists as the settings file is to hold them, from the marks of a page
+    /// that was given the present state.
     fn lists(
         &self,
         marks: &Marks,
-        seen: &[String],
-        saved: &Settings,
-    ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
-        let keys = Keys::of(&self.home)?;
-        let private = self.private(saved)?;
+        saved: &Saved<'_>,
+        stored: &Stored,
+    ) -> (Vec<String>, Vec<String>) {
         let mut mapped = marks.mapped.clone();
+        let mut not_mapped = marks.not_mapped.clone();
         // What the page is never given stays in the file.
-        for entry in saved.mapped.iter().flatten() {
-            if self.locked(saved, &keys, &private, entry).is_some() && !mapped.contains(entry) {
-                mapped.push(entry.clone());
+        for (list, held) in [
+            (&mut mapped, &saved.mapped_held),
+            (&mut not_mapped, &saved.not_mapped_held),
+        ] {
+            for entry in held {
+                if !list.contains(entry) {
+                    list.push(entry.clone());
+                }
             }
         }
-        let mut not_mapped = marks.not_mapped.clone();
-        let seen: HashSet<&String> = seen.iter().collect();
-        for entry in &saved.not_mapped {
-            if !seen.contains(entry) && !not_mapped.contains(entry) {
-                not_mapped.push(entry.clone());
+        let saved = saved.settings;
+        // The first Ingest: a closed folder whose name the map shows gets a mark of
+        // its own, or `mapped` would take off what the person did not touch. A
+        // hidden one goes, as everything hidden without a mark does.
+        if saved.mapped.is_none() {
+            for row in &stored.rows {
+                if row.present
+                    && row.parent == ROOT_KEY
+                    && row.kind == RowKind::Folder
+                    && !row.name.starts_with('.')
+                    && saved.closed.contains(&row.name)
+                    && !mapped.contains(&row.name)
+                {
+                    mapped.push(row.name.clone());
+                }
             }
         }
         for entry in marks::key_entries(&self.home, &mapped) {
@@ -371,7 +468,7 @@ impl<B: MapBackend> Folders<B> {
         if same(&saved.not_mapped, &not_mapped) {
             not_mapped = saved.not_mapped.clone();
         }
-        Ok((mapped, not_mapped))
+        (mapped, not_mapped)
     }
 
     /// Reads the stored map, the choices and what is never taken again.
@@ -390,22 +487,6 @@ impl<B: MapBackend> Folders<B> {
 
     fn remember(&self, failed: Vec<String>) {
         held(&self.view).failed = failed;
-    }
-
-    /// Whether another disk starts at the folder.
-    fn starts_a_disk(&self, place: &str) -> bool {
-        let dev = |place: &str| {
-            let found = folder_if_there(&self.home, place).ok().flatten();
-            found.map(|((dev, _), _)| dev)
-        };
-        let above = match marks::parent(place) {
-            Some(above) => dev(above),
-            None => {
-                use std::os::unix::fs::MetadataExt as _;
-                self.home.metadata().ok().map(|meta| meta.dev())
-            }
-        };
-        dev(place).is_some_and(|dev| above.is_some_and(|above| above != dev))
     }
 
     async fn marks(&self) -> Result<MarksAnswer, Refused> {
@@ -441,12 +522,12 @@ impl<B: MapBackend> Folders<B> {
                     .collect()
             }
         };
-        // The entry of a key folder that is there is of no use to the person.
-        let keys_entry = |entry: &str| keys.locks(entry) && real(entry);
+        let given = self.saved(&saved, &keys, &private);
+        let state = given.id(&choices);
         let not_mapped: Vec<String> = saved
             .not_mapped
             .iter()
-            .filter(|entry| !keys_entry(entry))
+            .filter(|entry| !given.not_mapped_held.contains(entry))
             .cloned()
             .collect();
 
@@ -459,16 +540,10 @@ impl<B: MapBackend> Folders<B> {
         missing.extend(not_mapped.iter().filter(stale).cloned());
 
         let places: Vec<String> = plan::places(&rows).into_keys().collect();
-        let mut other_disks: Vec<String> = mapped
-            .iter()
-            .chain(&not_mapped)
-            .flat_map(|place| marks::upwards(place))
-            .chain(places.iter().map(String::as_str))
-            .filter(|place| self.starts_a_disk(place))
-            .map(str::to_owned)
-            .collect();
-        other_disks.sort();
-        other_disks.dedup();
+        let asked = mapped.iter().chain(&not_mapped).chain(&places);
+        let other_disks = disks_among(asked.map(String::as_str), &|place| {
+            starts_a_disk(&self.home, place)
+        });
 
         let mut settings = saved.clone();
         settings.mapped = Some(mapped.clone());
@@ -478,6 +553,7 @@ impl<B: MapBackend> Folders<B> {
         let apart: HashSet<String> = other_disks.iter().cloned().collect();
         let (embedded, not_embedded, by_type) = marks::from_choices(&choices, &folders, &apart);
         Ok(MarksAnswer {
+            state,
             marks: Marks {
                 mapped,
                 not_mapped,
@@ -584,7 +660,7 @@ impl<B: MapBackend> Folders<B> {
                 name: child.name,
                 lock,
                 hidden: is_hidden,
-                other_disk: child.dev != looked.dev,
+                other_disk: child.other_disk,
                 has_folders,
                 files,
                 stored,
@@ -601,32 +677,68 @@ impl<B: MapBackend> Folders<B> {
         })
     }
 
-    async fn plan(&self, marks: &Marks, seen: &[String]) -> Result<plan::Plan, Refused> {
+    /// What Ingest would do. A newer request stops an older one, which also never
+    /// replaces what a newer one left. `gone` says that the page waits no more.
+    async fn plan(
+        &self,
+        marks: &Marks,
+        from: &str,
+        gone: &dyn Fn() -> bool,
+    ) -> Result<plan::Plan, Refused> {
         if self.slot.running() {
             return Err(Refused::running());
         }
-        let computed = plan::compute(self, marks, seen).await?;
-        *held(&self.planned) = Some(Planned {
+        let mine = self.asked.fetch_add(1, SeqCst) + 1;
+        let stop = || self.asked.load(SeqCst) != mine || gone();
+        let _one = self.planning.lock().await;
+        if stop() {
+            return Err(Refused::stopped());
+        }
+        let computed = plan::compute(self, marks, from, &stop).await;
+        let mut planned = held(&self.planned);
+        if stop() {
+            return Err(Refused::stopped());
+        }
+        let computed = computed?;
+        *planned = Some(Planned {
             id: computed.plan.plan.clone(),
             marks: computed.marks,
-            seen: computed.seen,
+            from: from.to_owned(),
             print: computed.print,
         });
         Ok(computed.plan)
     }
 
     /// Takes the run's slot and checks that the plan still holds, then writes the
-    /// settings file. Nothing else is changed before the file is written.
-    async fn start(&self, body: &IngestBody) -> Result<(Computed, Yes), Refused> {
+    /// settings file. Nothing else is changed before the file is written, and that
+    /// is not written when `gone` says that the page waits no more.
+    async fn start(
+        &self,
+        body: &IngestBody,
+        gone: &dyn Fn() -> bool,
+    ) -> Result<(Computed, Yes, Claim), Refused> {
         let claim = self.slot.claim().ok_or_else(Refused::running)?;
-        let (marks, seen, print) = held(&self.planned)
+        let (marks, from, print) = held(&self.planned)
             .as_ref()
             .filter(|planned| planned.id == body.plan)
-            .map(|planned| (planned.marks.clone(), planned.seen.clone(), planned.print))
+            .map(|planned| (planned.marks.clone(), planned.from.clone(), planned.print))
             .ok_or_else(Refused::plan_old)?;
-        let computed = plan::compute(self, &marks, &seen).await?;
+        let computed = plan::compute(self, &marks, &from, gone).await?;
         if computed.print != print {
             return Err(Refused::plan_old());
+        }
+        let remove = &computed.plan.remove;
+        // Nothing of what a box says would happen, so it is said and not run.
+        if remove.gone_linked > 0
+            && ((body.with_links && !body.remove_gone)
+                || (body.remove_gone && !body.with_links && remove.gone == 0))
+        {
+            return Err(Refused::new(
+                StatusCode::BAD_REQUEST,
+                "BOTH_BOXES",
+                "a linked document belongs to a file that is gone. To remove it, tick both \
+                 boxes: the gone files and the linked documents",
+            ));
         }
         let removes = computed.plan.removes() || body.remove_gone || body.with_links;
         if removes && !body.confirmed {
@@ -636,15 +748,19 @@ impl<B: MapBackend> Folders<B> {
                 "this run removes something, which is permanent. Confirm it",
             ));
         }
+        // The walk and the calls took a while. A page that gave up meanwhile
+        // could not be told of a run, so there is none.
+        if gone() {
+            return Err(Refused::stopped());
+        }
         marks::save(&self.home, computed.old.as_deref(), &computed.text)?;
-        claim.keep();
         *held(&self.planned) = None;
         let yes = Yes {
             confirmed: body.confirmed,
             remove_gone: body.remove_gone,
             with_links: body.with_links,
         };
-        Ok((computed, yes))
+        Ok((computed, yes, claim))
     }
 
     fn refused(&self, mut refused: Refused) -> Response {
@@ -717,14 +833,27 @@ where
     .await
 }
 
+/// Set when the request of the page is dropped: by the limit of the route, or by a
+/// closed connection.
+struct Waiting(Arc<AtomicBool>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst);
+    }
+}
+
 async fn plan_route<B>(State(folders): Held<B>, body: Bytes) -> Response
 where
     B: MapBackend + Send + Sync + 'static,
 {
+    let waiting = Waiting(Arc::new(AtomicBool::new(false)));
+    let gone = Arc::clone(&waiting.0);
     apart(folders, move |folders, handle| {
         let work = async {
             let body: PlanBody = read(&body)?;
-            folders.plan(&body.marks, &body.seen).await
+            let gone = || gone.load(SeqCst);
+            folders.plan(&body.marks, &body.from, &gone).await
         };
         folders.answer(handle.block_on(work))
     })
@@ -743,14 +872,18 @@ where
     let task = tokio::task::spawn_blocking(move || {
         let started = handle.block_on(async {
             let body: IngestBody = read(&body)?;
-            running.start(&body).await
+            running.start(&body, &|| answer.is_closed()).await
         });
         match started {
-            Ok((computed, yes)) => {
+            Ok((computed, yes, claim)) => {
                 let seen = running.slot.seen();
-                // The page may be gone. The run goes on.
-                let _ = answer.send(BoundedJson(json!({"run": seen})).into_response());
-                handle.block_on(run::execute(running, computed, yes));
+                // A run starts only when the page can be told of it. Once told,
+                // the page may go away, and the run goes on.
+                let told = answer.send(BoundedJson(json!({"run": seen})).into_response());
+                if told.is_ok() {
+                    claim.keep();
+                    handle.block_on(run::execute(running, computed, yes));
+                }
             }
             Err(refused) => {
                 let _ = answer.send(running.refused(refused));

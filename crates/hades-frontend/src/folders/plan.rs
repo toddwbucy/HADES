@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use super::marks::{self, Choices, Marks, Stated};
+use super::marks::{self, Choices, Keys, Marks, Stated};
 use super::{Folders, Refused};
 use crate::map::diff::{self, diff, hash_candidates};
 use crate::map::forget::{self, Forgotten};
@@ -19,9 +19,12 @@ use crate::map::report;
 use crate::map::run::{Hashed, MapBackend, Removal, hash_all, new_key, read_whole_map, would_stop};
 use crate::map::settings::{Place, Settings};
 use crate::map::upload::never_taken;
-use crate::map::walk::{Kind, Walk, join, walk_under};
+use crate::map::walk::{Kind, Walk, join, walk_until};
 use crate::map::wire::{ROOT_KEY, RowKind, Stored};
+use crate::mcp_client::ToolError;
 
+/// The most choices that one map holds, as `home.choose` has it.
+const MAX_CHOICES: usize = 500;
 /// The most documents that stay for a link that the page lists.
 const MAX_LINKED: usize = 100;
 
@@ -67,6 +70,9 @@ pub struct Remove {
     pub not_embedded: u64,
     pub gone: u64,
     pub linked: u64,
+    /// Of `linked`, those of files that are gone. The backend removes them only
+    /// together with the gone files.
+    pub gone_linked: u64,
 }
 
 impl Plan {
@@ -80,7 +86,6 @@ impl Plan {
 pub struct Computed {
     pub plan: Plan,
     pub marks: Marks,
-    pub seen: Vec<String>,
     /// What the disk, the settings file and the stored state said.
     pub print: [u8; 32],
     /// The settings file as it was, and as the run writes it.
@@ -102,10 +107,20 @@ pub struct Row {
     pub state: Option<String>,
     pub size: Option<u64>,
     pub mtime: Option<String>,
+    /// Whether the backend has had the bytes of the file.
+    pub sent: bool,
 }
 
 pub fn has_reading(state: Option<&str>) -> bool {
     matches!(state, Some("current" | "drifted"))
+}
+
+/// Whether the backend may hold a reading of the file, which `home_forget` then
+/// lists. A read that failed leaves one, and its row says `mapped` like that of a
+/// file that was only sent. So this can be more than the backend lists, and never
+/// less, which is the side that the run can hold to.
+fn may_have_reading(row: &Row) -> bool {
+    has_reading(row.state.as_deref()) || (row.state.as_deref() == Some("mapped") && row.sent)
 }
 
 /// The rows after these ops.
@@ -122,6 +137,7 @@ pub fn applied(stored: &Stored, ops: &[Value]) -> HashMap<String, Row> {
                 state: row.state.clone(),
                 size: row.size,
                 mtime: row.mtime.clone(),
+                sent: row.content_hash.is_some(),
             };
             (row.key.clone(), held)
         })
@@ -141,6 +157,7 @@ pub fn applied(stored: &Stored, ops: &[Value]) -> HashMap<String, Row> {
                 state: (!folder).then(|| "mapped".to_owned()),
                 size: op["node"]["size"].as_u64(),
                 mtime: text(&op["node"]["mtime"]),
+                sent: false,
             };
             rows.insert(key.to_owned(), row);
             continue;
@@ -251,17 +268,91 @@ pub fn taken(name: &str, size: u64, max_file: u64) -> bool {
     size <= max_file && !extension.is_some_and(|ext| NEVER.contains(&ext.as_str()))
 }
 
+/// The endpoint for one plan: no call is made for one that nobody waits for.
+struct Wanted<'a, B> {
+    backend: &'a B,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl<B: MapBackend> Wanted<'_, B> {
+    fn open(&self) -> Result<(), ToolError> {
+        match (self.stop)() {
+            false => Ok(()),
+            true => Err(ToolError {
+                code: "PLAN_STOPPED".into(),
+                message: "the plan was stopped".into(),
+            }),
+        }
+    }
+}
+
+impl<B: MapBackend> MapBackend for Wanted<'_, B> {
+    async fn list(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.open()?;
+        self.backend.list(arguments).await
+    }
+
+    async fn apply(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.open()?;
+        self.backend.apply(arguments).await
+    }
+
+    async fn choose(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.open()?;
+        self.backend.choose(arguments).await
+    }
+
+    async fn chosen(&self, cursor: Option<String>) -> Result<Value, ToolError> {
+        self.open()?;
+        self.backend.chosen(cursor).await
+    }
+
+    async fn put(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.open()?;
+        self.backend.put(arguments).await
+    }
+
+    async fn ingest(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.open()?;
+        self.backend.ingest(arguments).await
+    }
+
+    async fn job(&self, job_id: &str) -> Result<Value, ToolError> {
+        self.open()?;
+        self.backend.job(job_id).await
+    }
+
+    async fn forget(&self, arguments: Value) -> Result<Value, ToolError> {
+        self.open()?;
+        self.backend.forget(arguments).await
+    }
+}
+
 /// What a run with these marks would do. Nothing is written.
 pub async fn compute<B: MapBackend>(
     folders: &Folders<B>,
     marks: &Marks,
-    seen: &[String],
+    from: &str,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Computed, Refused> {
     let home = folders.home.as_path();
     let old = marks::read_file(home)?;
     let saved = folders.settings()?;
     folders.check_marks(marks, &saved)?;
-    let (mapped, not_mapped) = folders.lists(marks, seen, &saved)?;
+    let backend = &Wanted {
+        backend: folders.backend.as_ref(),
+        stop,
+    };
+    let (choices, stated) = read_choices(backend).await?;
+    let keys = Keys::of(home)?;
+    let private = folders.private(&saved)?;
+    let given = folders.saved(&saved, &keys, &private);
+    // A page that loaded before something was saved would write the old back.
+    if given.id(&choices) != from {
+        return Err(Refused::marks_old());
+    }
+    let stored = read_whole_map(backend).await?;
+    let (mapped, not_mapped) = folders.lists(marks, &given, &stored);
 
     let text = std::str::from_utf8(old.as_deref().unwrap_or_default());
     let text = text.ok().context("the settings file is not UTF-8 text")?;
@@ -280,10 +371,8 @@ pub async fn compute<B: MapBackend>(
     if !doubt.is_empty() {
         return Err(Refused::mark_missing());
     }
-    let walk = walk_under(home, &settings, folders.git)?;
+    let walk = walk_until(home, &settings, folders.git, stop)?;
 
-    let backend = folders.backend.as_ref();
-    let stored = read_whole_map(backend).await?;
     let mut hashes = HashMap::new();
     let mut compared =
         diff(&walk, &settings, &stored, &hashes, &mut new_key).map_err(anyhow::Error::from)?;
@@ -292,9 +381,8 @@ pub async fn compute<B: MapBackend>(
         compared =
             diff(&walk, &settings, &stored, &hashes, &mut new_key).map_err(anyhow::Error::from)?;
     }
-    let (choices, stated) = read_choices(backend).await?;
     let mut plan = count(
-        folders, marks, &settings, &walk, &stored, &compared, &choices,
+        backend, marks, &settings, &walk, &stored, &compared, &choices,
     )
     .await?;
     plan.save = listed && new != text;
@@ -336,7 +424,11 @@ pub async fn compute<B: MapBackend>(
         [plan.map.add, plan.map.take_off, plan.embed.files],
         [plan.map.files, plan.map.files_off, plan.map.other],
         [plan.remove.unmapped, plan.remove.not_embedded],
-        [plan.remove.gone, plan.remove.linked],
+        [
+            plan.remove.gone,
+            plan.remove.linked,
+            plan.remove.gone_linked
+        ],
         plan.way,
     ]);
     let mut print = Sha256::new();
@@ -347,7 +439,6 @@ pub async fn compute<B: MapBackend>(
     Ok(Computed {
         plan,
         marks: marks.clone(),
-        seen: seen.to_vec(),
         print: print.finalize().into(),
         old,
         text: new,
@@ -357,15 +448,14 @@ pub async fn compute<B: MapBackend>(
 }
 
 async fn count<B: MapBackend>(
-    folders: &Folders<B>,
+    backend: &B,
     marks: &Marks,
     settings: &Settings,
     walk: &Walk,
     stored: &Stored,
     compared: &diff::Plan,
     choices: &Choices,
-) -> anyhow::Result<Plan> {
-    let backend = folders.backend.as_ref();
+) -> Result<Plan, Refused> {
     let settings = &*settings.with_marked(&walk.marked);
     let mut plan = Plan {
         notes: report::notices(walk),
@@ -393,8 +483,18 @@ async fn count<B: MapBackend>(
 
     let apart: HashSet<String> = walk.marked.apart.iter().cloned().collect();
     let marked = marked_folders(&after, settings);
-    let choices = choices.after(&marks::changes(choices, &marked, marks, &apart));
-    let covered = |key: &str, row: &Row| choices.covers(key, &row.name, above(&after, key));
+    let then = choices.after(&marks::changes(choices, &marked, marks, &apart));
+    if then.count() > MAX_CHOICES {
+        return Err(Refused::too_many_choices(then.count(), MAX_CHOICES));
+    }
+    let covered = |key: &str, row: &Row| then.covers(key, &row.name, above(&after, key));
+    // Covered until now: only such a file can have a reading that `home_forget`
+    // does not list yet. One that was removed before is not counted again.
+    let was_covered = |key: &str| {
+        before.get(key).is_some_and(|row| {
+            may_have_reading(row) && choices.covers(key, &row.name, above(&before, key))
+        })
+    };
 
     // Of what is read and gone, or read and not chosen now, the backend says which
     // has a link.
@@ -407,6 +507,8 @@ async fn count<B: MapBackend>(
     forget::forget(backend, dry, &mut forgotten).await?;
     let mut linked: HashSet<&str> = HashSet::new();
     let mut gone: HashSet<&str> = HashSet::new();
+    // What is listed as not chosen now, and stays so.
+    let mut unchosen: HashSet<&str> = HashSet::new();
     for reading in &forgotten.readings {
         let key = reading.file.as_str();
         let row = after.get(key);
@@ -415,12 +517,15 @@ async fn count<B: MapBackend>(
         }
         if reading.links.values().any(|links| *links > 0) {
             linked.insert(key);
+            plan.remove.gone_linked += u64::from(reading.why == "gone");
             if plan.linked.len() < MAX_LINKED {
                 let place = reading.place.as_ref().unwrap_or(&reading.name);
                 plan.linked.push(place.clone());
             }
         } else if reading.why == "gone" {
             gone.insert(key);
+        } else if row.is_some_and(|row| row.present) {
+            unchosen.insert(key);
         }
     }
     // Files that this run finds gone: their text stays until the person says.
@@ -428,25 +533,27 @@ async fn count<B: MapBackend>(
         let Some(key) = op["key"].as_str() else {
             continue;
         };
-        let read = before
-            .get(key)
-            .is_some_and(|row| !row.folder && row.present && has_reading(row.state.as_deref()));
+        let read = before.get(key).is_some_and(|row| {
+            !row.folder && row.present && (has_reading(row.state.as_deref()) || was_covered(key))
+        });
         if op["op"] == "gone" && op.get("reason").is_none() && read && !linked.contains(key) {
             gone.insert(key);
         }
     }
     plan.remove.gone = gone.len() as u64;
     plan.remove.linked = linked.len() as u64;
-    plan.remove.not_embedded = after
-        .iter()
-        .filter(|(key, row)| {
-            !row.folder
-                && row.present
-                && has_reading(row.state.as_deref())
-                && !linked.contains(key.as_str())
-                && !covered(key, row)
-        })
-        .count() as u64;
+    for (key, row) in &after {
+        let key = key.as_str();
+        if !row.folder
+            && row.present
+            && !covered(key, row)
+            && !linked.contains(key)
+            && (has_reading(row.state.as_deref()) || was_covered(key))
+        {
+            unchosen.insert(key);
+        }
+    }
+    plan.remove.not_embedded = unchosen.len() as u64;
 
     let (never, max_file) = never_taken(backend).await?;
     let rows = places(&after);

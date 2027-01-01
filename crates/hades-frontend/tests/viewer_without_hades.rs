@@ -609,7 +609,8 @@ async fn the_folder_screen_marks_plans_ingests_and_takes_off() {
 
     let both = json!({"mapped": ["Docs", "Pictures"], "not_mapped": [],
                       "embedded": ["Docs"], "not_embedded": []});
-    let plan = page.ok("plan", json!({"marks": both})).await;
+    let state = page.ok("marks", json!({})).await["state"].clone();
+    let plan = page.ok("plan", json!({"marks": both, "from": state})).await;
     assert_eq!(plan["map"]["add"], 3, "{plan}");
     assert_eq!(plan["map"]["files"], 3, "{plan}");
     assert_eq!(plan["embed"]["files"], 2, "{plan}");
@@ -623,7 +624,8 @@ async fn the_folder_screen_marks_plans_ingests_and_takes_off() {
     // Take a folder off: the question, and without its answer nothing happens.
     let one = json!({"mapped": ["Pictures"], "not_mapped": [],
                      "embedded": [], "not_embedded": []});
-    let plan = page.ok("plan", json!({"marks": one})).await;
+    let state = page.ok("marks", json!({})).await["state"].clone();
+    let plan = page.ok("plan", json!({"marks": one, "from": state})).await;
     assert_eq!(plan["map"]["take_off"], 2, "{plan}");
     assert_eq!(plan["remove"]["unmapped"], 2, "{plan}");
     let body = json!({"plan": plan["plan"], "confirmed": false, "remove_gone": false});

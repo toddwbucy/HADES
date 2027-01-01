@@ -153,8 +153,18 @@ fn written(entry: &str) -> String {
         }
         literal.push(character);
     }
-    // A JSON text is a quoted text of YAML.
-    Value::String(literal).to_string()
+    // A JSON text is a quoted text of YAML, but for some characters that JSON
+    // leaves as they are and YAML takes only as escapes.
+    let quoted = Value::String(literal).to_string();
+    let mut out = String::new();
+    for character in quoted.chars() {
+        if character.is_control() || matches!(character, '\u{fffe}' | '\u{ffff}') {
+            out.push_str(&format!("\\u{:04x}", u32::from(character)));
+        } else {
+            out.push(character);
+        }
+    }
+    out
 }
 
 const BY_HAND: &str = "the settings file is written in a way that this page cannot change \
@@ -180,8 +190,16 @@ fn has_comment(value: &str) -> bool {
     characters.as_str().contains('#')
 }
 
+/// The lines with this ending.
+fn ended(lines: &[String], eol: &str) -> String {
+    let line = |line: &String| format!("{}{eol}", line.trim_end_matches('\n'));
+    lines.iter().map(line).collect()
+}
+
 /// The lines of one list put in place of those that `text` has.
 fn with_list(text: &str, list: &str, entries: &[String]) -> anyhow::Result<String> {
+    // New lines end as those of the file do.
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let start = format!("{list}:");
     let Some(at) = lines.iter().position(|line| line.starts_with(&start)) else {
@@ -191,12 +209,12 @@ fn with_list(text: &str, list: &str, entries: &[String]) -> anyhow::Result<Strin
         }
         let mut out = text.to_owned();
         if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
+            out.push_str(eol);
         }
         out.push_str(&if entries.is_empty() {
-            format!("{list}: []\n")
+            format!("{list}: []{eol}")
         } else {
-            format!("{list}:\n{}", entries.concat())
+            format!("{list}:{eol}{}", ended(entries, eol))
         });
         return Ok(out);
     };
@@ -240,10 +258,10 @@ fn with_list(text: &str, list: &str, entries: &[String]) -> anyhow::Result<Strin
         out.push(' ');
         out.push_str(comment);
     }
-    out.push('\n');
+    out.push_str(eol);
     let first = first.unwrap_or(0);
     out.push_str(&kept[..first].concat());
-    out.push_str(&entries.concat());
+    out.push_str(&ended(entries, eol));
     out.push_str(&kept[first..].concat());
     out.push_str(&lines[end..].concat());
     Ok(out)
@@ -410,6 +428,13 @@ impl Choices {
             (Some(_), _) => Some(false),
             (None, include) => include.as_ref().map(|_| true),
         }
+    }
+
+    /// How many choices there are, of which one map holds a limited number.
+    pub fn count(&self) -> usize {
+        let of =
+            |node: &Node| usize::from(node.include.is_some()) + usize::from(node.exclude.is_some());
+        self.0.values().map(of).sum()
     }
 
     pub fn any_include(&self) -> bool {

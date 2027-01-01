@@ -23,7 +23,7 @@ use ignore::gitignore::Gitignore;
 
 use super::rules::{Dialect, Global, Level, global_rules, ignored, in_repo, parse_rules};
 use super::settings::{
-    GIT_FOLDER, Identity, KeyWay, Marked, Place, Settings, identity, may_be_there,
+    GIT_FOLDER, Identity, KeyWay, Marked, Place, Settings, identity, may_be_there, starts_disk,
 };
 use super::{SKIP_DIRS, read_capped};
 
@@ -241,6 +241,23 @@ pub(super) fn walk_for_tests(root: &Path, settings: &Settings) -> anyhow::Result
 
 /// Opens one ignore file. A parameter of the walk, so that a test sees every
 /// open.
+/// [`walk_under`] that ends with an error, at the next file or folder, once `stop`
+/// says so.
+pub(crate) fn walk_until(
+    root: &Path,
+    settings: &Settings,
+    git: Git,
+    stop: &dyn Fn() -> bool,
+) -> anyhow::Result<Walk> {
+    let global = git.global()?;
+    let mark = &mut |root: &Path| settings.check_folders(root);
+    let look = &mut |path: &Path| match stop() {
+        true => Err(io::Error::other("the walk was stopped")),
+        false => path.symlink_metadata(),
+    };
+    walk_through(root, settings, global, &mut open_ignore_file, mark, look)
+}
+
 type Open<'a> = &'a mut dyn FnMut(&Path) -> io::Result<File>;
 
 /// Gives the identities of the private and closed folders below a root. A
@@ -305,6 +322,8 @@ fn walk_through(
         look,
     };
     let mut entries: Vec<Entry> = Vec::new();
+    // Folders on another disk of which the walk left no trace.
+    let mut disks = Vec::new();
     let mut skipped = Skipped::default();
     let mut went_away = Vec::new();
     // A stack of its own, so a deep tree cannot overflow the call stack.
@@ -325,6 +344,7 @@ fn walk_through(
         };
         match walker.list(&entry, &folder, entries.len()) {
             Ok(listing) => {
+                disks.extend(listing.disks);
                 entry.kind = Kind::Folder {
                     closed: None,
                     repo: listing.repo,
@@ -392,6 +412,11 @@ fn walk_through(
         "a private, closed or not mapped folder of the settings was replaced while the map was \
          made. Start it again"
     );
+    // The comparison asks the settings about stored rows below them, too.
+    let mut marked = marked;
+    marked.apart.extend(disks);
+    marked.apart.sort();
+    marked.apart.dedup();
     Ok(Walk {
         root: walker.root,
         entries,
@@ -426,14 +451,12 @@ pub(crate) struct Looked {
     pub files: u64,
     /// Folders whose names the map cannot take.
     pub left_out: u64,
-    /// The device of the folder itself.
-    pub dev: u64,
 }
 
 #[derive(Debug)]
 pub(crate) struct Child {
     pub name: String,
-    pub dev: u64,
+    pub other_disk: bool,
     /// An ignore rule matches it.
     pub ignored: bool,
 }
@@ -484,10 +507,8 @@ pub(crate) fn look_into(
             only_names: false,
         };
     };
-    let mut looked = Looked {
-        dev: path.symlink_metadata().context(unread)?.dev(),
-        ..Looked::default()
-    };
+    let dev = path.symlink_metadata().context(unread)?.dev();
+    let mut looked = Looked::default();
     for item in std::fs::read_dir(&path).context(unread)? {
         let name = item.context(unread)?.file_name();
         // One that went away meanwhile, or may not be looked at.
@@ -504,7 +525,7 @@ pub(crate) fn look_into(
         if is_dir {
             looked.folders.push(Child {
                 name: name.to_owned(),
-                dev: meta.dev(),
+                other_disk: starts_disk(&path.join(name), meta.dev(), dev),
                 ignored,
             });
         } else if !ignored && !name.starts_with('.') && (meta.is_file() || meta.is_symlink()) {
@@ -582,6 +603,8 @@ struct Listing {
     left_out: LeftOut,
     /// The path of a `.gitignore` that no repository holds.
     stray: Option<String>,
+    /// The folders on another disk that were left out whole.
+    disks: Vec<String>,
 }
 
 /// The path of each rule file of a folder with the lines that were left out.
@@ -669,6 +692,7 @@ impl Walker<'_> {
         let mut skipped = Skipped::default();
         let mut went_away = Vec::new();
         let mut children = Vec::new();
+        let mut disks = Vec::new();
         for name in &names {
             let rel = name.to_str().map(|name| join(&folder.rel, name));
             if folder.way
@@ -750,6 +774,19 @@ impl Walker<'_> {
                 skipped.not_utf8 += 1;
                 continue;
             };
+            // With `mapped`, a folder on another disk without an entry, and with no
+            // mark below it, leaves no trace, as a hidden one. A closed one keeps
+            // the name that its entry asks for.
+            if is_dir
+                && self.settings.mapped.is_some()
+                && starts_disk(&path.join(name), meta.dev(), entry.dev)
+                && !self.settings.names_as_mapped(&rel)
+                && self.settings.place(&rel) != Place::Way
+                && !is_marked(&self.marked.closed, &meta)
+            {
+                disks.push(rel);
+                continue;
+            }
             let ignored = ignored(&self.global, rules.as_deref(), &rel, is_dir);
             if !is_dir && (ignored || folder.way || name.starts_with('.')) {
                 continue;
@@ -783,7 +820,8 @@ impl Walker<'_> {
             } else if is_marked(&self.marked.closed, &meta) {
                 Verdict::Closed("settings")
             } else {
-                verdict(name, &rel, meta.dev(), entry.dev, self.settings)
+                let other = starts_disk(&path.join(name), meta.dev(), entry.dev);
+                verdict(name, &rel, u64::from(other), 0, self.settings)
             };
             let (kind, enter) = match verdict {
                 Verdict::Private => continue,
@@ -829,6 +867,7 @@ impl Walker<'_> {
             skipped,
             went_away,
             left_out,
+            disks,
             stray: stray.then(|| join(&folder.rel, ".gitignore")),
         })
     }

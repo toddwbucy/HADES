@@ -383,32 +383,57 @@ test('new or gone names alone make Ingest available, with no question', async ()
   }
 });
 
-for (const [at, refusing] of [['plan', 'plan'], ['ingest', 'ingest']]) {
-  test(`a folder that ${at} finds missing is listed, and the marks of the page stay`, async () => {
-    let gone = false, refuse = true;
+const MOVED = /changed somewhere else\. Here they are as saved\./;
+const answer = (saved, state, missing = []) => ({marks:saved, state, missing, other_disks:[], by_type:[], first:false, run:null});
+const refusal = code => ({status:409, body:{code, error:'Refused.'}});
+
+for (const refusing of ['plan', 'ingest']) {
+  test(`a folder that ${refusing} finds missing is listed, and the marks of the page stay`, async () => {
+    let gone = false, refuse = false;
+    const saved = marks({mapped:['Documents'], not_mapped:['Documents/gone']});
     const page = await load({
-      marks:() => ({marks:marks({mapped:['Documents'], not_mapped:gone ? ['Documents/gone'] : []}),
-        missing:gone ? ['Documents/gone'] : [], other_disks:[], by_type:[], run:null}),
-      [refusing]:() => {
-        if (!refuse) return refusing === 'plan' ? plan() : {run:run()};
-        gone = true;
-        return {status:409, body:{code:'MARK_MISSING', error:'A folder is not there.'}};
-      },
-      ...(refusing === 'ingest' ? {plan:() => plan({map:{add:1, take_off:0}})} : {}),
+      marks:() => answer(saved, 's1', gone ? ['Documents/gone'] : []),
+      plan:() => refuse && refusing === 'plan' ? (gone = true, refusal('MARK_MISSING')) : plan({map:{add:1, take_off:0}}),
+      ingest:() => { gone = true; return refusal('MARK_MISSING'); },
     });
-    if (at === 'ingest') {
-      await page.tick('Map Pictures'); await page.wait(400);
-      await page.press('ingest');
-    }
-    assert.match(page.text('notice'), /A folder is not there\./);
+    refuse = true;
+    await page.tick('Map Pictures'); await page.wait(400);
+    if (refusing === 'ingest') await page.press('ingest');
+    assert.match(page.text('notice'), /Refused\./);
     assert.match(page.text('missing'), /Documents\/gone.*not there.*connect it first/s);
-    if (at === 'ingest') assert.equal(page.box('Map Pictures').checked, true);
+    assert.equal(page.box('Map Pictures').checked, true);
     refuse = false;
     page.$('missing').all().find(n => n.tag === 'button').click(); await page.wait(400);
     const sent = page.sent('plan').at(-1).body;
     assert.deepEqual(sent.marks.not_mapped, []);
-    assert.deepEqual(sent.seen, ['Documents/gone']);
-    if (at === 'ingest') assert.ok(sent.marks.mapped.includes('Pictures'));
+    assert.equal(sent.from, 's1');
+    assert.ok(sent.marks.mapped.includes('Pictures'));
+  });
+}
+
+const elsewhere = marks({mapped:['Documents'], not_mapped:['Documents/letters']});
+for (const way of ['a plan that finds a folder missing', 'a run that failed', 'a stale Ingest', 'a stale plan']) {
+  test(`a change made elsewhere outlives ${way}`, async () => {
+    let saved = marks({mapped:['Documents']}), state = 's1';
+    const change = () => { saved = elsewhere; state = 's2'; };
+    const page = await load({
+      marks:() => answer(saved, state),
+      plan:({from}) => {
+        if (from === state) return plan({map:{add:1, take_off:0}});
+        return refusal(way === 'a plan that finds a folder missing' ? 'MARK_MISSING' : 'MARKS_OLD');
+      },
+      ingest:({}) => way === 'a run that failed'
+        ? (change(), {run:run({running:false, error:'it broke', part:'map'})}) : (change(), refusal('MARKS_OLD')),
+    });
+    await page.tick('Map Pictures');
+    if (way === 'a plan that finds a folder missing' || way === 'a stale plan') change();
+    await page.wait(400);
+    if (way === 'a run that failed' || way === 'a stale Ingest') await page.press('ingest');
+    await page.wait(400);
+    if (way !== 'a run that failed') assert.match(page.text('notice'), MOVED);
+    assert.equal(page.box('Map Pictures').checked, false);
+    const sent = page.sent('plan').at(-1).body;
+    assert.deepEqual(sent, {marks:elsewhere, from:'s2'});
   });
 }
 
@@ -693,6 +718,25 @@ test('another refusal shows its own text', async () => {
   assert.equal(page.$('ingest').disabled, true);
 });
 
+test('linked documents of gone files show both boxes and say that both are needed', async () => {
+  const page = await load({plan:() => plan({remove:{unmapped:0, not_embedded:0, gone:0, linked:2, gone_linked:1}})});
+  await page.press('ingest');
+  assert.equal(page.$('gone-part').hidden, false);
+  assert.equal(page.$('links-part').hidden, false);
+  assert.match(page.text('gone-text'), /1 linked document belongs to a file that is gone\. To remove it, tick this box and the one below\./);
+  page.$('gone-box').checked = true; page.$('links-box').checked = true;
+  await page.press('answer-yes');
+  assert.deepEqual(answered(page), {plan:'p1', confirmed:true, remove_gone:true, with_links:true});
+});
+
+test('a plan that another page stopped says so and is not asked again by itself', async () => {
+  const page = await load({plan:() => ({status:409, body:{code:'PLAN_STOPPED', error:'Another page asked.'}})});
+  await page.wait(5000);
+  assert.match(page.text('notice'), /Another page asked\./);
+  assert.equal(page.sent('plan').length, 1);
+  assert.equal(page.$('ingest').disabled, true);
+});
+
 test('a 401 says to open the link again', async () => {
   const page = await load({start:() => ({status:401, body:'Open the link'})});
   assert.match(page.text('notice'), /open the link/i);
@@ -716,7 +760,7 @@ test('a mark on a folder that is gone is shown and can be taken off', async () =
   const button = page.$('missing').all().find(n => n.tag === 'button');
   assert.equal(button.getAttribute('aria-label'), 'Take the mark off Old stuff');
   button.click(); await page.wait(400);
-  assert.deepEqual(page.sent('plan').at(-1).body, {marks:marks(), seen:[]});
+  assert.deepEqual(page.sent('plan').at(-1).body, {marks:marks()});
   assert.equal(page.$('missing').hidden, true);
   assert.match(page.text('todo'), /save your marks/);
   assert.equal(page.$('ingest').disabled, false);

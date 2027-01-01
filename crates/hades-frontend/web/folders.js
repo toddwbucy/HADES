@@ -14,11 +14,13 @@
     private:'private in your settings', keys:'holds keys, cannot be marked', closed:'closed in your settings',
     skipped:'build output or ignored, stays closed', unreadable:'cannot be read',
   };
+  const MOVED = 'The marks were changed somewhere else. Here they are as saved.';
+  const STOPPED = 'Ingest stopped. Here are your marks as saved. Look at them before you press Ingest again.';
   const PARTS = {map:'Bringing the map up to date', choose:'Setting what to embed', send:'Sending files',
     read:'Reading files', remove:'Removing', done:'Done'};
 
   const state = {
-    db:null, marks:null, saved:null, missing:[], byType:[], first:false, apart:new Set(), run:null, plan:null,
+    db:null, marks:null, saved:null, from:null, missing:[], byType:[], first:false, apart:new Set(), run:null, plan:null,
     asked:0, timer:null, pollTimer:null, starting:false, mine:false, dead:false, hidden:false,
     open:new Set(), rows:[], tree:0,
   };
@@ -213,14 +215,14 @@
   async function askPlan() {
     const asked = state.asked;
     try {
-      // The server takes an entry off its file only when this page had it.
-      const plan = await post('plan', {marks:state.marks, seen:state.saved.not_mapped});
+      const plan = await post('plan', {marks:state.marks, from:state.from});
       if (asked !== state.asked) return;
       state.plan = plan;
       if (noticeFrom === 'plan') notice('');
     } catch (error) {
       if (asked !== state.asked) return;
       if (error.code === 'RUNNING') return running();
+      if (error.code === 'MARKS_OLD') return adopt();
       notice(error.message, 'plan');
       if (error.code === 'MARK_MISSING') return showMissing();
     }
@@ -231,9 +233,25 @@
   /// marked here. The button of its line takes the mark off.
   async function showMissing() {
     const text = $('notice').textContent;
-    try { await loadMarks(true); } catch (error) { notice(error.message); return; }
+    let moved;
+    try { moved = (await loadMarks(true)).moved; } catch (error) { notice(error.message); return; }
+    if (moved) return showMoved();
     notice(text, 'plan');
     render();
+  }
+
+  /// Something else saved marks since this page loaded them. Its own unsaved ones
+  /// are dropped: sending them would put the old ones back.
+  async function adopt() {
+    try { await loadMarks(false); } catch (error) { notice(error.message); return; }
+    showMoved();
+  }
+
+  function showMoved() {
+    notice(MOVED);
+    reload();
+    render();
+    replan(400);
   }
 
   function renderMissing() {
@@ -297,7 +315,7 @@
   const removes = plan => plan.map.take_off + M.removed(plan) > 0;
 
   function ask(plan) {
-    const files = M.removed(plan), off = plan.map.take_off, {gone, linked} = plan.remove;
+    const files = M.removed(plan), off = plan.map.take_off, {gone, linked, gone_linked:both = 0} = plan.remove;
     const lines = [];
     let title = gone ? 'Some files are gone from your disk.' : 'Some documents stay because of a link.';
     if (files) {
@@ -307,10 +325,13 @@
     lines.push('A document that somebody linked to stays, and is listed here afterwards. Taking a folder off the map removes it with its links.');
     $('question-title').textContent = title;
     $('question-lines').replaceChildren(...lines.map(text => el('p', '', text)));
-    $('gone-part').hidden = !gone;
+    $('gone-part').hidden = !(gone || both);
     $('gone-box').checked = false;
-    $('gone-text').textContent = gone
-      ? `${many(gone, 'file is', 'files are')} gone from your disk. The text is still in the database.` : '';
+    $('gone-text').textContent = [
+      gone ? `${many(gone, 'file is', 'files are')} gone from your disk. The text is still in the database.` : '',
+      // The backend removes these only together with the gone files.
+      both ? `${many(both, 'linked document belongs to a file', 'linked documents belong to files')} that ${both === 1 ? 'is' : 'are'} gone. To remove ${both === 1 ? 'it' : 'them'}, tick this box and the one below.` : '',
+    ].filter(Boolean).join(' ');
     $('links-part').hidden = !linked;
     $('links-box').checked = false;
     $('links-text').textContent = linked ? `${many(linked, 'document stays', 'documents stay')} because of a link.` : '';
@@ -363,6 +384,8 @@
         render();
       } else if (error.code === 'RUNNING') {
         await running();
+      } else if (error.code === 'MARKS_OLD') {
+        await adopt();
       } else {
         notice(error.message);
         if (error.code === 'MARK_MISSING') await showMissing();
@@ -439,33 +462,36 @@
   }
 
   async function finished(run) {
-    // After a failure, what this page sent may not be saved. Keep it here.
+    // After a failure, what this page sent may not be saved. Keep it here, unless
+    // the saved marks have changed: they can be its own, already written.
     const keep = state.mine && run?.error;
     state.mine = false;
-    try { await loadMarks(keep); } catch (error) { notice(error.message); }
+    try {
+      const sent = state.marks;
+      const {moved} = await loadMarks(keep);
+      if (moved && !M.same(state.marks, sent)) notice(STOPPED);
+    } catch (error) { notice(error.message); }
     reload();
     render();
     replan(400);
   }
 
+  /// With `keep` the marks of the page stay, while they come from the present
+  /// state. `moved` says that they did not.
   async function loadMarks(keep) {
     const answer = await post('marks');
-    if (keep) {
-      // An entry that this page did not have yet joins its marks, so that it
-      // has a line and a button. One that the person took off stays off.
-      const had = state.saved?.not_mapped || [];
-      const fresh = answer.marks.not_mapped.filter(place => answer.missing.includes(place)
-        && !had.includes(place) && !state.marks.not_mapped.includes(place));
-      if (fresh.length) state.marks = {...state.marks, not_mapped:[...state.marks.not_mapped, ...fresh]};
+    const moved = !!keep && answer.state !== state.from;
+    if (!keep || moved) {
+      state.saved = answer.marks;
+      state.marks = answer.marks;
+      state.from = answer.state;
     }
-    state.saved = answer.marks;
-    if (!keep) state.marks = answer.marks;
     state.missing = answer.missing;
     state.byType = answer.by_type;
     // Known before they are listed, so that a mark above leaves their entries.
     for (const place of answer.other_disks) state.apart.add(place);
     state.first = answer.first;
-    return answer.run;
+    return {run:answer.run, moved};
   }
 
   // ---------- the start ----------
@@ -477,7 +503,7 @@
       if (removes(plan) || plan.remove.gone || plan.remove.linked) ask(plan); else send(false, false);
     };
     $('answer-no').onclick = () => { closeQuestion(); $('ingest').focus(); };
-    $('answer-yes').onclick = () => send(!!state.plan?.remove.gone && !!$('gone-box').checked,
+    $('answer-yes').onclick = () => send(!$('gone-part').hidden && !!$('gone-box').checked,
       !!state.plan?.remove.linked && !!$('links-box').checked);
     $('question').onkeydown = event => {
       if (event.key !== 'Escape') return;
@@ -492,7 +518,7 @@
     try {
       state.db = (await api('/api/start')).database;
       $('db-name').textContent = state.db;
-      const run = await loadMarks(false);
+      const {run} = await loadMarks(false);
       // Set before the tree is built, so that no box is open during a run.
       state.run = run;
       reload();

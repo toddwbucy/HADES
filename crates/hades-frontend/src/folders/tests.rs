@@ -33,10 +33,17 @@ struct Backend {
     calls: Mutex<Vec<(&'static str, Value)>>,
     /// The files whose bytes are held.
     held: Mutex<HashSet<String>>,
+    /// The files that have an edge to what a read of them stored, or tried to, with
+    /// their names. The backend goes by these edges and not by the rows.
+    edges: Mutex<BTreeMap<String, String>>,
+    /// The names of the files whose read fails.
+    fails: Mutex<HashSet<String>>,
     /// The links that end at what was read of a file.
     links: Mutex<HashMap<String, u64>>,
     /// `home_apply` waits for a permit.
     gate: Semaphore,
+    /// And `home_list` for one of these.
+    listing: Semaphore,
 }
 
 impl Default for Backend {
@@ -46,8 +53,11 @@ impl Default for Backend {
             choices: Mutex::default(),
             calls: Mutex::default(),
             held: Mutex::default(),
+            edges: Mutex::default(),
+            fails: Mutex::default(),
             links: Mutex::default(),
             gate: Semaphore::new(1_000),
+            listing: Semaphore::new(1_000),
         }
     }
 }
@@ -124,6 +134,7 @@ impl Backend {
 impl MapBackend for Backend {
     async fn list(&self, arguments: Value) -> Result<Value, ToolError> {
         self.log("home_list", &arguments);
+        let _open = self.listing.acquire().await.unwrap();
         Ok(self.model.lock().unwrap().page(&arguments, 2_000))
     }
 
@@ -132,6 +143,13 @@ impl MapBackend for Backend {
         let _open = self.gate.acquire().await.unwrap();
         let revision = arguments["revision"].as_u64().unwrap();
         let ops = arguments["ops"].as_array().unwrap();
+        // An edge of a row that the settings take off leaves with it.
+        for op in ops.iter().filter(|op| op.get("reason").is_some()) {
+            self.edges
+                .lock()
+                .unwrap()
+                .remove(op["key"].as_str().unwrap());
+        }
         let mut model = self.model.lock().unwrap();
         model
             .apply_batch(revision, ops)
@@ -179,6 +197,7 @@ impl MapBackend for Backend {
         self.log("home_put", &arguments);
         let key = arguments["key"].as_str().unwrap().to_owned();
         self.held.lock().unwrap().insert(key.clone());
+        self.model.lock().unwrap().set_bytes(&key);
         Ok(
             json!({"key": key, "held": true, "received": arguments["size"],
                   "part_bytes": 8 << 20}),
@@ -196,7 +215,11 @@ impl MapBackend for Backend {
             .filter(|row| row.present && row.kind == RowKind::File);
         for (at, row) in files.enumerate() {
             if chosen.contains(&row.key) && held.contains(&row.key) {
-                model.set_read_at(at);
+                let mut edges = self.edges.lock().unwrap();
+                edges.insert(row.key.clone(), row.name.clone());
+                if !self.fails.lock().unwrap().contains(&row.name) {
+                    model.set_read_at(at);
+                }
             }
         }
         Ok(json!({"job_id": null, "status": "nothing_to_read"}))
@@ -212,27 +235,43 @@ impl MapBackend for Backend {
         let (dry, with_links, gone_only) = (flag("dry_run"), flag("with_links"), flag("gone_only"));
         let chosen = self.chosen_files();
         let links = self.links.lock().unwrap().clone();
+        let rows: HashMap<String, _> = self
+            .stored()
+            .rows
+            .into_iter()
+            .map(|row| (row.key.clone(), row))
+            .collect();
+        // As `home_forget`: the files with an edge, and the rows of gone files. A
+        // row that a read was set on by hand has its edge.
+        let mut edges = self.edges.lock().unwrap().clone();
+        for row in rows.values() {
+            if row.kind == RowKind::File && (row.is_read() || !row.present) {
+                edges.insert(row.key.clone(), row.name.clone());
+            }
+        }
         let (mut removed, mut kept, mut readings) = (0, 0, Vec::new());
-        for row in self.stored().rows {
-            let read = row.is_read();
-            let covered = chosen.contains(&row.key);
-            if !read || (row.present && (covered || gone_only)) {
+        for key in edges.keys() {
+            let row = rows.get(key);
+            let gone = row.is_none_or(|row| !row.present);
+            if !gone && (chosen.contains(key) || gone_only) {
                 continue;
             }
-            let linked = links.get(&row.key).copied().unwrap_or_default();
+            let linked = links.get(key).copied().unwrap_or_default();
             let done = !dry && (linked == 0 || with_links);
             removed += u64::from(done);
             kept += u64::from(!dry && !done);
             if done {
-                self.model.lock().unwrap().unread(&row.key);
+                self.edges.lock().unwrap().remove(key);
+                self.model.lock().unwrap().unread(key);
             }
             let counts: Value = match linked {
                 0 => json!({}),
                 links => json!({"edges": links}),
             };
             readings.push(json!({
-                "file": row.key, "reading": null, "name": row.name,
-                "why": if row.present { "not_chosen" } else { "gone" },
+                // A row that left the map has no name any more.
+                "file": key, "reading": null, "name": row.map(|row| &row.name),
+                "why": if gone { "gone" } else { "not_chosen" },
                 "links": counts, "done": done,
             }));
         }
@@ -252,6 +291,7 @@ struct Screen {
     page_key: String,
     home: tempfile::TempDir,
     backend: Arc<Backend>,
+    folders: Arc<Folders<Backend>>,
 }
 
 fn calls() -> Arc<crate::calls::Calls<Calling>> {
@@ -291,8 +331,10 @@ async fn screen(files: &[&str]) -> Screen {
         Some(home.path().as_os_str().to_owned()),
         Git::Nothing,
     );
-    let (app, cookie, page_key) = open(folders.map(routes)).await;
+    let folders = folders.expect("a home");
+    let (app, cookie, page_key) = open(Some(routes(Arc::clone(&folders)))).await;
     Screen {
+        folders,
         app,
         cookie,
         page_key,
@@ -354,8 +396,19 @@ impl Screen {
         (text("code"), text("error"))
     }
 
+    /// The state that a page which loads now is given.
+    async fn state(&self) -> Value {
+        self.ok("marks", json!({})).await["state"].clone()
+    }
+
+    /// The body of a plan of a page that has just loaded.
+    async fn body(&self, marks: &Value) -> Value {
+        json!({"marks": marks, "from": self.state().await})
+    }
+
     async fn plan(&self, marks: &Value) -> Value {
-        self.ok("plan", json!({"marks": marks})).await
+        let body = self.body(marks).await;
+        self.ok("plan", body).await
     }
 
     /// Starts the run of a plan and waits for its end.
@@ -411,7 +464,7 @@ async fn each_route_stands_behind_the_guard() {
     for route in ROUTES {
         let body = match route {
             "list" => json!({"at": "", "hidden": false}),
-            "plan" => json!({"marks": none}),
+            "plan" => json!({"marks": none, "from": ""}),
             "ingest" => json!({"plan": "x", "confirmed": false, "remove_gone": false}),
             _ => json!({}),
         };
@@ -493,7 +546,7 @@ async fn a_body_too_long_or_of_another_shape_is_refused_without_its_words() {
     }
     let many: Vec<String> = (0..=super::MAX_MARKS).map(|n| n.to_string()).collect();
     let many = json!({"marks": {"mapped": many, "not_mapped": [], "embedded": [],
-                                "not_embedded": []}});
+                                "not_embedded": []}, "from": ""});
     assert_eq!(screen.refused("plan", many).await.0, "BAD_PLACE");
 }
 
@@ -520,7 +573,9 @@ async fn a_place_that_is_not_plain_and_below_the_home_folder_is_refused() {
             }
             let mut body = marks(&["Docs"], &[]);
             body[list] = json!([place]);
-            let (code, error) = screen.refused("plan", json!({"marks": body})).await;
+            let (code, error) = screen
+                .refused("plan", json!({"marks": body, "from": ""}))
+                .await;
             assert_eq!(code, "BAD_PLACE", "{list} {place:?}: {error}");
             assert!(!error.contains("secretname"), "{error}");
         }
@@ -564,7 +619,9 @@ async fn private_closed_and_key_folders_cannot_be_marked_by_a_made_up_request() 
         for list in ["mapped", "embedded"] {
             let mut body = marks(&[], &[]);
             body[list] = json!([place]);
-            let (code, error) = screen.refused("plan", json!({"marks": body})).await;
+            let (code, error) = screen
+                .refused("plan", json!({"marks": body, "from": ""}))
+                .await;
             assert_eq!(code, "BAD_PLACE", "{list} {place}: {error}");
         }
     }
@@ -846,7 +903,10 @@ async fn at_most_one_run_goes_at_a_time() {
     codes.sort();
     assert_eq!(codes, ["RUNNING", "started"]);
     assert_eq!(
-        screen.refused("plan", json!({"marks": wanted})).await.0,
+        screen
+            .refused("plan", json!({"marks": wanted, "from": ""}))
+            .await
+            .0,
         "RUNNING"
     );
     // A page that is opened during the run sees it.
@@ -871,7 +931,8 @@ async fn a_settings_file_that_cannot_be_written_changes_nothing() {
         screen.path(".config/hades/map.yaml"),
     )
     .unwrap();
-    let (_, error) = screen.refused("plan", json!({"marks": wanted})).await;
+    let linked = json!({"marks": wanted, "from": ""});
+    let (_, error) = screen.refused("plan", linked).await;
     assert!(error.contains("link"), "{error}");
     std::fs::remove_file(screen.path(".config/hades/map.yaml")).unwrap();
 
@@ -894,7 +955,10 @@ async fn a_settings_file_written_in_another_way_is_refused_and_says_what_to_do()
         "{mapped: [Code]}\n",
     ] {
         screen.write_settings(text);
-        let (_, error) = screen.refused("plan", json!({"marks": wanted})).await;
+        // Some of these texts cannot be loaded either.
+        let from = screen.post("marks", json!({})).await.1["state"].clone();
+        let body = json!({"marks": wanted, "from": from.as_str().unwrap_or_default()});
+        let (_, error) = screen.refused("plan", body).await;
         assert!(
             error.contains("comment") || error.contains("by hand"),
             "{text}: {error}"
@@ -935,27 +999,26 @@ async fn the_entry_of_a_key_folder_is_not_shown_and_a_renamed_one_stops_the_plan
     screen.take(&answer["marks"]).await;
     assert!(screen.settings().contains(".local/share/keyrings"));
 
+    let before = screen.state().await;
     std::fs::rename(
         screen.path(".local/share/keyrings"),
         screen.path(".local/share/oldkeys"),
     )
     .unwrap();
+    // The page that loaded before was not given the entry. It loads again.
+    let stale = json!({"marks": wanted, "from": before});
+    assert_eq!(screen.refused("plan", stale).await.0, "MARKS_OLD");
     let answer = screen.ok("marks", json!({})).await;
     let entry = json!([".local/share/keyrings"]);
     assert_eq!(answer["marks"]["not_mapped"], entry, "{answer}");
     assert_eq!(answer["missing"], entry);
-    let (code, error) = screen
-        .refused("plan", json!({"marks": answer["marks"]}))
-        .await;
+    let body = screen.body(&answer["marks"]).await;
+    let (code, error) = screen.refused("plan", body).await;
     assert_eq!(code, "MARK_MISSING");
     assert!(!error.contains("keyrings"), "{error}");
     assert!(!screen.sent().contains("oldkeys"));
-    // A page that was not given the entry does not lose it.
-    let lacking = json!({"marks": wanted});
-    assert_eq!(screen.refused("plan", lacking).await.0, "MARK_MISSING");
     // The person takes the mark off.
-    let dropped = json!({"marks": wanted, "seen": answer["marks"]["not_mapped"]});
-    screen.ok("plan", dropped).await;
+    screen.plan(&wanted).await;
 }
 
 #[tokio::test]
@@ -976,21 +1039,32 @@ async fn a_mapped_folder_that_is_gone_is_missing_and_its_rows_go_after_the_quest
 
 /// A request that never asked for the marks cannot lose an entry of the file.
 #[tokio::test]
-async fn an_entry_that_the_page_was_not_given_stays_in_the_file() {
-    let screen = screen(&["Docs/a.md", "Docs/out/secretname.md"]).await;
+async fn a_stale_page_takes_nothing_back_that_another_one_wrote() {
+    let screen = screen(&["Docs/a.md", "Docs/out/secretname.md", "Code/a.md"]).await;
+    let both = marks(&["Docs", "Code"], &[]);
+    screen.take(&both).await;
+    let loaded = screen.state().await;
+    // Another page, or a person in the file, takes a folder out.
     screen.write_settings("mapped:\n- Docs\nnot_mapped:\n- Docs/out\n");
-    screen.take(&marks(&["Docs"], &[])).await;
+    let stale = json!({"marks": both, "from": loaded});
+    let (code, error) = screen.refused("plan", stale).await;
+    assert_eq!(code, "MARKS_OLD", "{error}");
     assert!(screen.settings().contains("Docs/out"));
-    // Also after another page asked for the marks: this one was not given it.
-    screen.ok("marks", json!({})).await;
-    screen.take(&marks(&["Docs"], &[])).await;
-    assert!(screen.settings().contains("Docs/out"));
-    assert!(!screen.sent().contains("secretname"));
-    // One that had it and sends it no more takes it off.
-    let body = json!({"marks": marks(&["Docs"], &[]), "seen": ["Docs/out"]});
-    let plan = screen.ok("plan", body).await;
-    screen.ingest(&plan, [false; 3]).await;
-    assert!(!screen.settings().contains("Docs/out"));
+    assert!(!screen.settings().contains("Code"));
+
+    // The same between the line "To do" and the press of Ingest.
+    let plan = screen.plan(&marks(&["Docs"], &[])).await;
+    screen.write_settings("mapped:\n- Docs\nnot_mapped:\n- Docs/out\n- Code\n");
+    let body = json!({"plan": plan["plan"], "confirmed": true, "remove_gone": false});
+    assert_eq!(screen.refused("ingest", body).await.0, "MARKS_OLD");
+    assert!(screen.settings().contains("- Code"));
+
+    // Choices that were changed elsewhere count too.
+    let loaded = screen.state().await;
+    let embedded = marks(&["Docs"], &["Docs"]);
+    screen.take(&embedded).await;
+    let stale = json!({"marks": marks(&["Docs"], &[]), "from": loaded});
+    assert_eq!(screen.refused("plan", stale).await.0, "MARKS_OLD");
 }
 
 /// Ingest is never off while a run would do something.
@@ -1043,4 +1117,351 @@ async fn the_plan_counts_all_that_makes_the_map_differ() {
     std::fs::create_dir(screen.path("Docs/.local/share/keyrings")).unwrap();
     let both = marks(&["Docs", "Docs/.local"], &[]);
     assert_eq!(counted(&screen.plan(&both).await), ([0; 4], 0, true));
+}
+
+/// Another disk takes nothing from above, whether it has a mark of its own or not.
+#[tokio::test]
+async fn a_folder_on_another_disk_takes_nothing_from_above() {
+    let screen = screen(&["Projects/a.md", "Projects/disk/secretname.md"]).await;
+    // Made up: the test has one file system.
+    crate::map::settings::made_up_disk(&screen.path("Projects/disk"));
+    let both = marks(&["Projects", "Projects/disk"], &["Projects"]);
+    let plan = screen.plan(&both).await;
+    assert_eq!(plan["embed"]["files"], 1, "{plan}");
+    screen.ingest(&plan, [false; 3]).await;
+    assert_eq!(
+        screen.backend.state("Projects/disk/secretname.md"),
+        Some("mapped".into())
+    );
+    assert_eq!(
+        screen.backend.state("Projects/a.md"),
+        Some("current".into())
+    );
+    let answer = screen.ok("marks", json!({})).await;
+    assert_eq!(answer["marks"]["embedded"], json!(["Projects"]), "{answer}");
+
+    // Its box is ticked too, and then Map off takes it off whole: no name stays.
+    let all = marks(
+        &["Projects", "Projects/disk"],
+        &["Projects", "Projects/disk"],
+    );
+    screen.take(&all).await;
+    let plan = screen.plan(&marks(&["Projects"], &["Projects"])).await;
+    assert_eq!(plan["map"]["take_off"], 1, "{plan}");
+    assert_eq!(plan["remove"]["unmapped"], 1, "{plan}");
+    assert_eq!(plan["remove"]["gone"], 0, "{plan}");
+    let run = screen.ingest(&plan, [true, false, false]).await;
+    assert_eq!(run["error"], Value::Null, "{run}");
+    assert_eq!(screen.backend.places(), ["Projects", "Projects/a.md"]);
+    let again = screen.plan(&marks(&["Projects"], &["Projects"])).await;
+    assert_eq!(again["map"]["take_off"], 0, "{again}");
+    assert_eq!(again["way"], json!([]), "{again}");
+}
+
+/// `home_forget` lists every file with a reading, also one whose read failed.
+#[tokio::test]
+async fn a_file_that_could_not_be_read_blocks_no_removal() {
+    let screen = screen(&["Docs/a.md", "Docs/bad.md", "Docs/lost.md"]).await;
+    let failing = ["bad.md".to_owned(), "lost.md".to_owned()];
+    screen.backend.fails.lock().unwrap().extend(failing);
+    screen.take(&marks(&["Docs"], &["Docs"])).await;
+    assert_eq!(screen.backend.state("Docs/bad.md"), Some("mapped".into()));
+
+    // A file that failed and is deleted: its row leaves, and its edge stays.
+    std::fs::remove_file(screen.path("Docs/lost.md")).unwrap();
+    let embedded = marks(&["Docs"], &["Docs"]);
+    let plan = screen.plan(&embedded).await;
+    assert_eq!(plan["remove"]["gone"], 1, "{plan}");
+    let run = screen.ingest(&plan, [true, true, false]).await;
+    assert_eq!(run["error"], Value::Null, "{run}");
+    assert_eq!(run["notes"], json!([]), "{run}");
+    assert_eq!(screen.backend.edges.lock().unwrap().len(), 2);
+
+    // Embed off: both go, the one that was read and the one that failed.
+    let mapped = marks(&["Docs"], &[]);
+    let plan = screen.plan(&mapped).await;
+    assert_eq!(plan["remove"]["not_embedded"], 2, "{plan}");
+    let run = screen.ingest(&plan, [true, false, false]).await;
+    assert_eq!(run["error"], Value::Null, "{run}");
+    assert_eq!(run["notes"], json!([]), "{run}");
+    assert!(screen.backend.edges.lock().unwrap().is_empty());
+    // What was removed is not asked about again.
+    let plan = screen.plan(&mapped).await;
+    assert_eq!(plan["remove"]["not_embedded"], 0, "{plan}");
+    assert_eq!(plan["remove"]["gone"], 0, "{plan}");
+}
+
+/// The backend removes a linked document of a gone file only with the gone files.
+#[tokio::test]
+async fn a_linked_document_of_a_gone_file_needs_both_boxes() {
+    let screen = screen(&["Docs/a.md", "Docs/b.md"]).await;
+    let embedded = marks(&["Docs"], &["Docs"]);
+    screen.take(&embedded).await;
+    let key = screen.backend.key("Docs/a.md");
+    screen.backend.links.lock().unwrap().insert(key.clone(), 1);
+    std::fs::remove_file(screen.path("Docs/a.md")).unwrap();
+    let plan = screen.plan(&embedded).await;
+    screen.ingest(&plan, [true, false, false]).await;
+
+    let plan = screen.plan(&embedded).await;
+    assert_eq!(plan["remove"]["linked"], 1, "{plan}");
+    assert_eq!(plan["remove"]["gone_linked"], 1, "{plan}");
+    assert_eq!(plan["remove"]["gone"], 0, "{plan}");
+    for (gone, links) in [(false, true), (true, false)] {
+        let body = json!({"plan": plan["plan"], "confirmed": true,
+                          "remove_gone": gone, "with_links": links});
+        let (code, error) = screen.refused("ingest", body).await;
+        assert_eq!(code, "BOTH_BOXES", "{error}");
+        assert!(error.contains("both boxes"), "{error}");
+    }
+    let run = screen.ingest(&plan, [true, true, true]).await;
+    assert_eq!(run["error"], Value::Null, "{run}");
+    assert!(!screen.backend.edges.lock().unwrap().contains_key(&key));
+}
+
+impl Screen {
+    fn calls_of(&self, tool: &str) -> usize {
+        let calls = self.backend.calls.lock().unwrap();
+        calls.iter().filter(|(name, _)| *name == tool).count()
+    }
+
+    /// Waits until a request is held at the gate of `home_list`.
+    async fn listing_begins(&self, before: usize) {
+        while self.calls_of("home_list") == before {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+}
+
+const SOON: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// A page that gave up gets no run: the answer could not reach it.
+#[tokio::test]
+async fn an_ingest_whose_page_is_gone_writes_and_sends_nothing() {
+    let screen = screen(&["Docs/a.md"]).await;
+    let plan = screen.plan(&marks(&["Docs"], &["Docs"])).await;
+    let body = json!({"plan": plan["plan"], "confirmed": false, "remove_gone": false});
+    let shut = screen.backend.listing.acquire_many(1_000).await.unwrap();
+    // The limit of the route, or a closed connection: the request is dropped.
+    let asked = screen.post("ingest", body.clone());
+    assert!(tokio::time::timeout(SOON, asked).await.is_err());
+    drop(shut);
+    tokio::time::sleep(SOON).await;
+    assert_eq!(screen.settings(), "");
+    assert_eq!(screen.calls_of("home_apply"), 0);
+    assert_eq!(screen.ok("run", json!({})).await["run"], Value::Null);
+    // The slot is free again.
+    screen.ok("ingest", body).await;
+    assert_eq!(screen.ended().await["part"], "done");
+}
+
+#[tokio::test]
+async fn a_newer_plan_stops_the_older_one() {
+    let screen = screen(&["Docs/a.md", "Code/a.md"]).await;
+    let old = screen.body(&marks(&["Docs"], &[])).await;
+    let new = screen.body(&marks(&["Code"], &[])).await;
+    let shut = screen.backend.listing.acquire_many(1_000).await.unwrap();
+    let before = screen.calls_of("home_list");
+    let second = async {
+        screen.listing_begins(before).await;
+        screen.post("plan", new).await
+    };
+    let release = async {
+        screen.listing_begins(before).await;
+        tokio::time::sleep(SOON).await;
+        // One at a time: the second has not begun.
+        assert_eq!(screen.calls_of("home_list"), before + 1);
+        drop(shut);
+    };
+    let (first, second, ()) = tokio::join!(screen.post("plan", old), second, release);
+    assert_eq!(first.1["code"], "PLAN_STOPPED", "{}", first.1);
+    assert_eq!(second.0, StatusCode::OK, "{}", second.1);
+    let run = screen.ingest(&second.1, [false; 3]).await;
+    assert_eq!(run["error"], Value::Null, "{run}");
+    assert_eq!(screen.backend.places(), ["Code", "Code/a.md"]);
+}
+
+#[tokio::test]
+async fn a_plan_whose_page_is_gone_goes_no_further() {
+    let screen = screen(&["Docs/a.md"]).await;
+    let body = screen.body(&marks(&["Docs"], &[])).await;
+    let shut = screen.backend.listing.acquire_many(1_000).await.unwrap();
+    let asked = screen.post("plan", body);
+    assert!(tokio::time::timeout(SOON, asked).await.is_err());
+    let forgets = screen.calls_of("home_forget");
+    drop(shut);
+    tokio::time::sleep(SOON).await;
+    assert_eq!(screen.calls_of("home_forget"), forgets);
+}
+
+/// The first Ingest changes no more than the marks say: what the map shows of a
+/// closed folder stays.
+#[tokio::test]
+async fn the_first_ingest_keeps_the_name_of_a_closed_folder() {
+    let screen = screen(&["Docs/a.md", "Shut/a.md", ".config/x/a"]).await;
+    screen.write_settings("closed:\n- Shut\n");
+    // The map as `hades-viewer map` made it before there were marks.
+    let settings = screen.folders.settings().unwrap();
+    let home = screen.home.path();
+    let walk = crate::map::walk::walk_under(home, &settings, Git::Nothing).unwrap();
+    let asked = crate::map::run::Asked {
+        dry_run: false,
+        allow_large_removal: false,
+        tell: None,
+        no_more_than: None,
+    };
+    crate::map::run::run(screen.backend.as_ref(), &walk, &settings, asked)
+        .await
+        .unwrap();
+    assert_eq!(
+        screen.backend.places(),
+        [".config", "Docs", "Docs/a.md", "Shut"]
+    );
+
+    let answer = screen.ok("marks", json!({})).await;
+    assert_eq!(answer["marks"]["mapped"], json!(["Docs"]), "{answer}");
+    let plan = screen.plan(&answer["marks"]).await;
+    // The hidden closed row goes, and is counted.
+    assert_eq!(plan["map"]["take_off"], 1, "{plan}");
+    screen.ingest(&plan, [true, false, false]).await;
+    assert_eq!(screen.backend.places(), ["Docs", "Docs/a.md", "Shut"]);
+    assert!(
+        screen.settings().contains("- \"Shut\""),
+        "{}",
+        screen.settings()
+    );
+    // It stays, and asks nothing more.
+    let answer = screen.ok("marks", json!({})).await;
+    assert_eq!(answer["marks"]["mapped"], json!(["Docs"]), "{answer}");
+    let plan = screen.plan(&answer["marks"]).await;
+    assert_eq!(plan["map"]["take_off"], 0, "{plan}");
+    assert_eq!(screen.backend.places(), ["Docs", "Docs/a.md", "Shut"]);
+}
+
+/// Whatever a folder is called, the settings file can hold its mark.
+#[test]
+fn a_name_with_a_control_character_is_written_and_read_back() {
+    for name in [
+        "a\tb",
+        "a\u{1}b",
+        "a\nb",
+        "a\rb",
+        "a\u{7f}b",
+        "a\u{85}b",
+        "a\u{9f}",
+        "a\u{fffe}",
+    ] {
+        let at = std::path::Path::new("map.yaml");
+        let entry = [name.to_owned()];
+        let done = super::marks::with_lists("", at, &entry, &[]);
+        let (_, settings) = done.unwrap_or_else(|error| panic!("{name:?}: {error:#}"));
+        assert_eq!(settings.mapped.as_deref(), Some(&entry[..]), "{name:?}");
+    }
+}
+
+#[tokio::test]
+async fn new_lines_of_the_settings_file_end_as_its_lines_do() {
+    let screen = screen(&["Docs/a.md", "Code/a.md", "Docs/out/b.md"]).await;
+    screen.write_settings("# mine\r\nmapped:\r\n- Code\r\n");
+    let mut wanted = marks(&["Docs"], &[]);
+    wanted["not_mapped"] = json!(["Docs/out"]);
+    screen.take(&wanted).await;
+    let text = screen.settings();
+    assert!(text.contains("- \"Docs/out\"\r\n"), "{text:?}");
+    assert_eq!(
+        text.matches('\n').count(),
+        text.matches("\r\n").count(),
+        "{text:?}"
+    );
+}
+
+#[tokio::test]
+async fn more_choices_than_a_map_holds_are_refused_before_anything_is_sent() {
+    let files: Vec<String> = (0..501).map(|n| format!("f{n:03}/a.md")).collect();
+    let screen = screen(&files.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let folders: Vec<String> = (0..501).map(|n| format!("f{n:03}")).collect();
+    let folders: Vec<&str> = folders.iter().map(String::as_str).collect();
+    let body = screen.body(&marks(&folders, &folders)).await;
+    let (code, error) = screen.refused("plan", body).await;
+    assert_eq!(code, "TOO_MANY_CHOICES", "{error}");
+    assert!(error.contains("501") && error.contains("500"), "{error}");
+    assert_eq!(screen.calls_of("home_apply"), 0);
+    assert_eq!(screen.settings(), "");
+}
+
+impl Screen {
+    /// The plan of these marks, worked out, and `change` made before its run.
+    async fn run_after(&self, marks: &Value, change: impl FnOnce(&Screen)) -> Value {
+        let marks = serde_json::from_value(marks.clone()).unwrap();
+        let from = self.state().await;
+        let from = from.as_str().unwrap();
+        let computed = super::plan::compute(&self.folders, &marks, from, &|| false)
+            .await
+            .unwrap_or_else(|_| panic!("no plan"));
+        super::marks::save(self.home.path(), computed.old.as_deref(), &computed.text).unwrap();
+        self.folders.slot.claim().unwrap().keep();
+        change(self);
+        let yes = super::run::Yes {
+            confirmed: true,
+            remove_gone: false,
+            with_links: false,
+        };
+        super::run::execute(Arc::clone(&self.folders), computed, yes).await;
+        self.ok("run", json!({})).await["run"].clone()
+    }
+}
+
+#[tokio::test]
+async fn the_map_pass_takes_off_no_more_than_the_question_said() {
+    let screen = screen(&["Docs/a.md", "Docs/sub/b.md", "Docs/other/c.md"]).await;
+    let wanted = marks(&["Docs"], &[]);
+    screen.take(&wanted).await;
+    let before = screen.backend.places();
+    let run = screen
+        .run_after(&wanted, |screen| {
+            std::fs::remove_dir_all(screen.path("Docs/sub")).unwrap();
+        })
+        .await;
+    assert_ne!(run["error"], Value::Null, "{run}");
+    assert_eq!(screen.backend.places(), before);
+}
+
+#[tokio::test]
+async fn no_more_readings_go_than_the_question_said() {
+    let screen = screen(&["Docs/a.md", "Docs/b.md"]).await;
+    let mapped = marks(&["Docs"], &[]);
+    screen.take(&mapped).await;
+    screen.backend.model.lock().unwrap().set_read("Docs/a.md");
+    let run = screen
+        .run_after(&mapped, |screen| {
+            screen.backend.model.lock().unwrap().set_read("Docs/b.md");
+        })
+        .await;
+    assert_eq!(run["error"], Value::Null, "{run}");
+    assert!(
+        run["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("more would have gone"),
+        "{run}"
+    );
+    for place in ["Docs/a.md", "Docs/b.md"] {
+        assert_eq!(
+            screen.backend.state(place),
+            Some("current".into()),
+            "{place}"
+        );
+    }
+}
+
+/// A mark that the page is never given stays in the file.
+#[tokio::test]
+async fn a_mark_on_a_locked_folder_stays_in_the_file() {
+    let screen = screen(&["Docs/a.md", "Shut/a.md"]).await;
+    screen.write_settings("mapped:\n- Docs\n- Shut\nclosed:\n- Shut\n");
+    screen.take(&marks(&["Docs"], &[])).await;
+    assert!(screen.settings().contains("Shut\n- ") || screen.settings().contains("- Shut"));
+    let settings = screen.folders.settings().unwrap();
+    assert_eq!(settings.mapped.unwrap(), ["Docs", "Shut"]);
+    assert_eq!(screen.backend.places(), ["Docs", "Docs/a.md", "Shut"]);
 }

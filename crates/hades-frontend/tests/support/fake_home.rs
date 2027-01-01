@@ -15,6 +15,9 @@ pub struct Home {
     choices: BTreeMap<(String, String), Value>,
     /// The files whose bytes are held.
     held: BTreeSet<String>,
+    /// The files that have an edge to what was read of them. `home_forget` goes by
+    /// these and by the gone rows, as in `hades-core/src/home/forget.rs`.
+    edges: BTreeSet<String>,
 }
 
 fn text(value: &Value) -> String {
@@ -110,6 +113,10 @@ impl Home {
                 } else {
                     self.rows.remove(&key);
                 }
+                // With a reason the edge leaves with the row, and its reading too.
+                if op.get("reason").is_some() {
+                    self.edges.remove(&key);
+                }
                 continue;
             }
             let row = self.rows.entry(key).or_default();
@@ -164,33 +171,48 @@ impl Home {
             .cloned()
             .collect();
         for key in read {
+            self.edges.insert(key.clone());
             let row = self.rows.get_mut(&key).unwrap();
             row.insert("state".into(), json!("current"));
         }
         json!({"job_id": null, "status": "nothing_to_read"})
     }
 
+    /// Which files are listed, and why: those with an edge and the rows of gone
+    /// files; `gone` when the row is absent or not present, else `not_chosen`, and a
+    /// chosen file that is there is never listed. `gone_only` leaves the others out.
+    /// No file here has a link, so `with_links` and `kept_for_links` change nothing.
     fn forget(&mut self, arguments: &Value) -> Value {
         let dry = arguments["dry_run"] == true;
         let gone_only = arguments["gone_only"] == true;
+        let mut listed = self.edges.clone();
+        let rows = self.rows.keys();
+        listed.extend(
+            rows.filter(|key| !self.present(key) && self.is_file(key))
+                .cloned(),
+        );
         let mut readings = Vec::new();
-        for key in self.rows.keys().filter(|key| self.is_read(key)) {
-            let present = self.present(key);
-            if present && (gone_only || self.chosen(key)) {
+        for key in listed {
+            let present = self.present(&key);
+            if present && (gone_only || self.chosen(&key)) {
                 continue;
             }
             let why = if present { "not_chosen" } else { "gone" };
-            readings.push(
-                json!({"file": key, "reading": null, "name": self.rows[key]["name"],
-                                 "why": why, "links": {}, "done": !dry}),
-            );
+            let name = self.rows.get(&key).map(|row| row["name"].clone());
+            readings.push(json!({"file": key, "reading": null, "name": name,
+                                 "why": why, "links": {}, "done": !dry}));
         }
         if !dry {
             for reading in &readings {
                 let key = text(&reading["file"]);
                 self.held.remove(&key);
-                let row = self.rows.get_mut(&key).unwrap();
-                row.insert("state".into(), json!("mapped"));
+                self.edges.remove(&key);
+                if self.present(&key) {
+                    let row = self.rows.get_mut(&key).unwrap();
+                    row.insert("state".into(), json!("mapped"));
+                } else {
+                    self.rows.remove(&key);
+                }
             }
         }
         let removed = if dry { 0 } else { readings.len() };
@@ -204,7 +226,11 @@ impl Home {
             "home_apply" => self.apply(arguments),
             "home_choose" => self.choose(arguments),
             "home_put" => {
-                self.held.insert(text(&arguments["key"]));
+                let key = text(&arguments["key"]);
+                if let Some(row) = self.rows.get_mut(&key) {
+                    row.insert("content_hash".into(), arguments["sha256"].clone());
+                }
+                self.held.insert(key);
                 json!({"key": arguments["key"], "held": true, "received": arguments["size"],
                        "part_bytes": 8 << 20})
             }

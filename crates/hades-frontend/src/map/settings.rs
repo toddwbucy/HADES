@@ -516,36 +516,17 @@ impl Settings {
         Ok(doubt)
     }
 
-    /// The folders on the way to a mark where another disk starts and that no entry
-    /// of `mapped` or `open` names. `dev_of` gives the device of the folder at a
-    /// place, and `None` where there is no folder.
+    /// The folders that are a mark, or on the way to one, and where another disk
+    /// starts. `starts` says it of the folder at a place, and `None` where there is
+    /// no folder.
     ///
-    /// Such a folder takes no mark from above, so only the way down goes there. If it
-    /// stayed closed, `mapped: [a, a/disk/sub]` would take off what `[a/disk/sub]`
-    /// maps: marking more must not remove rows.
-    pub(crate) fn disks_on_the_way(
-        &self,
-        root_dev: u64,
-        dev_of: &dyn Fn(&str) -> Option<u64>,
-    ) -> Vec<String> {
-        let mut found = Vec::new();
-        for mark in self.marks_below("") {
-            let mut above = root_dev;
-            for (end, _) in mark.match_indices('/') {
-                let way = &mark[..end];
-                let Some(dev) = dev_of(way) else {
-                    break;
-                };
-                let named = self.names_as_mapped(way) || self.open.iter().any(|e| e == way);
-                if dev != above && !named {
-                    found.push(way.to_owned());
-                }
-                above = dev;
-            }
-        }
-        found.sort();
-        found.dedup();
-        found
+    /// Such a folder takes no mark from above. With a mark of its own it is mapped,
+    /// and above a mark only the way down goes there. If it stayed closed,
+    /// `mapped: [a, a/disk/sub]` would take off what `[a/disk/sub]` maps: marking
+    /// more must not remove rows. A folder on another disk with neither is found by
+    /// the walk, which leaves no trace of it.
+    pub(crate) fn separate_disks(&self, starts: &dyn Fn(&str) -> Option<bool>) -> Vec<String> {
+        disks_among(self.marks_below(""), starts)
     }
 
     /// The settings with what the check of the folders found, which
@@ -606,12 +587,6 @@ impl Settings {
         };
         let closed = identities("closed", &self.closed)?;
         let private = identities("private", &self.private)?;
-        let dev_of = |rel: &str| {
-            let meta = root.join(rel).symlink_metadata().ok();
-            meta.filter(Metadata::is_dir).map(|meta| meta.dev())
-        };
-        let root_dev = root.symlink_metadata();
-        let root_dev = root_dev.context("the folder to map cannot be read")?.dev();
         let (mut keys, mut claude) = (Vec::new(), Vec::new());
         if self.mapped.is_some() {
             for (identity, folder) in key_identities(root)? {
@@ -629,7 +604,7 @@ impl Settings {
             not_mapped: Vec::new(),
             keys,
             claude,
-            apart: self.disks_on_the_way(root_dev, &dev_of),
+            apart: self.separate_disks(&|rel| starts_a_disk(root, rel)),
             born,
         })
     }
@@ -675,6 +650,66 @@ impl Marked {
         let mut born = self.born.iter().filter(|(identity, _)| *identity == of);
         list.contains(&of) && !born.any(|(_, born)| another(born))
     }
+}
+
+/// Whether the folder at `path`, which a folder on the device `above` holds, starts
+/// another disk.
+pub(crate) fn starts_disk(path: &Path, dev: u64, above: u64) -> bool {
+    // A test has one file system, and makes up where a second one starts.
+    #[cfg(test)]
+    if MADE_UP_DISKS
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|disk| disk == path)
+    {
+        return true;
+    }
+    let _ = path;
+    dev != above
+}
+
+#[cfg(test)]
+static MADE_UP_DISKS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Says that another disk starts at this folder.
+#[cfg(test)]
+pub(crate) fn made_up_disk(path: &Path) {
+    let real = path.canonicalize().unwrap();
+    MADE_UP_DISKS.lock().unwrap().push(real);
+}
+
+/// [`starts_disk`] for the folder at `rel` below `root`, and `None` where there is
+/// no folder that this user can look at.
+pub(crate) fn starts_a_disk(root: &Path, rel: &str) -> Option<bool> {
+    let ((dev, _), _) = folder_if_there(root, rel).ok().flatten()?;
+    let above = match rel.rsplit_once('/') {
+        Some((above, _)) => folder_if_there(root, above).ok().flatten()?.0.0,
+        None => root.metadata().ok()?.dev(),
+    };
+    Some(starts_disk(&root.join(rel), dev, above))
+}
+
+/// Of `places` and the folders above them, those where another disk starts. The one
+/// function that says which folders are separate.
+pub(crate) fn disks_among<'a>(
+    places: impl Iterator<Item = &'a str>,
+    starts: &dyn Fn(&str) -> Option<bool>,
+) -> Vec<String> {
+    let mut found = Vec::new();
+    for place in places {
+        let ends = place.match_indices('/').map(|(end, _)| end);
+        for end in ends.chain([place.len()]) {
+            match starts(&place[..end]) {
+                Some(true) => found.push(place[..end].to_owned()),
+                Some(false) => {}
+                None => break,
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
 }
 
 pub(crate) type Identity = (u64, u64);
@@ -1573,14 +1608,16 @@ mod tests {
             std::fs::create_dir_all(dir.path().join(folder)).unwrap();
         }
         // `a/disk` and what it holds are on another disk than the rest.
-        let dev_of = |rel: &str| Some(1 + u64::from(rel.starts_with("a/disk")));
+        let starts = |rel: &str| Some(rel == "a/disk");
         let found = |mapped: &[&str], not_mapped: &[&str]| {
-            marks(mapped, not_mapped).disks_on_the_way(1, &dev_of)
+            marks(mapped, not_mapped).separate_disks(&starts)
         };
         assert_eq!(found(&["a", "a/disk/sub/deep"], &[]), ["a/disk"]);
         assert_eq!(found(&["a/disk/sub"], &[]), ["a/disk"]);
-        // Named, it is mapped with all that is in it.
-        for mapped in [&["a", "a/disk"][..], &["a"], &["a/other", "b"]] {
+        // A mark on the disk itself counts as one above it does.
+        assert_eq!(found(&["a", "a/disk"], &[]), ["a/disk"]);
+        // Without a mark on it or below it, it is not asked about.
+        for mapped in [&["a"][..], &["a/other", "b"]] {
             assert_eq!(found(mapped, &[]), Vec::<String>::new(), "{mapped:?}");
         }
         // A mark that counts for nothing opens no way.

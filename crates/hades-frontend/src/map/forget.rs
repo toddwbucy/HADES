@@ -42,6 +42,8 @@ pub struct Reading {
     pub file: String,
     /// The row that was read from the file, when there is one.
     pub reading: Option<String>,
+    /// Empty for a file whose row left the map while its reading stayed.
+    #[serde(deserialize_with = "or_empty")]
     pub name: String,
     /// Its place below the mapped folder, or its last one. Only this computer adds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -51,6 +53,10 @@ pub struct Reading {
     /// How many links end at it, by collection.
     pub links: BTreeMap<String, u64>,
     pub done: bool,
+}
+
+fn or_empty<'de, D: serde::Deserializer<'de>>(value: D) -> Result<String, D::Error> {
+    Ok(Option::deserialize(value)?.unwrap_or_default())
 }
 
 /// Lists what would go, or removes it, over every page.
