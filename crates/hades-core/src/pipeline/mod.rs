@@ -11,5 +11,6 @@ mod profiled_storage;
 mod profiled_vectors;
 
 pub use orchestrator::{
-    DocumentResult, FIGURE_BATCH_GROUP, Pipeline, PipelineConfig, PipelineError, PipelineSummary,
+    Beside, DocumentResult, FIGURE_BATCH_GROUP, Pipeline, PipelineConfig, PipelineError,
+    PipelineSummary,
 };

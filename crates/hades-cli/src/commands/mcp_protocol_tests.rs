@@ -428,10 +428,10 @@ async fn every_agent_facing_text_reads_as_a_catalog_not_directions() {
         }
         descriptions(&value["result"]["tools"], &mut texts);
     }
-    // 243 today. Of the workspace and the home map tools, the one with the fewest
+    // 281 today. Of the workspace and the home map tools, the one with the fewest
     // texts has three, so this fails when the texts of any of them are not
     // collected (g8).
-    assert!(texts.len() > 240, "found only {} texts", texts.len());
+    assert!(texts.len() > 278, "found only {} texts", texts.len());
     let offending: Vec<String> = texts
         .iter()
         .filter_map(|text| {
@@ -574,6 +574,33 @@ async fn the_new_refusals_read_as_a_catalog() {
         "the backend holds no copy, because no choice covers its file",
         "the file changed since it was read, and the next home_ingest reads it again",
         "this endpoint cannot open the copies of this database's home map",
+        // The conversation tools, from `conversations/` and `service.rs` (g16).
+        hades_core::conversations::model::PUT_SHAPE,
+        "the key of a conversation is 32 lowercase hexadecimal characters",
+        "the name of a part is t or h and 4 to 6 digits, as t0001",
+        "parts names 1 to 1000 parts, and this call names 1001",
+        "a hash is 64 lowercase hexadecimal characters",
+        "a name here is 1 to 1024 bytes long",
+        "a project is a name and no path",
+        "a part ends before it starts",
+        "a part has a text",
+        "a part has at most 1000 links",
+        "a part links to the same thing once",
+        "a part is at most 524288 bytes of JSON, and this one has 600000",
+        "it is not the hash of the body as JSON with sorted keys",
+        "the part was not embedded: the embedder cannot be reached",
+        "conversations are held only for a client with its own database account, and this \
+         connection has none",
+        // The `filter` of `db_query`, from `db/search_filter.rs` (g16).
+        "a filter holds 1 to 8 conditions, and this one holds 9",
+        "the condition on 'project' names 1 to 50 values, and this one names 51",
+        "'from' and 'to' of 'started_at' are of two kinds",
+        "'tags' holds a list, and a list has no 'from' and 'to'",
+        "a value of 'project' is longer than 1024 bytes",
+        "model-bound search takes no filter",
+        "collection 'documents' declares no field 'color'; declared fields: kind, project",
+        "a condition is a value, a list of values, {\"not\": value} or {\"from\": value, \
+         \"to\": value}",
         // The proposal operations, from `workspace/proposals.rs` and `decide.rs` (g8).
         "workspace '0123456789abcdef' holds 500 pending proposals and one workspace holds \
          at most 500",
@@ -767,6 +794,65 @@ async fn home_choose_refuses_a_field_it_does_not_know() {
 }
 
 #[tokio::test]
+async fn the_conversation_tools_reach_the_dispatcher_with_the_fixtures() {
+    for (tool, command, text) in [
+        (
+            "conversation_put",
+            "conversation.put",
+            include_str!("../../../hades-core/testdata/conversations/put_call.json"),
+        ),
+        (
+            "conversation_forget",
+            "conversation.forget",
+            include_str!("../../../hades-core/testdata/conversations/forget_call.json"),
+        ),
+    ] {
+        let call = home_fixture(text);
+        let expected = json!({"command": command, "params": call});
+        assert_eq!(dispatched_frame(tool, call.clone()).await, expected);
+
+        // The database goes to the pool lookup, and never into the frame.
+        let fake = ok_fake();
+        let mut named = call.clone();
+        named["db"] = json!("laptop_kb");
+        call_tool(&router(fake.clone()), 45, tool, named).await;
+        let (db, _, frame) = &fake.calls()[0];
+        assert_eq!(db.named.as_deref(), Some("laptop_kb"));
+        assert_eq!(frame, &expected);
+
+        // A field that is not known: `dryrun`, or a path.
+        let mut wrong = call;
+        wrong["dryrun"] = json!(true);
+        let fake = ok_fake();
+        call_tool(&router(fake.clone()), 46, tool, wrong).await;
+        assert!(fake.calls().is_empty(), "{tool}");
+    }
+
+    // The question whether a part is held, and a whole conversation.
+    let key = "5d41402abc4b2a76b9719d911017c592";
+    let question = json!({"conversation": key, "part": "t0001", "sha256": "0".repeat(64)});
+    let frame = dispatched_frame("conversation_put", question.clone()).await;
+    assert_eq!(frame["params"], question);
+    let whole = json!({"conversation": key});
+    let frame = dispatched_frame("conversation_forget", whole).await;
+    assert_eq!(
+        frame["params"],
+        json!({"conversation": key, "dry_run": false})
+    );
+}
+
+#[tokio::test]
+async fn a_filter_reaches_the_dispatcher_as_it_was_sent() {
+    let filter = json!({"project": ["HADES", "demo"], "kind": {"not": "conversation"},
+        "started_at": {"from": "2026-12-01"}, "size": 3});
+    let call = json!({"text": "x", "filter": filter});
+    let frame = dispatched_frame("db_query", call).await;
+    assert_eq!(frame["params"]["filter"], filter);
+    let frame = dispatched_frame("db_query", json!({"text": "x"})).await;
+    assert!(frame["params"].get("filter").is_none());
+}
+
+#[tokio::test]
 async fn home_put_reaches_the_dispatcher_with_the_fixture() {
     let call = home_fixture(include_str!(
         "../../../hades-core/testdata/home/put_call.json"
@@ -793,12 +879,20 @@ async fn home_put_reaches_the_dispatcher_with_the_fixture() {
     assert_eq!(frame, &expected);
 }
 
+/// A call that is refused with a fixed text, which holds nothing of what was sent.
+async fn malformed(router: &axum::Router, tool: &str, arguments: Value, shape: &str) {
+    let value = call_tool(router, 46, tool, arguments).await;
+    assert_eq!(value["result"]["isError"], json!(true), "{value}");
+    let message = value["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(message.ends_with(shape), "{message}");
+    assert!(!value.to_string().contains("c2Vjc"), "{value}");
+}
+
 /// The library parses the arguments before the service sees them, and its error
 /// repeats a value of the wrong type (g13 step 2). In a `home_put` that can be a
 /// part of a file, so neither the answer nor the log may hold it.
 #[tokio::test]
 async fn a_malformed_home_put_never_comes_back_or_gets_logged() {
-    use hades_core::home::model::PUT_SHAPE;
     const PART: &str = "c2VjcmV0IGZpbGUgdGV4dA==";
 
     let lines = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -835,12 +929,39 @@ async fn a_malformed_home_put_never_comes_back_or_gets_logged() {
         with("path", json!(PART)),
         lacking,
     ] {
-        let value = call_tool(&router, 46, "home_put", arguments).await;
-        assert_eq!(value["result"]["isError"], json!(true), "{value}");
-        let message = value["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(message.ends_with(PUT_SHAPE), "{message}");
-        assert!(!value.to_string().contains("c2Vjc"), "{value}");
+        malformed(
+            &router,
+            "home_put",
+            arguments,
+            hades_core::home::model::PUT_SHAPE,
+        )
+        .await;
     }
+
+    // The text of a conversation is as private as a file (g16).
+    let good = home_fixture(include_str!(
+        "../../../hades-core/testdata/conversations/put_call.json"
+    ));
+    for at in [
+        "/body",
+        "/body/text",
+        "/body/title",
+        "/body/files",
+        "/body/files/0/count",
+        "/body/pulls/0/number",
+        "/sha256",
+    ] {
+        for wrong in [json!([PART]), json!({PART: PART})] {
+            let mut call = good.clone();
+            *call.pointer_mut(at).unwrap() = wrong;
+            let shape = hades_core::conversations::model::PUT_SHAPE;
+            malformed(&router, "conversation_put", call, shape).await;
+        }
+    }
+    let mut unlisted = good.clone();
+    unlisted["body"][PART] = json!(PART);
+    let shape = hades_core::conversations::model::PUT_SHAPE;
+    malformed(&router, "conversation_put", unlisted, shape).await;
 
     // The library repeats arguments that are no object at all, and logs them.
     for arguments in [json!(PART), json!([PART])] {
@@ -1006,7 +1127,7 @@ async fn modern_tools_list_has_no_session_header() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_json_content_type(&headers);
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 48);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 50);
 }
 
 #[tokio::test]
@@ -1021,7 +1142,7 @@ async fn legacy_tools_list_without_session_succeeds() {
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 48);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 50);
 }
 
 /// The chat's one tool left with the chat (g9 step 2): it is not listed, and a

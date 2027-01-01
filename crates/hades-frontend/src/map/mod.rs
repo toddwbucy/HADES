@@ -14,13 +14,13 @@ mod ingest;
 #[cfg(test)]
 mod model;
 mod open;
-mod report;
+pub(crate) mod report;
 mod rules;
 mod run;
-mod settings;
+pub(crate) mod settings;
 mod upload;
 mod walk;
-mod wire;
+pub(crate) mod wire;
 
 use std::cell::Cell;
 use std::ffi::OsStr;
@@ -35,6 +35,7 @@ use serde_json::json;
 use crate::EndpointArgs;
 use crate::mcp_client::{McpClient, check_folder, effective_user, load_identity};
 use report::Source;
+pub(crate) use run::read_whole_map;
 use settings::{Settings, load_settings};
 
 /// The options of `hades-viewer map`. None of them takes a token or a key.
@@ -365,7 +366,7 @@ async fn uploaded<B: run::MapBackend>(
 /// A file that is gone now can be one that is being replaced, and "no file" would
 /// send with nothing private. So that stops the run, where before the first read
 /// it is a first run.
-fn settings_now(
+pub(crate) fn settings_now(
     flag: Option<&Path>,
     home: Option<&OsStr>,
     read: &Cell<bool>,
@@ -384,7 +385,7 @@ fn settings_now(
 /// The path from `/` that a person's path stands for, with its links followed as
 /// far as it exists. A message shows it, and only a whole path can be seen to lie
 /// in a private folder ([`report::without_private`]).
-fn absolute(path: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn absolute(path: &Path) -> anyhow::Result<PathBuf> {
     let path = std::path::absolute(path).context("the current folder cannot be read")?;
     for above in path.ancestors() {
         if let (Ok(real), Ok(rest)) = (above.canonicalize(), path.strip_prefix(above)) {
@@ -402,7 +403,10 @@ fn absolute(path: &Path) -> anyhow::Result<PathBuf> {
 ///
 /// Only the default place may be empty. Whatever is there is read or stops the
 /// run, a link that leads nowhere among it.
-fn find_settings(flag: Option<&Path>, home: Option<&OsStr>) -> anyhow::Result<(Source, Settings)> {
+pub(crate) fn find_settings(
+    flag: Option<&Path>,
+    home: Option<&OsStr>,
+) -> anyhow::Result<(Source, Settings)> {
     if let Some(path) = flag {
         // Before its links are resolved.
         check_way(path)?;
@@ -424,6 +428,15 @@ fn find_settings(flag: Option<&Path>, home: Option<&OsStr>) -> anyhow::Result<(S
             Ok((Source::Read(path), settings))
         }
     }
+}
+
+/// Makes sure that each private and closed entry names a folder that is there. One that
+/// names none hides nothing (g16).
+pub(crate) fn check_marked(settings: &Settings, root: &Path) -> anyhow::Result<()> {
+    let real = root
+        .canonicalize()
+        .context("the home folder cannot be read")?;
+    settings.check_folders(&real).map(|_| ())
 }
 
 /// Refuses the way to the settings file when others can write the folder that the
@@ -553,7 +566,7 @@ pub fn home_root(flag: Option<&Path>, home_env: Option<&OsStr>) -> anyhow::Resul
 }
 
 /// [`home_root`], also when there is no such folder.
-fn named_root(flag: Option<&Path>, home_env: Option<&OsStr>) -> anyhow::Result<PathBuf> {
+pub(crate) fn named_root(flag: Option<&Path>, home_env: Option<&OsStr>) -> anyhow::Result<PathBuf> {
     flag.map(Path::as_os_str)
         .or(home_env.filter(|home| !home.is_empty()))
         .map(PathBuf::from)
@@ -562,7 +575,7 @@ fn named_root(flag: Option<&Path>, home_env: Option<&OsStr>) -> anyhow::Result<P
 
 /// What the tests of this module's files share.
 #[cfg(test)]
-mod testing {
+pub(crate) mod testing {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

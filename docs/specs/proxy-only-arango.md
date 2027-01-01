@@ -61,6 +61,7 @@ outside test directories, and reading each path.
 | PUT | `/_api/collection/{name}/truncate`, `/properties` | `db/crud.rs:526`, `dispatch.rs:7008` | refuse | pass |
 | POST, DELETE | `/_api/index?collection=...`, `/_api/index/{id}` | `db/index.rs:147`, `:223` | refuse | pass |
 | POST | `/_api/gharial` | `dispatch.rs:3259` | refuse | **refuse** |
+| POST | `/_api/gharial/{graph}/edge` | `schema_apply.rs`, `extend_graph` | refuse | **refuse** |
 | DELETE | `/_api/gharial/{graph}?dropCollections=...` | `dispatch.rs:3537` | refuse | **refuse** |
 | POST | `/_api/transaction/begin` | `db/transaction.rs:77` | refuse | **refuse** |
 | PUT | `/_api/transaction/{id}` (commit) | `db/transaction.rs:103` | refuse | **refuse** |
@@ -224,13 +225,15 @@ read on both proxies. That is unchanged.
 
 ### 1.3 Named graphs: creation and deletion
 
-The graph API has many write routes. HADES uses two of them.
+The graph API has many write routes. HADES uses two of them that are allowed,
+and calls one that is refused.
 
 | Route | What it does | HADES uses it | Decision |
 |---|---|---|---|
 | `POST /_api/gharial` | create a graph | yes | allow |
 | `DELETE /_api/gharial/{graph}` | delete a graph, and with `dropCollections=true` its collections | yes, `db.graph.drop` | allow if open question 1 says yes |
-| `POST /_api/gharial/{graph}/edge`, `/vertex` | add an edge definition or a vertex collection | no | refuse |
+| `POST /_api/gharial/{graph}/edge` | add an edge definition | yes, `schema apply --force` on a graph that lacks one; the apply passes and names it as missing | refuse |
+| `POST /_api/gharial/{graph}/vertex` | add a vertex collection | no | refuse |
 | `PUT /_api/gharial/{graph}/edge/{definition}` | replace an edge definition | no | refuse |
 | `DELETE /_api/gharial/{graph}/edge/...`, `/vertex/...` | remove a definition or a collection | no | refuse |
 | `POST`, `PATCH`, `PUT`, `DELETE` on `/_api/gharial/{graph}/vertex/{c}/...` and `/edge/{c}/...` | document writes through the graph API | no | refuse |

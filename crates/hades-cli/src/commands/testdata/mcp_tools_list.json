@@ -1,5 +1,232 @@
 [
   {
+    "description": "Remove a conversation from the database, or some of its parts: the text, the passages, the vectors and the links that were stored with them. `dry_run: true` changes nothing. The reply names the parts, and counts in `links`, by collection, the authored links that end at them. Those links are never removed, and point at nothing once their part is gone. The removal is final: the text comes back only when the front end sends it again. Requires provisioning, and writes only into the client's own database.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "conversation": {
+          "description": "Key of the conversation, 32 lowercase hex characters",
+          "type": "string"
+        },
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dry_run": {
+          "description": "True counts what would go and removes nothing. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "parts": {
+          "description": "Names of 1 to 1000 parts. Omitted: the whole conversation.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "conversation"
+      ],
+      "type": "object"
+    },
+    "name": "conversation_forget"
+  },
+  {
+    "description": "Store one part of a conversation that a person had with an agent. The front end sends it, after it took secrets and private paths out on the person's own machine. Without `body`, the reply says whether a part with this hash is held. With it, the part replaces the one of the same name, and its passages are embedded for `db_query`. A part holds at most 512 KiB of JSON. Its links run to files of the home map by row key and to pull requests, and a file that is not in the map gets no link and is counted in `not_on_map`. Requires provisioning, and writes only into the client's own database.",
+    "inputSchema": {
+      "$defs": {
+        "FileLink": {
+          "additionalProperties": false,
+          "description": "A link from a part to a file of the map.",
+          "properties": {
+            "count": {
+              "description": "How often",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "how": {
+              "$ref": "#/$defs/How",
+              "description": "`changed` or `read`"
+            },
+            "key": {
+              "description": "Row key of the file in the home map",
+              "type": "string"
+            },
+            "last_at": {
+              "description": "When last",
+              "type": "string"
+            }
+          },
+          "required": [
+            "key",
+            "how",
+            "count",
+            "last_at"
+          ],
+          "type": "object"
+        },
+        "How": {
+          "description": "What a part did with a file.",
+          "enum": [
+            "changed",
+            "read"
+          ],
+          "type": "string"
+        },
+        "PartBody": {
+          "additionalProperties": false,
+          "description": "One part of a conversation. It holds no path.",
+          "properties": {
+            "branch": {
+              "description": "The git branch at the start of the part",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ended_at": {
+              "description": "Time of the last message, in the same shape",
+              "type": "string"
+            },
+            "files": {
+              "description": "Files of the home map that the part changed or read",
+              "items": {
+                "$ref": "#/$defs/FileLink"
+              },
+              "type": "array"
+            },
+            "project": {
+              "description": "The name of the folder that the session was started in, never a path",
+              "type": "string"
+            },
+            "pulls": {
+              "description": "Pull requests that the part names",
+              "items": {
+                "$ref": "#/$defs/PullLink"
+              },
+              "type": "array"
+            },
+            "speaker": {
+              "$ref": "#/$defs/Speaker",
+              "description": "`talk` for the person and the agent, `helper` for one report of a helper agent"
+            },
+            "started_at": {
+              "description": "Time of the first message, as `2026-12-24T10:11:12.123456789Z`",
+              "type": "string"
+            },
+            "text": {
+              "description": "The text of the part",
+              "type": "string"
+            },
+            "title": {
+              "description": "The title that the conversation had at this part",
+              "type": "string"
+            }
+          },
+          "required": [
+            "title",
+            "project",
+            "started_at",
+            "ended_at",
+            "speaker",
+            "text",
+            "files",
+            "pulls"
+          ],
+          "type": "object"
+        },
+        "PullLink": {
+          "additionalProperties": false,
+          "description": "A link from a part to a pull request.",
+          "properties": {
+            "number": {
+              "description": "The number of the pull request",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repository": {
+              "description": "The repository, as `owner/name`",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repository",
+            "number"
+          ],
+          "type": "object"
+        },
+        "Speaker": {
+          "description": "Who speaks in a part.",
+          "oneOf": [
+            {
+              "const": "talk",
+              "description": "The person and the agent they talk with.",
+              "type": "string"
+            },
+            {
+              "const": "helper",
+              "description": "One report of a helper agent.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PartBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The part. Omitted: the call asks whether a part with this hash is held."
+        },
+        "conversation": {
+          "description": "Key of the conversation, 32 lowercase hex characters",
+          "type": "string"
+        },
+        "db": {
+          "description": "Database to run against (default: the database the operator set for this credential, else the endpoint's configured database)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "part": {
+          "description": "Name of the part: `t0001` and on for the talk, `h0001` and on for reports of helper agents",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "SHA-256 of `body` as JSON with sorted keys and no spaces",
+          "type": "string"
+        }
+      },
+      "required": [
+        "conversation",
+        "part",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "name": "conversation_put"
+  },
+  {
     "description": "Create a new database. Only available when this endpoint was started with provisioning enabled, and only for names matching a permitted prefix. Refused for a client with its own database account, which creates no database. A new database has no schema, and db_schema_init seeds one. That seed is empty: it writes schema metadata with no relations, which is enough to ingest and search but not to train, so a graph meant for graph-embed needs a schema file (config/schemas/codebase.yaml) applied from the CLI first; there is no MCP operation for that yet.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -217,8 +444,79 @@
     "name": "db_lookup"
   },
   {
-    "description": "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection. Vectors are ranked through a vector index where the database has one, and by exact scan otherwise. A hit read from a file of the home map carries `home_file`, the row key of that file, and `source_rel`, its place in the home folder now.",
+    "description": "Semantic search over a HADES knowledge graph. Embeds the query text and returns the closest chunks/nodes, optionally blended with keyword term-coverage (not BM25) or structural graph similarity. `collection` names a profile (default, codebase), not an arbitrary collection. Vectors are ranked through a vector index where the database has one, and by exact scan otherwise. A hit read from a file of the home map carries `home_file`, the row key of that file, and `source_rel`, its place in the home folder now. A hit with `kind: conversation` is a record of what was said on its date.",
     "inputSchema": {
+      "$defs": {
+        "FilterValue": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Scalar"
+            },
+            {
+              "description": "One of these values.",
+              "items": {
+                "$ref": "#/$defs/Scalar"
+              },
+              "type": "array"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Anything else, a row without the field among it.",
+              "properties": {
+                "not": {
+                  "$ref": "#/$defs/Scalar"
+                }
+              },
+              "required": [
+                "not"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "`from` is included and `to` is not.",
+              "properties": {
+                "from": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Scalar"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "to": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Scalar"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            }
+          ],
+          "description": "What one field must be."
+        },
+        "Scalar": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "format": "double",
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "collection": {
@@ -241,6 +539,16 @@
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "filter": {
+          "additionalProperties": {
+            "$ref": "#/$defs/FilterValue"
+          },
+          "description": "Conditions on declared fields of the collection, such as `{\"project\": \"HADES\"}`. A field is declared by an index in the database's schema, and a refusal names the declared ones.",
+          "type": [
+            "object",
             "null"
           ]
         },

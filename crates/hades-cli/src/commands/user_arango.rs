@@ -307,7 +307,9 @@ impl UserBackend for RootArango {
                 seed: "empty".into(),
                 force: false,
             });
-            dispatch(&pool, &self.config, seed)
+            // On the heap: every caller up to the command holds this value otherwise, and
+            // the tests of a debug build then run out of stack.
+            Box::pin(dispatch(&pool, &self.config, seed))
                 .await
                 .with_context(failed)?;
         }

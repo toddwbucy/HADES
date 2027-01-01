@@ -60,6 +60,17 @@ pub enum DbCmd {
         #[arg(long)]
         exact: bool,
 
+        /// Only documents whose field has this value, as `project=HADES`. The value is a
+        /// text. Can be given for several fields, and then all must hold. A field is
+        /// declared by an index in the database's schema (`lookup_fields`).
+        #[arg(long, value_name = "FIELD=VALUE")]
+        filter: Vec<String>,
+
+        /// The conditions as a JSON object, for the other forms: a list of values,
+        /// `{"not": value}`, or `{"from": value, "to": value}` where `to` is excluded.
+        #[arg(long, value_name = "JSON", conflicts_with = "filter")]
+        filter_json: Option<String>,
+
         /// Verbose output.
         #[arg(short = 'V', long)]
         verbose: bool,

@@ -13,7 +13,7 @@ use hades_core::chunking::prechunk::prechunk;
 use hades_core::chunking::{ChunkingStrategy, SlidingWindowChunking, TextChunk, TokenChunking};
 use hades_core::code::AstChunking;
 use hades_core::config::HadesConfig;
-use hades_core::db::{ArangoPool, crud};
+use hades_core::db::{ArangoPool, crud, index};
 use hades_core::dispatch::{DispatchError, HandlerError, dispatch};
 use hades_core::schema_apply::{self, ApplyOptions};
 use hades_core::service::handler_error_code;
@@ -275,6 +275,13 @@ async fn insert(pool: &ArangoPool, collection: &str, row: Value) {
 /// no `--metadata` is like it, and a parser that requires a title must fail on
 /// these files.
 async fn seed(pool: &ArangoPool) {
+    // The shipped file declares no field of either profile, and `orient` lists the
+    // declared ones: one for each, so that the lists have a shape.
+    for (collection, field) in [("documents", "source_rel"), ("codebase_files", "language")] {
+        index::ensure_lookup_index(pool, collection, field)
+            .await
+            .expect("declare a lookup field");
+    }
     insert(
         pool,
         "documents",

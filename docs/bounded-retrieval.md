@@ -16,6 +16,7 @@ The first row that applies decides:
 | What the search finds | Path | `ranking_reason` |
 |---|---|---|
 | The database has a stored embedding profile (a managed database) | scan | `managed_database` |
+| The request has a `filter`. Only the matching vectors are read and counted | scan | `filter` |
 | The request says `ranking: "exact"` (`hades db query --exact`) | scan | `requested` |
 | No vector index on the field `embedding` | scan | `no_index` |
 | A vector index on that field that HADES did not name, or whose metric is not cosine, whose dimension is not the query's, or whose listing has no list count. One such index is enough, also beside a good one | scan | `index_mismatch` |
@@ -24,8 +25,9 @@ The first row that applies decides:
 | The index returns fewer rows than the limit, or than the rows it was trained on when that is less | scan | `index_short` |
 | None of the above | index | `index_ready` |
 
-On an unmanaged database the index list is read on every search that did not ask for
-`exact`. A managed database is searched without a look at it. An index of another kind
+A managed database refuses a `filter`, so that row is about unmanaged ones. There the
+index list is read on every search that did not ask for
+`exact` and has no filter. A managed database is searched without a look at it. An index of another kind
 on the collection, such as an `inverted` one, does not matter. The figure vectors have their own collection and their own index, so a search ranks
 them separately and reports `figures_ranking` and `figures_ranking_reason`.
 

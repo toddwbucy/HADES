@@ -1,0 +1,28 @@
+{
+  "conversation": "5d41402abc4b2a76b9719d911017c592",
+  "part": "t0001",
+  "sha256": "77a8672fb434db2c4ed90ba9515a4a929820d37667a9a6866d0543db2bab4d27",
+  "body": {
+    "title": "Why the reader keeps a map",
+    "project": "demo",
+    "branch": "feat/reader",
+    "started_at": "2026-12-24T10:11:12.123000000Z",
+    "ended_at": "2026-12-24T10:15:00.000000000Z",
+    "speaker": "talk",
+    "text": "Person, 2026-12-24 10:11:\nWhy do we keep a map?\n\nClaude, 2026-12-24 10:15:\nSo that a renamed file keeps its links.",
+    "files": [
+      {
+        "key": "3f8a1c5e9b2d4760a1c3e5f7092b4d68",
+        "how": "changed",
+        "count": 2,
+        "last_at": "2026-12-24T10:14:00.000000000Z"
+      }
+    ],
+    "pulls": [
+      {
+        "repository": "example/demo",
+        "number": 7
+      }
+    ]
+  }
+}
