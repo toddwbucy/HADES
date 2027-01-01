@@ -1642,4 +1642,13 @@ mod tests {
             "{error:#}"
         );
     }
+
+    #[test]
+    fn a_not_mapped_entry_through_a_link_stops_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/real/out")).unwrap();
+        std::os::unix::fs::symlink("real", dir.path().join("a/way")).unwrap();
+        let error = marks(&["a"], &["a/way/out"]).check_folders(dir.path());
+        assert!(format!("{:#}", error.unwrap_err()).contains("entry 1 of not_mapped"));
+    }
 }
