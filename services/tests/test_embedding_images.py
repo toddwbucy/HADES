@@ -30,7 +30,9 @@ def server(monkeypatch):
             self.is_loaded = True
             self.seen = []
             self.modes = []
+            self.text_calls = 0
         def embed_texts(self, texts, **kwargs):
+            self.text_calls += 1
             return np.ones((len(texts), 2048), dtype=np.float32)
         def embed_images(self, images, task='retrieval.passage'):
             images = list(images)  # consumes the lazy decoder, which may raise

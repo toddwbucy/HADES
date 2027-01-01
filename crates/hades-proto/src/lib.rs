@@ -46,4 +46,14 @@ pub mod extraction {
 pub mod training {
     #![allow(clippy::result_large_err)]
     tonic::include_proto!("hades.training");
+
+    /// Written by hand so that no log of the response holds the session token.
+    impl std::fmt::Debug for AcquireSessionResponse {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("AcquireSessionResponse")
+                .field("token", &"<redacted>")
+                .field("lease_seconds", &self.lease_seconds)
+                .finish()
+        }
+    }
 }

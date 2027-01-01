@@ -40,6 +40,9 @@ that this unit exists, runs `hades-extractor` and sets no
 `HADES_EXTRACTOR_FALLBACK`; it does not install or start it, because the build
 takes minutes and the model fetch is 2.1 GB.
 
+The extractor reads any path a request names that its account can read, so
+membership of its socket's group (`hades` for the system unit) is full trust.
+
 ```bash
 cargo build --release --locked -p hades-extractor
 install -d ~/.local/bin
@@ -196,6 +199,86 @@ reports model, space and load state without touching the model.
 `loginctl enable-linger $USER` if the daemon should survive logout. Otherwise
 systemd stops user services when your last session closes, and any remote
 client loses the endpoint.
+
+## Upgrade a host to the offline embedder and the confined trainer
+
+A new checkout changes the embedder's code at its next restart. Installed unit
+files and settings change only by these steps (#331). The commands are for the
+system units, as root, from the repository root. A host without the trainer
+skips its lines.
+
+1. **The model must be on the machine before the embedder restarts.** It no
+   longer downloads anything.
+
+   ```sh
+   grep -E '^(HADES_EMBEDDER_MODEL|HF_HOME)=' /etc/hades/embedder.conf
+   ```
+
+   With `HADES_EMBEDDER_MODEL` set to a folder that holds the model, go on.
+   Without it, the file
+   `<HF_HOME>/hub/models--jinaai--jina-embeddings-v4/refs/main` must exist. If
+   neither holds, do
+   [Fetch the embedding model once](../../docs/installation.md#fetch-the-embedding-model-once).
+
+2. **Settings.** Add these two lines to `/etc/hades/embedder.conf` with an
+   editor. Do not run `make install-embedder` or `make install-trainer` over an
+   edited host: each replaces its file in `/etc/hades`.
+
+   ```ini
+   HF_HUB_OFFLINE=1
+   TRANSFORMERS_OFFLINE=1
+   ```
+
+3. **Packages.** The trainer needs PyTorch 2.6 or later.
+
+   ```sh
+   services/.venv/bin/python -c 'import torch; print(torch.__version__)'
+   ```
+
+   For an older version run `make -C services install`, which needs network
+   access.
+
+4. **Checkpoint folders.** The trainer can no longer write under
+   `/var/cache/hades`. Move a `--checkpoint-dir` or a script that points there.
+
+5. **Units.** Keep the old files for a way back. Drop-ins stay as they are. An
+   edit made in an installed unit file itself, for example a second path in
+   `ReadWritePaths`, has to be made again: compare the saved file with the new one.
+
+   ```sh
+   for unit in hades-embedder hades-trainer; do
+     cp -a /etc/systemd/system/$unit.service /root/$unit.service.before-331
+     sed "s|@SERVICES_DIR@|$PWD/services|g" services/systemd/$unit.service \
+       > /etc/systemd/system/$unit.service
+   done
+   systemctl daemon-reload
+   systemctl try-restart hades-embedder hades-trainer
+   ```
+
+6. **Check.** Both units are `active`. One embedding request loads the model on
+   the card, which is the check that counts. Then run one training or
+   `graph-embed update` as you normally do.
+
+   ```sh
+   systemctl is-active hades-embedder hades-trainer
+   curl -sS http://127.0.0.1:8087/v1/embeddings -H 'content-type: application/json' \
+     -d '{"model":"jinaai/jina-embeddings-v4","input":"check"}' | head -c 200; echo
+   journalctl -u hades-embedder -u hades-trainer --since -10min --no-pager
+   ```
+
+The trainer unit no longer asks for the `weaver-admin` group. systemd still gives
+a service every group of its user, so the running trainer keeps it while `hades`
+is a member (`hades-sysusers.conf`).
+
+For the way back, copy the two saved files over the installed ones, run
+`systemctl daemon-reload` and restart.
+
+**User units.** Add the same two lines to each file in
+`~/.config/hades/embedder-profiles/` and to `~/.config/hades/embedder.env`,
+install the new `hades-embedder@.service` with `@SERVICES_DIR@` replaced (and the
+verified unit, where installed, with all its placeholders), then
+`systemctl --user daemon-reload` and select the profile again with
+`hades-embedder-profile NAME` after stopping the running instance.
 
 ## The MCP endpoint is off by default
 

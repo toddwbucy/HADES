@@ -245,11 +245,11 @@ administration, not as a research destination. The Unix daemon serves that one
 database. For guided reading, run a daemon against the chosen reading database. The optional MCP
 transport has separate allowlist and provisioning rules.
 
-**With MCP on, do not use `_system`.** The MCP endpoint always serves the
-daemon's default database (`HADES_DATABASE`), whatever `HADES_MCP_DBS` lists,
-so `_system` would be offered to every client holding the token. Create an
-empty database for the endpoint before the daemon starts, and set
-`HADES_DATABASE` to it in `/etc/hades/daemon.conf` in place of the `_system` line
+**With MCP on, do not use `_system`.** The MCP endpoint serves the daemon's
+default database (`HADES_DATABASE`) to every client that has no database account of
+its own, whatever `HADES_MCP_DBS` lists. So `_system` would be open to all of them.
+Create an empty
+database for the endpoint before the daemon starts, and set `HADES_DATABASE` to it in `/etc/hades/daemon.conf` in place of the `_system` line
 above. VM 180 uses `mcp_home`, under its provisioning prefix `mcp_`:
 
 ```bash
@@ -351,6 +351,35 @@ the client require (VM 180, 2026-12-17):
 
 Then check the model as the service user before starting the unit, with
 `scripts/install/check_jina_model.py` (see [Python services](../services/README.md)).
+
+### Fetch the embedding model once
+
+The embedder runs Python that ships with the model, so it loads the model from
+this machine only and never downloads while it serves. A first install has to
+put the files there, once and on purpose, with network access. Run this from the
+repository root after the Python packages are installed in `services/.venv`. The
+revision is the one HADES was validated with.
+
+```bash
+sudo install -d -o hades -g hades /var/lib/hades/models
+sudo -u hades env HF_HUB_OFFLINE=0 HF_HOME=/var/lib/hades/models/.hf \
+  "$PWD/services/.venv/bin/python" -c 'from huggingface_hub import snapshot_download
+snapshot_download("jinaai/jina-embeddings-v4",
+                  revision="853c867b65b749f3c3c72a06868140d842e04f06",
+                  local_dir="/var/lib/hades/models/jinaai--jina-embeddings-v4")'
+```
+
+Then set the folder in `/etc/hades/embedder.conf` (a load profile of the user
+unit has the same setting):
+
+```ini
+HADES_EMBEDDER_MODEL=/var/lib/hades/models/jinaai--jina-embeddings-v4
+HF_HUB_OFFLINE=1
+TRANSFORMERS_OFFLINE=1
+```
+
+A model that is not there fails at the first embedding request, and the
+embedder's journal says that it could not load it from this machine.
 
 ## Extraction service (hades-extractor)
 

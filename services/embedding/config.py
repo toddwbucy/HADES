@@ -28,6 +28,9 @@ class EmbeddingConfig:
     use_fp16: bool = True
     batch_size: int = 128
     idle_timeout_seconds: float = 900.0  # 15 min — unload model after idle
+    # Largest request body the HTTP server reads (#331). The HADES client sends
+    # one image a request, so this is far above what it needs.
+    max_body_bytes: int = 64 * 1024 * 1024
 
     @classmethod
     def from_env(cls) -> EmbeddingConfig:
@@ -56,6 +59,16 @@ class EmbeddingConfig:
                 f"HADES_EMBEDDER_PORT must be an integer, got {raw_port!r}"
             ) from None
 
+        raw_body = os.environ.get("HADES_EMBEDDER_MAX_BODY_BYTES", "")
+        try:
+            max_body = int(raw_body) if raw_body else cls.max_body_bytes
+            if max_body <= 0:
+                raise ValueError
+        except ValueError:
+            raise ValueError(
+                f"HADES_EMBEDDER_MAX_BODY_BYTES must be a positive integer, got {raw_body!r}"
+            ) from None
+
         return cls(
             host=os.environ.get("HADES_EMBEDDER_HOST", cls.host),
             port=port,
@@ -70,4 +83,5 @@ class EmbeddingConfig:
             in ("1", "true", "yes"),
             batch_size=batch_size,
             idle_timeout_seconds=idle_timeout,
+            max_body_bytes=max_body,
         )

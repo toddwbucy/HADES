@@ -147,7 +147,6 @@ rustix = { version = "1", features = ["fs"] }
 
 # Tensor serialization
 safetensors = "0.7"
-memmap2 = "0.9"
 
 # Random number generation
 rand = "0.9"
@@ -157,7 +156,8 @@ rand = "0.9"
 # default-features off keeps its HTTP-capable features out of the tree.
 docling = { version = "=2.100.1", default-features = false, features = ["pdf"] }
 lopdf = "0.45"
-tar = "0.4"
+# Exact: the extractor's archive scan mirrors how this version reads headers.
+tar = "=0.4.47"
 # OOXML fixtures for hades-extractor's format tests. The version docling
 # already locks; stored entries only, so no compression feature of its own.
 zip = { version = "9", default-features = false }

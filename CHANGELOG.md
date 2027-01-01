@@ -17,6 +17,36 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ## [Unreleased]
 
+### Fixed
+
+- The extractor counts the pages of a PDF whatever its name says, so
+  `HADES_EXTRACTOR_MAX_PAGES` holds for one named like another format. The extractor
+  now refuses an input over 512 MiB (`MAX_INPUT_BYTES`), takes 32 calls at once on a
+  connection, and gives up on scanned detection for a page with over 16 MiB of content
+  or 1,024 nested graphics states (that PDF converts with OCR `auto`).
+
+### Security
+
+- Daemon and CLI hardening (g18, issues 329 and 332). The local socket and the MCP
+  endpoint each have their own cap of 64 connections. The daemon takes all access
+  for "other" users off its socket, and owner and group keep theirs. The endpoint
+  keeps no pool for a database name that only matches a provisioning prefix.
+  `tools install` checks `--version`, bounds the download and the unpacked size,
+  and gives up on a request after ten minutes. A batch checkpoint is not written
+  through a link left at its temporary name. The `db aql` guard reads names in
+  forward ticks. `db graph materialize` refuses a schema name that cannot be
+  quoted. The smell scan reads each folder once, so links in a circle end.
+- The embedder, the trainer and the adapter are tighter (#331, #334). The legacy
+  embedder loads the model from this machine only, so a first install fetches it
+  once by hand ([installation](docs/installation.md#fetch-the-embedding-model-once)),
+  and it refuses a request body over 64 MiB with `PE_REQUEST_TOO_LARGE`. The
+  trainer unit has its own cache folder and can no longer write under
+  `/var/cache/hades`. The services need PyTorch 2.6 or later, and `make install`
+  applies the model constraints. The units write no core dumps. The WeaverTools
+  adapter ignores proxy settings. Graph files are written through a private temp
+  file. An installed host changes by the steps in
+  [deploy/systemd](deploy/systemd/README.md#upgrade-a-host-to-the-offline-embedder-and-the-confined-trainer).
+
 ### Added
 
 - `hades-viewer conversations` (g16): the talk of the user's Claude Code sessions goes into
@@ -516,6 +546,16 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   and the fallback fonts' Fedora package names.
 
 ### Security
+
+- **Ingest runs nothing that a source tree names.** Only listed
+  `compile_commands.json` flags reach libclang, so a project that depends on
+  another flag may show more diagnostics or fewer symbols. Reading a tree's Git
+  state ignores the programs its own Git config names. A filter that only the
+  repository's config defines is off, so files that need it can read as dirty.
+  A repository that sets `filter.<name>.process` where your filter of that name
+  has only `clean` is refused.
+  This needs Git 2.31 or later, and an older Git is refused. A source file can
+  still make libclang leave empty `.pcm` files in the temporary folder.
 
 - `scripts/verify_workspace_backup.py` gives the HADES CLI a random password on each
   run in place of a fixed one. The private server it starts checks no password, so

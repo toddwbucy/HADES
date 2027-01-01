@@ -87,8 +87,9 @@ retains its cursor reservation until the independent owner finishes cleanup.
 The existing service timeout envelope remains `INTERNAL` with `request timed out`.
 Standalone CLI processes have separate admission accounting.
 
-The Unix daemon and MCP listener share a cap of 64 open connections, retaining
-slots through response writes. Excess connections close before request parsing;
+The Unix daemon and the MCP listener each have their own cap of 64 open
+connections, retaining slots through response writes, so MCP peers cannot use up
+the local socket. Excess connections close before request parsing;
 clients must reconnect with bounded backoff. Unix writes have a 15-second deadline,
 including framing and flushing. MCP TCP connections have a five-minute absolute
 lifetime, including stalled reads/writes and SSE streams. Clients reconnect using

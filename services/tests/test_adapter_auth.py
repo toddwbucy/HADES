@@ -129,3 +129,19 @@ def test_malformed_failures_stay_terse(response):
     with pytest.raises(w.AdapterError) as failed:
         w.checked(response, 'scope read')
     assert str(failed.value) == 'scope read failed'
+
+
+def test_a_proxy_in_the_environment_never_sees_the_request(env):
+    """The endpoint is direct: a proxy would be handed the password (#331)."""
+    direct = recorder(200, b'{"version":"direct"}')
+    proxy = recorder(200, b'{"version":"proxy"}')
+    env.setenv('ARANGO_PASSWORD', PASSWORD)
+    env.setenv('ARANGO_USERNAME', 'hades')
+    for name in ('no_proxy', 'NO_PROXY'):
+        env.delenv(name, raising=False)
+    with server(direct) as peer, server(proxy) as other:
+        for name in ('http_proxy', 'HTTP_PROXY'):
+            env.setenv(name, f'http://127.0.0.1:{other.server_port}')
+        env.setenv('ARANGO_PORT', str(peer.server_port))
+        assert w.arango('fixture', 'version', method='GET') == {'version': 'direct'}
+    assert proxy.hits == [] and len(direct.hits) == 1

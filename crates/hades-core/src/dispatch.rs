@@ -3570,9 +3570,9 @@ mod handlers {
     /// Strip string literals and comments from AQL so keyword detection
     /// doesn't trigger on values like `"INSERT TITLE HERE"`.
     ///
-    /// Handles single-quoted, double-quoted, and backtick-quoted strings
-    /// (with backslash escapes), plus `//` line comments and `/* */` block
-    /// comments.  Replaced regions become spaces to preserve token boundaries.
+    /// Handles single-quoted, double-quoted, backtick-quoted and
+    /// forward-tick-quoted spans (with backslash escapes), plus `//` line
+    /// comments and `/* */` block comments.  Replaced regions become spaces to preserve token boundaries.
     fn strip_aql_strings_and_comments(aql: &str) -> String {
         let mut out = String::with_capacity(aql.len());
         let bytes = aql.as_bytes();
@@ -3609,20 +3609,29 @@ mod handlers {
                 continue;
             }
 
-            // String literal: '...', "...", `...` (with backslash escapes)
-            if b == b'\'' || b == b'"' || b == b'`' {
-                let quote = b;
-                out.push(' '); // replace opening quote
-                i += 1;
+            // String literal or quoted name: '...', "...", `...`, ´...´
+            // (with backslash escapes). The forward tick is two bytes, and
+            // missing it let a `//` or a quote inside such a name blank the
+            // rest of the query from this scan.
+            const FORWARD_TICK: &[u8] = "\u{b4}".as_bytes();
+            let quote: Option<&[u8]> = match b {
+                b'\'' | b'"' | b'`' => Some(&bytes[i..=i]),
+                _ if bytes[i..].starts_with(FORWARD_TICK) => Some(FORWARD_TICK),
+                _ => None,
+            };
+            if let Some(quote) = quote {
+                // One space per byte, so byte offsets stay those of the input.
+                out.extend(quote.iter().map(|_| ' ')); // replace opening quote
+                i += quote.len();
                 while i < len {
                     if bytes[i] == b'\\' && i + 1 < len {
                         // Escaped character — skip both bytes.
                         out.push(' ');
                         out.push(' ');
                         i += 2;
-                    } else if bytes[i] == quote {
-                        out.push(' '); // replace closing quote
-                        i += 1;
+                    } else if bytes[i..].starts_with(quote) {
+                        out.extend(quote.iter().map(|_| ' ')); // replace closing quote
+                        i += quote.len();
                         break;
                     } else {
                         out.push(' ');
@@ -4617,6 +4626,44 @@ mod handlers {
         format!("{}__{}", from_id.replace('/', "_"), to_id.replace('/', "_"),)
     }
 
+    /// Names from `hades_schema` go into the AQL text between backticks, so one
+    /// holding a backtick or a backslash could end the quoting early. Such a
+    /// definition is refused here rather than at schema load, so a graph with
+    /// one still loads.
+    fn check_quotable<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+        match names
+            .into_iter()
+            .find(|n| n.contains(|c: char| c == '`' || c == '\\' || c.is_control()))
+        {
+            Some(name) => Err(format!("name {name:?} cannot be quoted in AQL")),
+            None => Ok(()),
+        }
+    }
+
+    /// The scan of one source collection for a standard definition.
+    fn standard_scan_aql(from_coll: &str, field: &str, attrs: &[String]) -> Result<String, String> {
+        check_quotable(
+            [from_coll, field]
+                .into_iter()
+                .chain(attrs.iter().map(String::as_str)),
+        )?;
+        // Include edge_attributes in the projection so they can be copied onto edges.
+        let attr_fields: String = attrs.iter().map(|a| format!(", `{a}`: d.`{a}`")).collect();
+        Ok(format!(
+            "FOR d IN `{from_coll}` FILTER d.`{field}` != null RETURN {{ _id: d._id, _key: d._key, ref: d.`{field}`{attr_fields} }}"
+        ))
+    }
+
+    /// The scan of one source collection for a lineage definition.
+    fn lineage_scan_aql(from_coll: &str, attrs: &[String]) -> Result<String, String> {
+        check_quotable(std::iter::once(from_coll).chain(attrs.iter().map(String::as_str)))?;
+        let attr_fields: String = attrs.iter().map(|a| format!(", `{a}`: d.`{a}`")).collect();
+        Ok(format!(
+            "FOR d IN `{from_coll}` FILTER d.chain != null AND LENGTH(d.chain) >= 1 \
+             RETURN {{ _id: d._id, _key: d._key, chain: d.chain{attr_fields} }}"
+        ))
+    }
+
     /// Strategy A: Standard references (single or array field).
     async fn materialize_standard(
         pool: &ArangoPool,
@@ -4643,15 +4690,13 @@ mod handlers {
             stats.collections_scanned += 1;
 
             // Scan for documents with the source field set.
-            // Include edge_attributes in the projection so they can be copied onto edges.
-            let attr_fields: String = edef
-                .edge_attributes
-                .iter()
-                .map(|a| format!(", `{a}`: d.`{a}`"))
-                .collect();
-            let aql = format!(
-                "FOR d IN `{from_coll}` FILTER d.`{field}` != null RETURN {{ _id: d._id, _key: d._key, ref: d.`{field}`{attr_fields} }}"
-            );
+            let aql = match standard_scan_aql(from_coll, field, &edef.edge_attributes) {
+                Ok(aql) => aql,
+                Err(e) => {
+                    stats.errors.push(format!("{}: {e}", edef.name));
+                    continue;
+                }
+            };
 
             let docs =
                 match query::query(pool, &aql, None, None, false, ExecutionTarget::Reader).await {
@@ -4738,12 +4783,13 @@ mod handlers {
             }
             stats.collections_scanned += 1;
 
-            // Build RETURN clause with edge_attributes.
-            let attr_fields: String = attrs.iter().map(|a| format!(", {a}: d.`{a}`")).collect();
-            let aql = format!(
-                "FOR d IN `{from_coll}` FILTER d.chain != null AND LENGTH(d.chain) >= 1 \
-                 RETURN {{ _id: d._id, _key: d._key, chain: d.chain{attr_fields} }}"
-            );
+            let aql = match lineage_scan_aql(from_coll, attrs) {
+                Ok(aql) => aql,
+                Err(e) => {
+                    stats.errors.push(format!("{}: {e}", edef.name));
+                    continue;
+                }
+            };
 
             let docs =
                 match query::query(pool, &aql, None, None, false, ExecutionTarget::Reader).await {
@@ -7368,10 +7414,18 @@ mod handlers {
             return Ok(files);
         }
 
+        // Folders are told apart by their real path and each is read once, so
+        // links that lead in a circle end. Linked folders wait until the real
+        // ones are done, so a file is named by its own path where it has one.
         fn walk(
             dir: &std::path::Path,
             files: &mut Vec<std::path::PathBuf>,
+            seen: &mut std::collections::HashSet<std::path::PathBuf>,
+            links: &mut std::collections::VecDeque<std::path::PathBuf>,
         ) -> Result<(), std::io::Error> {
+            if !seen.insert(dir.canonicalize()?) {
+                return Ok(());
+            }
             let entries = std::fs::read_dir(dir)?;
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -7382,8 +7436,12 @@ mod handlers {
                     continue;
                 }
                 if path.is_dir() {
-                    // Subdirectory read errors are non-fatal — skip and continue.
-                    let _ = walk(&path, files);
+                    if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+                        links.push_back(path);
+                    } else {
+                        // Subdirectory read errors are non-fatal — skip and continue.
+                        let _ = walk(&path, files, seen, links);
+                    }
                 } else if path.is_file()
                     && let Some(ext) = path.extension().and_then(|e| e.to_str())
                 {
@@ -7396,7 +7454,12 @@ mod handlers {
             Ok(())
         }
 
-        walk(path, &mut files)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut links = std::collections::VecDeque::new();
+        walk(path, &mut files, &mut seen, &mut links)?;
+        while let Some(link) = links.pop_front() {
+            let _ = walk(&link, &mut files, &mut seen, &mut links);
+        }
         files.sort();
         Ok(files)
     }
@@ -8474,6 +8537,61 @@ mod handlers {
                 0,
                 "connected to the extractor with no time left to render"
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod input_tests {
+        use super::*;
+
+        #[test]
+        fn a_forward_tick_name_does_not_hide_what_follows() {
+            for aql in [
+                "FOR d IN c LET \u{b4}a//b\u{b4} = 1 REMOVE d IN c",
+                "FOR d IN c LET \u{b4}x'\u{b4} = 1 REMOVE d IN c",
+                "FOR d IN c LET \u{b4}x/*\u{b4} = 1 REMOVE d IN c",
+            ] {
+                assert_eq!(mutating_aql_keyword(aql), Some("REMOVE"), "{aql}");
+            }
+            assert_eq!(
+                mutating_aql_keyword("FOR d IN \u{b4}remove\u{b4} RETURN d"),
+                None
+            );
+        }
+
+        #[test]
+        fn a_schema_name_cannot_leave_its_backticks() {
+            let attrs = vec!["weight".to_string()];
+            assert!(standard_scan_aql("docs", "meta.cites", &attrs).is_ok());
+            assert!(lineage_scan_aql("docs", &attrs).is_ok());
+            for bad in ["a`b", "a\\", "a\nb"] {
+                let with = vec![bad.to_string()];
+                assert!(standard_scan_aql(bad, "f", &attrs).is_err(), "{bad:?}");
+                assert!(standard_scan_aql("docs", bad, &attrs).is_err(), "{bad:?}");
+                assert!(standard_scan_aql("docs", "f", &with).is_err(), "{bad:?}");
+                assert!(lineage_scan_aql(bad, &attrs).is_err(), "{bad:?}");
+                assert!(lineage_scan_aql("docs", &with).is_err(), "{bad:?}");
+            }
+        }
+
+        #[test]
+        fn the_smell_walk_visits_each_folder_once() {
+            use std::os::unix::fs::symlink;
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("root");
+            let outside = dir.path().join("outside");
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(root.join("src/a.rs"), "").unwrap();
+            std::fs::write(outside.join("b.rs"), "").unwrap();
+            // Back to the root, from the root and from below it. A link that
+            // leaves the tree without a circle is still followed.
+            symlink(&root, root.join("again")).unwrap();
+            symlink(&root, root.join("src/up")).unwrap();
+            symlink(&outside, root.join("linked")).unwrap();
+
+            let files = collect_source_files(&root).unwrap();
+            assert_eq!(files, vec![root.join("linked/b.rs"), root.join("src/a.rs")]);
         }
     }
 

@@ -32,6 +32,11 @@ HADES_EMBEDDER_BATCH_SIZE=1
 HADES_EMBEDDER_HOST=127.0.0.1
 HADES_EMBEDDER_PORT=8087
 HADES_EMBEDDER_MODEL=@MODEL_PATH@
+# The embedder never downloads the model while it serves: it runs Python from
+# the model files (#331). Fetch the model once on purpose, see
+# docs/installation.md, "Fetch the embedding model once".
+HF_HUB_OFFLINE=1
+TRANSFORMERS_OFFLINE=1
 HADES_EMBEDDER_FP16=true
 HADES_EMBEDDER_IDLE_TIMEOUT=900
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
