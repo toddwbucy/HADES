@@ -1804,4 +1804,150 @@ pub(super) mod tests {
             assert!(key.len() == 32 && key.bytes().all(hex), "{key}");
         }
     }
+
+    fn marked(mapped: &[&str], not_mapped: &[&str]) -> Settings {
+        let list = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        Settings {
+            mapped: Some(list(mapped)),
+            not_mapped: list(not_mapped),
+            ..Settings::default()
+        }
+    }
+
+    fn assert_in_no_request(backend: &InMemory, names: &[&str]) {
+        let bodies = backend.bodies();
+        assert!(!bodies.is_empty());
+        for body in bodies {
+            let text = body.to_string();
+            for name in names {
+                assert!(!text.contains(name), "{name} in {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_without_a_mark_is_in_no_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "Docs/a.md", "text");
+        put(root, "Docs/unmarked-sub/unmarked-inside", "text");
+        put(root, "Docs/.unmarked-hidden/unmarked-deep", "text");
+        put(root, "unmarked-folder/unmarked-file", "text");
+        put(root, "unmarked-loose", "text");
+        let settings = marked(&["Docs"], &["Docs/unmarked-sub"]);
+        let backend = InMemory::new();
+        let summary = map_with(&backend, root, &settings).await;
+        assert_eq!(summary.stored, 2);
+        // And again after a change, for the other calls.
+        put(root, "Docs/b.md", "text");
+        put(root, "unmarked-folder/unmarked-more", "text");
+        let summary = map_with(&backend, root, &settings).await;
+        assert_eq!(summary.sent.ops.add, 1);
+        assert_in_no_request(&backend, &["unmarked"]);
+        let summary = serde_json::to_string(&summary).unwrap();
+        assert!(!summary.contains("unmarked"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn a_mark_deep_down_sends_only_the_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "way/further/marked/x.md", "text");
+        put(root, "way/unmarked-file", "text");
+        put(root, "way/unmarked-sibling/unmarked-inside", "text");
+        put(root, "way/further/unmarked-file", "text");
+        let backend = InMemory::new();
+        let summary = map_with(&backend, root, &marked(&["way/further/marked"], &[])).await;
+        assert_eq!(summary.stored, 4);
+        for path in ["way", "way/further", "way/further/marked/x.md"] {
+            backend.model.borrow().key(path);
+        }
+        assert_in_no_request(&backend, &["unmarked"]);
+    }
+
+    /// As a folder that was made private: what was read of it goes too, and neither
+    /// the stop for a large removal nor the count of deleted files sees it.
+    #[tokio::test]
+    async fn a_folder_that_lost_its_mark_leaves_no_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for number in 0..9 {
+            put(root, &format!("gone/f{number}"), "text");
+        }
+        put(root, "gone/.cache/x", "text");
+        put(root, "kept/a", "text");
+        put(root, "top", "text");
+        let backend = InMemory::new();
+        map(&backend, root).await;
+        backend.model.borrow_mut().set_read("gone/f0");
+        backend.applies.borrow_mut().clear();
+        let settings = marked(&["kept"], &[]);
+        let dry = run(&backend, &walk(root, &settings), &settings, DRY)
+            .await
+            .unwrap();
+        assert_eq!(dry.would_stop, Some(false));
+        assert!(dry.would_take_back > Some(0));
+        let summary = map_with(&backend, root, &settings).await;
+        assert_eq!(summary.stored, 2);
+        assert_eq!(summary.gone_and_read, 0);
+        let stored = backend.model.borrow().stored();
+        let mut names: Vec<_> = stored.rows.iter().map(|row| row.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["a", "kept"]);
+        for body in backend.applies.borrow().iter() {
+            for op in body["ops"].as_array().unwrap() {
+                assert_eq!(op["reason"], "private", "{op}");
+            }
+        }
+    }
+
+    /// A folder that is now only the way to a mark keeps its name. Its files go as
+    /// those of a private folder, also one that an entry of `mapped` names.
+    #[tokio::test]
+    async fn a_folder_that_became_the_way_loses_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "a/b/kept.md", "text");
+        put(root, "a/named.md", "text");
+        put(root, "a/other.md", "text");
+        let backend = InMemory::new();
+        map_with(&backend, root, &marked(&["a"], &[])).await;
+        backend.model.borrow_mut().set_read("a/named.md");
+        backend.applies.borrow_mut().clear();
+        let settings = marked(&["a/b", "a/named.md"], &[]);
+        let summary = map_with(&backend, root, &settings).await;
+        assert_eq!((summary.stored, summary.gone_and_read), (3, 0));
+        let applies = backend.applies.borrow();
+        let ops: Vec<&Value> = applies
+            .iter()
+            .flat_map(|body| body["ops"].as_array().unwrap())
+            .filter(|op| op["op"] == "gone")
+            .collect();
+        assert_eq!(ops.len(), 2);
+        assert!(ops.iter().all(|op| op["reason"] == "private"), "{ops:?}");
+    }
+
+    /// A folder that is not mapped and that was renamed is not listed any more, and
+    /// its rows still know it.
+    #[tokio::test]
+    async fn a_row_of_a_folder_that_is_not_mapped_goes_by_its_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "Docs/before/x.md", "text");
+        let backend = InMemory::new();
+        let settings = marked(&["Docs"], &[]);
+        map_with(&backend, root, &settings).await;
+        std::fs::rename(root.join("Docs/before"), root.join("Docs/after")).unwrap();
+        put(root, "Docs/before/y.md", "text");
+        backend.applies.borrow_mut().clear();
+        let settings = marked(&["Docs"], &["Docs/after"]);
+        map_with(&backend, root, &settings).await;
+        let stored = backend.model.borrow().stored();
+        assert!(
+            !stored.rows.iter().any(|row| row.name == "x.md"),
+            "{:?}",
+            stored.rows.len()
+        );
+        assert_in_no_request(&backend, &["after"]);
+    }
 }

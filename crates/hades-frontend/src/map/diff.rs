@@ -8,7 +8,7 @@ use std::fmt;
 
 use serde_json::Value;
 
-use super::settings::Settings;
+use super::settings::{Place, Settings};
 use super::walk::{Entry, Kind, Verdict, Walk, goes_only_on, join, on_the_way, verdict};
 use super::wire::{
     ROOT_KEY, RowKind, Stored, StoredRow, add_op, back_op, change_op, gone_op, move_op,
@@ -24,7 +24,8 @@ pub struct Plan {
     /// The folders that could not be read this time and keep their rows.
     pub kept: Vec<Kept>,
     /// How many of the rows that go are listed as private in the settings now,
-    /// or are inside a folder that is private or closed there.
+    /// or are inside a folder that is private or closed there. A folder without a
+    /// mark, once `mapped` is written, is as a private one here and below.
     pub by_settings: u64,
     /// How many files that were read are gone once the plan is applied, and not
     /// because of the settings: those keep their reading.
@@ -537,12 +538,17 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
         }
         for &step in way.iter().rev() {
             let row = &rows.rows[step];
+            // A file goes only from a folder that has its mark: one that has become
+            // the way to a mark keeps its name and none of its files.
+            let unmarked = row.kind == RowKind::File && settings.place(&place) != Place::On;
             place = join(&place, &row.name);
             let is_in = |list: &[(u64, u64)]| {
                 stored_identity(row)
                     .is_some_and(|(dev, ino, btime)| walk.marked.holds(list, (dev, ino), btime))
             };
-            let private = is_in(&walk.marked.private);
+            let private = unmarked
+                || is_in(&walk.marked.private)
+                || (is_in(&walk.marked.not_mapped) && settings.place(&place) != Place::Way);
             let closed = step != at && is_in(&walk.marked.closed);
             // Not on another file system, as far as anyone knows.
             let verdict = verdict(&row.name, &place, 0, 0, settings);
@@ -613,6 +619,11 @@ fn was_in_hidden(
             let entry = entry_of.get(&folder).map(|entry| &walk.entries[*entry]);
             if entry.is_some_and(|entry| (entry.dev, entry.ino) == (dev, ino)) {
                 return false;
+            }
+            // Only for one that the walk did not meet: a folder that is not mapped
+            // can be the way to a mark, and what was deleted there keeps its text.
+            if is_in(&marked.not_mapped) {
+                return true;
             }
         }
         at = rows.by_key.get(row.parent.as_str()).copied();

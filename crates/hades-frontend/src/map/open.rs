@@ -13,7 +13,7 @@ use anyhow::Context;
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use rustix::io::Errno;
 
-use super::settings::{Marked, Settings, identity};
+use super::settings::{Marked, Place, Settings, identity};
 use super::walk::{Kind, Verdict, Walk, goes_only_on, join, stamp, verdict};
 
 /// Why a file was not opened.
@@ -110,23 +110,30 @@ fn may_leave(walk: &Walk, entry: usize, settings: &Settings, marked: &Marked) ->
     let mut above_dev = walk.entries[0].dev;
     let mut rel = String::new();
     let mut only_the_way = false;
+    // What the marks say of the folder that holds the file.
+    let mut inside = settings.place("");
     for index in way_to(walk, entry) {
         let seen = &walk.entries[index];
         rel = join(&rel, &seen.name);
         if !matches!(seen.kind, Kind::Folder { .. }) {
+            if settings.place(&rel) == Place::Off {
+                return false;
+            }
             break;
         }
         let known = (seen.dev, seen.ino);
         if marked.private.contains(&known)
             || marked.closed.contains(&known)
+            || (marked.not_mapped.contains(&known) && settings.place(&rel) != Place::Way)
             || verdict(&seen.name, &rel, seen.dev, above_dev, settings) != Verdict::Open
         {
             return false;
         }
         above_dev = seen.dev;
         only_the_way = goes_only_on(only_the_way, &seen.name, &rel, settings);
+        inside = settings.place(&rel);
     }
-    !only_the_way
+    !only_the_way && inside == Place::On
 }
 
 /// The one door through which a file leaves the machine.
@@ -422,5 +429,42 @@ mod tests {
         assert!(!may("disk/code/x.md", &[]));
         assert!(!may("disk/deep/x.md", &["disk"]));
         assert!(may("disk/deep/x.md", &["disk", "disk/deep"]));
+    }
+
+    /// The settings of the moment, as for a private folder.
+    #[test]
+    fn a_file_of_a_folder_that_lost_its_mark_is_withheld() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["a/b/x.md", "a/y.md"] {
+            put(dir.path(), path, "text");
+        }
+        let list = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        let with = |mapped: &[&str], not_mapped: &[&str]| Settings {
+            mapped: Some(list(mapped)),
+            not_mapped: list(not_mapped),
+            ..Settings::default()
+        };
+        let walk = walk_for_tests(dir.path(), &with(&["a"], &[])).unwrap();
+        for (path, now, refused) in [
+            ("a/b/x.md", with(&["a"], &[]), false),
+            ("a/b/x.md", with(&[], &[]), true),
+            ("a/b/x.md", with(&["a"], &["a/b"]), true),
+            ("a/y.md", with(&["a"], &["a/b"]), false),
+            // Now only the way down to a marked folder.
+            ("a/y.md", with(&["a/b"], &[]), true),
+            ("a/b/x.md", with(&["a/b"], &[]), false),
+        ] {
+            let marked = now.check_folders(dir.path()).unwrap();
+            let may = may_leave(&walk, entry(&walk, path), &now, &marked);
+            assert_eq!(!may, refused, "{path}");
+        }
+        // By its identity, under another name.
+        let folder = &walk.entries[entry(&walk, "a/b")];
+        let marked = Marked {
+            not_mapped: vec![(folder.dev, folder.ino)],
+            ..Marked::default()
+        };
+        let file = entry(&walk, "a/b/x.md");
+        assert!(!may_leave(&walk, file, &with(&["a"], &[]), &marked));
     }
 }

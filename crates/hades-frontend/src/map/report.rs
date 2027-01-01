@@ -38,15 +38,25 @@ pub fn before_sending(source: &Source, settings: &Settings, walk: &Walk) -> Vec<
         }
         Source::Read(path) => {
             lines.push(format!("Settings: read from {}.", plain_path(path)));
-            lines.push(if lists == [0; 3] {
+            lines.push(if lists == [0; 3] && settings.mapped.is_none() {
                 "  The file lists nothing: no folder is private, and none is closed or opened \
                  by you."
                     .into()
+            } else if lists == [0; 3] {
+                "  No folder is private, and none is closed or opened by you.".into()
             } else {
                 let [private, closed, open] = lists;
                 format!("  Entries: {private} private, {closed} closed, {open} open.")
             });
         }
+    }
+
+    if let Some(mapped) = &settings.mapped {
+        lines.push(format!(
+            "  Only what is marked goes on the map: {} mapped, {} not_mapped.",
+            mapped.len(),
+            settings.not_mapped.len()
+        ));
     }
 
     let walked = Walked::of(walk);
@@ -521,6 +531,22 @@ pub fn without_private(message: &str, roots: &[&Path], settings: &Settings) -> S
     message
 }
 
+/// The same for a folder of `not_mapped`. Apart from [`without_private`], because the
+/// reader of conversations does not look at that list.
+///
+/// A folder that simply has no mark has no entry to find it by. The walk names none.
+pub fn without_unmapped(message: &str, roots: &[&Path], settings: &Settings) -> String {
+    let mut message = message.to_owned();
+    for root in roots {
+        for entry in &settings.not_mapped {
+            if let Some(path) = root.join(entry).to_str() {
+                message = message.replace(path, "(a folder that is not mapped)");
+            }
+        }
+    }
+    message
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -876,6 +902,45 @@ mod tests {
         assert_eq!(
             without_private(message, &roots, &settings),
             "(a private folder)/ignore and (a private folder) cannot be read"
+        );
+    }
+
+    #[test]
+    fn the_two_lists_of_marks_are_named_by_their_counts() {
+        let source = Source::Read("/made/up/map.yaml".into());
+        let walk = super::super::diff::tests::walk_of(Vec::new());
+        let list = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        let settings = Settings {
+            mapped: Some(list(&["Diary", "Letters"])),
+            not_mapped: list(&["Diary/old"]),
+            ..Settings::default()
+        };
+        let lines = before_sending(&source, &settings, &walk);
+        assert_eq!(
+            lines[1..3],
+            [
+                "  No folder is private, and none is closed or opened by you.",
+                "  Only what is marked goes on the map: 2 mapped, 1 not_mapped.",
+            ]
+        );
+        assert!(!lines.join("\n").contains("Diary"));
+    }
+
+    #[test]
+    fn a_message_does_not_name_a_folder_that_is_not_mapped() {
+        let settings = Settings {
+            mapped: Some(Vec::new()),
+            not_mapped: vec!["Diary".into()],
+            ..Settings::default()
+        };
+        let roots = [Path::new("/made/up")];
+        assert_eq!(
+            without_unmapped("/made/up/Diary/id cannot be read", &roots, &settings),
+            "(a folder that is not mapped)/id cannot be read"
+        );
+        assert_eq!(
+            without_private("/made/up/Diary/id", &roots, &settings),
+            "/made/up/Diary/id"
         );
     }
 }

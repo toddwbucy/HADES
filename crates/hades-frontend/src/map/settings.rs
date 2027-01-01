@@ -16,7 +16,8 @@ use crate::mcp_client::{check_not_writable, check_owner, effective_user};
 
 /// Folders by their path below the home folder, with `/` between the parts.
 ///
-/// `private` wins over `closed`, and `closed` wins over `open`.
+/// `private` wins over `closed`, and `closed` wins over `open`. All three win over
+/// `mapped` and `not_mapped` ([`Settings::place`]).
 ///
 /// In the file an entry is a literal path, not a pattern, and nothing in it is
 /// expanded:
@@ -31,6 +32,9 @@ use crate::mcp_client::{check_not_writable, check_owner, effective_user};
 ///   stops. An entry for a folder that was deleted must be taken out. The one
 ///   exception is a `private` folder that this user may not look at, such as
 ///   another user's mount: it is known by its name alone.
+/// - An entry of `mapped` or `not_mapped` that names no folder stops nothing. The
+///   folder screen writes them, and a folder can be deleted or renamed since.
+///   `not_mapped` stands only beside `mapped`.
 /// - A `.git` folder is not taken in `private` or `closed`, and neither is its
 ///   `info`. The folder that holds the `.git` is.
 /// - A comment stands on a line of its own, or after a value in quotes. A name
@@ -47,6 +51,13 @@ pub struct Settings {
     pub closed: Vec<String>,
     /// Folders that leave no trace, not even their name.
     pub private: Vec<String>,
+    /// With this list the map is "only what is named" (g13, the folder screen): each
+    /// of these folders goes on it with all that is inside, and the rest stays out.
+    /// `None` is the map of all but the lists above.
+    pub mapped: Option<Vec<String>>,
+    /// Folders inside a mapped one that leave no trace on the map. It does not touch
+    /// the reader of conversations, which `private` does.
+    pub not_mapped: Vec<String>,
     /// Files that hold secrets, one on each line (g16). Their values are taken out of
     /// a conversation before it is sent. The map does not use them.
     ///
@@ -118,9 +129,21 @@ pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
              in it"
         );
         // Another word is not repeated. It can be a private name in the wrong place.
-        if let Some(list) = ["open", "closed", "private", "secrets"]
-            .into_iter()
-            .find(|list| lists.get(*list).is_some_and(serde_yaml::Value::is_null))
+        anyhow::ensure!(
+            !lists.contains_key("not_mapped") || lists.contains_key("mapped"),
+            "the settings file {at}: not_mapped stands without mapped. It names folders inside \
+             mapped ones"
+        );
+        if let Some(list) = [
+            "open",
+            "closed",
+            "private",
+            "secrets",
+            "mapped",
+            "not_mapped",
+        ]
+        .into_iter()
+        .find(|list| lists.get(*list).is_some_and(serde_yaml::Value::is_null))
         {
             anyhow::bail!(
                 "the settings file {at}: the list {list} has no value. Write its folders below it, \
@@ -142,14 +165,19 @@ pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
             });
             anyhow::bail!(
                 "the settings file {at} does not parse{line}: it holds the lists \
-                 open, closed, private and secrets, the folder conversations, and nothing else"
+                 open, closed, private, secrets, mapped and not_mapped, the folder \
+                 conversations, and nothing else"
             );
         }
     };
+    // The loop below wants a list for each. An absent `mapped` stays absent.
+    let only_marked = settings.mapped.is_some();
     for (list, entries) in [
         ("open", &mut settings.open),
         ("closed", &mut settings.closed),
         ("private", &mut settings.private),
+        ("mapped", settings.mapped.get_or_insert_default()),
+        ("not_mapped", &mut settings.not_mapped),
     ] {
         for (index, entry) in entries.iter_mut().enumerate() {
             *entry = literal_path(entry).with_context(|| {
@@ -157,6 +185,9 @@ pub fn load_settings(path: Option<&Path>) -> anyhow::Result<Settings> {
                 format!("the settings file {at}: entry {number} of {list}")
             })?;
         }
+    }
+    if !only_marked {
+        settings.mapped = None;
     }
     for (index, entry) in settings.secrets.iter_mut().enumerate() {
         let number = index + 1;
@@ -220,7 +251,78 @@ fn literal_path(entry: &str) -> anyhow::Result<String> {
 /// Characters that patterns use.
 const PATTERN: &[char] = &['*', '?', '[', ']', '{', '}'];
 
+/// What the lists `mapped` and `not_mapped` say of a folder. Without `mapped` every
+/// folder is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// It goes on the map, with its files.
+    On,
+    /// It has no mark and a folder below it has one: only the way down goes.
+    Way,
+    /// Not even its name goes.
+    Off,
+}
+
 impl Settings {
+    /// What the lists `mapped` and `not_mapped` say of the place `rel` below the home
+    /// folder, which is `""` for that folder itself.
+    ///
+    /// The nearest folder at or above it that one of the two lists names decides, and
+    /// with none it is off. A hidden folder takes no mark from above. In both lists, a
+    /// folder is off.
+    pub(crate) fn place(&self, rel: &str) -> Place {
+        let Some(mapped) = &self.mapped else {
+            return Place::On;
+        };
+        let names = |list: &[String], path: &str| list.iter().any(|entry| entry == path);
+        let mut on = false;
+        let mut end = 0;
+        for name in rel.split('/').filter(|name| !name.is_empty()) {
+            end += usize::from(end > 0) + name.len();
+            let path = &rel[..end];
+            on &= !name.starts_with('.');
+            if names(&self.not_mapped, path) {
+                on = false;
+            } else if names(mapped, path) {
+                on = true;
+            }
+        }
+        if on {
+            Place::On
+        } else if self.marks_below(rel).next().is_some() {
+            Place::Way
+        } else {
+            Place::Off
+        }
+    }
+
+    /// Whether `mapped` names this very folder.
+    pub(super) fn names_as_mapped(&self, rel: &str) -> bool {
+        let mapped = self.mapped.iter().flatten();
+        mapped.into_iter().any(|entry| entry == rel)
+    }
+
+    /// The marked folders below `rel` that count: not one that `not_mapped` names too,
+    /// and none at or below a private one, because that would send the names of the
+    /// way for a mark that `private` takes back.
+    pub(super) fn marks_below<'a>(&'a self, rel: &'a str) -> impl Iterator<Item = &'a str> {
+        let below = move |entry: &&String| {
+            rel.is_empty()
+                || entry
+                    .strip_prefix(rel)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        let counts = |entry: &&String| {
+            let private = |folder: &String| {
+                let rest = entry.strip_prefix(folder.as_str());
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            };
+            !self.not_mapped.contains(*entry) && !self.private.iter().any(private)
+        };
+        let mapped = self.mapped.iter().flatten();
+        mapped.filter(below).filter(counts).map(String::as_str)
+    }
+
     /// Makes sure that each private and closed entry names a real folder below
     /// `root`, which is one a walk can meet, and gives their identities.
     ///
@@ -233,7 +335,27 @@ impl Settings {
     ///
     /// A private folder that the system will not show to this user has no
     /// identity here. The walk skips it by its name, before it looks at it.
+    ///
+    /// An entry of `not_mapped` that names no folder stops nothing. One that does
+    /// gives its identity, as a private one does.
     pub(super) fn check_folders(&self, root: &Path) -> anyhow::Result<Marked> {
+        let mut marked = self.check_private_and_closed(root)?;
+        for (index, entry) in self.not_mapped.iter().enumerate() {
+            let found = folder_if_there(root, entry).with_context(|| {
+                let number = index + 1;
+                format!("the settings: entry {number} of not_mapped cannot be read")
+            })?;
+            if let Some((identity, btime)) = found {
+                marked.not_mapped.push(identity);
+                marked.born.extend(btime.map(|btime| (identity, btime)));
+            }
+        }
+        Ok(marked)
+    }
+
+    /// [`Settings::check_folders`] without the marks of the map, which the reader of
+    /// conversations does not look at.
+    pub(super) fn check_private_and_closed(&self, root: &Path) -> anyhow::Result<Marked> {
         let mut born = Vec::new();
         let mut identities = |list: &str, entries: &[String]| {
             let mut found = Vec::new();
@@ -259,6 +381,7 @@ impl Settings {
         Ok(Marked {
             closed,
             private,
+            not_mapped: Vec::new(),
             born,
         })
     }
@@ -274,6 +397,8 @@ impl Settings {
 pub(super) struct Marked {
     pub(super) closed: Vec<Identity>,
     pub(super) private: Vec<Identity>,
+    /// Of the entries of `not_mapped` that name a folder.
+    pub(super) not_mapped: Vec<Identity>,
     /// When these folders were made, where the file system says so. A disk gives the
     /// number of a deleted folder to a new one, and what the map holds of the old one
     /// must not be taken for what the new one hides (g13 step 3).
@@ -291,6 +416,36 @@ impl Marked {
 }
 
 pub(super) type Identity = (u64, u64);
+
+/// The identity and birth time of the folder at `path` below `root`, reached without
+/// a link. `None` when it names no folder that this user can look at.
+pub(super) fn folder_if_there(
+    root: &Path,
+    path: &str,
+) -> io::Result<Option<(Identity, Option<String>)>> {
+    let mut at = root.to_path_buf();
+    let mut found = None;
+    for part in path.split('/') {
+        at.push(part);
+        let meta = match at.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if !meta.is_dir() {
+            return Ok(None);
+        }
+        found = Some((identity(&meta), meta.created().ok().map(stamp)));
+    }
+    Ok(found)
+}
 
 pub(super) fn identity(meta: &Metadata) -> Identity {
     (meta.dev(), meta.ino())
@@ -854,5 +1009,135 @@ mod tests {
         let link = dir.path().join("map.yaml");
         std::os::unix::fs::symlink("real", &link).unwrap();
         assert_eq!(load_settings(Some(&link)).unwrap().private, ["diary"]);
+    }
+
+    fn marks(mapped: &[&str], not_mapped: &[&str]) -> Settings {
+        let list = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect();
+        Settings {
+            mapped: Some(list(mapped)),
+            not_mapped: list(not_mapped),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn the_two_lists_of_marks_are_read_as_private_is() {
+        let settings =
+            load("mapped: [Documents/, '\\[old\\]']\nnot_mapped: [Documents/letters]\n").unwrap();
+        assert_eq!(
+            settings.mapped,
+            Some(vec!["Documents".into(), "[old]".into()])
+        );
+        assert_eq!(settings.not_mapped, ["Documents/letters"]);
+        assert_eq!(load("private: []\n").unwrap().mapped, None);
+        for list in ["mapped", "not_mapped"] {
+            for entry in ["~/Secret", "Secret*", "/Secret", "a/../Secret"] {
+                let text = match list {
+                    "mapped" => format!("mapped: [fine, '{entry}']\n"),
+                    _ => format!("mapped: []\nnot_mapped: [fine, '{entry}']\n"),
+                };
+                let error = format!("{:#}", load(&text).expect_err(&text));
+                assert!(error.contains(&format!("entry 2 of {list}: ")), "{error}");
+                assert!(!error.contains("Secret"), "{error}");
+            }
+        }
+        let error = format!("{:#}", load("mapped: [Secret #1]\n").unwrap_err());
+        assert!(error.contains("a line of its own"), "{error}");
+    }
+
+    #[test]
+    fn not_mapped_stands_only_beside_mapped() {
+        for text in ["not_mapped: [Diary]\n", "private: []\nnot_mapped: []\n"] {
+            let error = format!("{:#}", load(text).unwrap_err());
+            assert!(
+                error.contains("not_mapped") && error.contains("without"),
+                "{error}"
+            );
+            assert!(!error.contains("Diary"), "{error}");
+        }
+    }
+
+    #[test]
+    fn mapped_without_a_value_stops_the_run_and_an_empty_list_maps_nothing() {
+        for (list, before) in [("mapped", "private: []"), ("not_mapped", "mapped: []")] {
+            let text = format!("{before}\n{list}:\n");
+            let error = format!("{:#}", load(&text).unwrap_err());
+            assert!(error.contains(&format!("{list} has no value")), "{error}");
+        }
+        let settings = load("mapped: []\n").unwrap();
+        assert_eq!(settings.mapped, Some(Vec::new()));
+        for place in ["", "a", "a/b"] {
+            assert_eq!(settings.place(place), Place::Off, "{place}");
+        }
+    }
+
+    #[test]
+    fn without_mapped_every_folder_is_on() {
+        let settings = Settings::default();
+        for place in ["", "a", ".a", "a/.b/c"] {
+            assert_eq!(settings.place(place), Place::On, "{place}");
+        }
+    }
+
+    #[test]
+    fn the_nearest_mark_decides_and_a_folder_above_one_is_the_way() {
+        let settings = marks(&["a", "a/b/c", "d/e/f"], &["a/b"]);
+        for (place, is) in [
+            ("", Place::Way),
+            ("a", Place::On),
+            ("a/x/y", Place::On),
+            ("ab", Place::Off),
+            ("a/b", Place::Way),
+            ("a/b/x", Place::Off),
+            ("a/b/c", Place::On),
+            ("a/b/c/d", Place::On),
+            ("d", Place::Way),
+            ("d/e", Place::Way),
+            ("d/e/f", Place::On),
+            ("d/x", Place::Off),
+            ("x", Place::Off),
+        ] {
+            assert_eq!(settings.place(place), is, "{place}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_folder_takes_no_mark_from_above() {
+        let settings = marks(&["a", "a/.in/c", "a/.own", "d/.e/f"], &[]);
+        for (place, is) in [
+            ("a/.git", Place::Off),
+            ("a/.git/hooks", Place::Off),
+            ("a/x/.cache/y", Place::Off),
+            ("a/.in", Place::Way),
+            ("a/.in/c", Place::On),
+            ("a/.in/c/d", Place::On),
+            ("a/.in/c/.d", Place::Off),
+            ("a/.own", Place::On),
+            ("a/.own/x", Place::On),
+            ("d/.e", Place::Way),
+        ] {
+            assert_eq!(settings.place(place), is, "{place}");
+        }
+    }
+
+    /// A mark that a stronger list takes back makes no way down to it.
+    #[test]
+    fn a_mark_on_a_private_folder_or_on_one_that_is_not_mapped_shows_no_way() {
+        let settings = Settings {
+            private: vec!["d/diary".into()],
+            ..marks(&["d/diary", "e/diary/in", "f/g"], &["f/g"])
+        };
+        for (place, is) in [
+            ("d", Place::Off),
+            ("e/diary", Place::Way),
+            ("f", Place::Off),
+        ] {
+            assert_eq!(settings.place(place), is, "{place}");
+        }
+        let settings = Settings {
+            private: vec!["e".into()],
+            ..marks(&["e/diary/in"], &[])
+        };
+        assert_eq!(settings.place(""), Place::Off);
     }
 }

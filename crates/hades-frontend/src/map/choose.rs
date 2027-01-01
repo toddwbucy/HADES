@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::report::plain;
 use super::run::{MapBackend, read_whole_map};
-use super::settings::Settings;
+use super::settings::{Place, Settings};
 use super::wire::key_at;
 
 /// What the person asked for, on the folders and files that they named.
@@ -65,18 +65,29 @@ pub(crate) async fn choose<B: MapBackend>(
         let mut places = Vec::new();
         for (names, number) in paths.iter().zip(1..) {
             let private = is_private(settings, names);
-            // One that was chosen before it became private can still be taken back.
+            let unmarked = settings.place(&names.join("/")) == Place::Off;
+            // One that was chosen before it became private, or lost its mark, can
+            // still be taken back.
             anyhow::ensure!(
                 asked.remove || !private,
                 "path {number} is private in your settings, so it cannot be chosen"
             );
-            let key = key_at(&stored, names).with_context(|| match private {
-                true => format!("path {number} is private in your settings, and not in the map"),
-                false => format!(
-                    "'{}' is not in the stored map. Run `hades-viewer map` first, or look \
-                     whether it is hidden, ignored or in a closed folder",
-                    plain(&names.join("/"))
-                ),
+            anyhow::ensure!(
+                asked.remove || !unmarked,
+                "path {number} has no mark in your settings, so it cannot be chosen"
+            );
+            let key = key_at(&stored, names).with_context(|| {
+                if private {
+                    format!("path {number} is private in your settings, and not in the map")
+                } else if unmarked {
+                    format!("path {number} has no mark in your settings, and is not in the map")
+                } else {
+                    format!(
+                        "'{}' is not in the stored map. Run `hades-viewer map` first, or look \
+                         whether it is hidden, ignored or in a closed folder",
+                        plain(&names.join("/"))
+                    )
+                }
             })?;
             let mut place = json!({"node": key});
             if !asked.remove {
@@ -278,5 +289,39 @@ mod tests {
             *backend.chooses.borrow(),
             [json!({"remove": [{"node": key}]})]
         );
+    }
+
+    #[tokio::test]
+    async fn a_place_without_a_mark_is_refused_as_a_private_one_is() {
+        let (_dir, backend) = mapped().await;
+        let settings = Settings {
+            mapped: Some(vec!["Papers".into()]),
+            not_mapped: vec!["Papers/deep".into()],
+            ..Settings::default()
+        };
+        for path in [
+            "Papers/deep",
+            "Papers/deep/a.pdf",
+            "caf\u{e9} projects",
+            "Papers/.no",
+        ] {
+            let paths = [names(path)];
+            let asked = Choosing::default();
+            let error = choose(&backend, &settings, &paths, &asked).await;
+            let error = format!("{:#}", error.unwrap_err());
+            assert!(error.contains("path 1 has no mark"), "{error}");
+            assert!(!error.contains(path), "{error}");
+        }
+        assert!(backend.chooses.borrow().is_empty());
+        // A choice from before it lost its mark can still be taken back.
+        let remove = Choosing {
+            remove: true,
+            ..Choosing::default()
+        };
+        let paths = [names("Papers/deep")];
+        choose(&backend, &settings, &paths, &remove).await.unwrap();
+        let paths = [names("Papers/a.pdf"), names("Papers")];
+        let asked = Choosing::default();
+        choose(&backend, &settings, &paths, &asked).await.unwrap();
     }
 }

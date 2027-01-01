@@ -50,7 +50,7 @@ pub struct MapArgs {
     /// Folder to map (defaults to the home folder).
     #[arg(long, global = true)]
     root: Option<PathBuf>,
-    /// Settings file with the lists private, closed and open (defaults to
+    /// Settings file with the lists private, closed, open, mapped and not_mapped (defaults to
     /// ~/.config/hades/map.yaml, which may be absent).
     #[arg(long, global = true)]
     settings: Option<PathBuf>,
@@ -141,7 +141,11 @@ pub async fn command(args: MapArgs, home: Option<&OsStr>) -> anyhow::Result<()> 
     let real = root.canonicalize().unwrap_or_else(|_| root.clone());
     // On every way out below, because an error can name a file that lies in a
     // private folder, or a folder with a name that is made for a terminal.
-    let safe = |text: &str| report::without_private(text, &[&root, &real], &settings);
+    let safe = |text: &str| {
+        let roots = [root.as_path(), &real];
+        let text = report::without_private(text, &roots, &settings);
+        report::without_unmapped(&text, &roots, &settings)
+    };
     let told = match &args.task {
         None | Some(Task::Upload | Task::Ingest(_)) => {
             mapped(&args, &source, &settings, home, &root, &safe).await
@@ -436,7 +440,7 @@ pub(crate) fn check_marked(settings: &Settings, root: &Path) -> anyhow::Result<(
     let real = root
         .canonicalize()
         .context("the home folder cannot be read")?;
-    settings.check_folders(&real).map(|_| ())
+    settings.check_private_and_closed(&real).map(|_| ())
 }
 
 /// Refuses the way to the settings file when others can write the folder that the
