@@ -358,8 +358,7 @@ test('every dot, line and name is easy to see on the map, in both themes', async
     for (const color of page.run('[...colors.kinds]')) assert.ok(contrast(color, map) >= 3, `${theme}: ${color}`);
     assert.ok(contrast(page.run('colors.name'), map) >= 7);
     for (const back of ['bg', 'panel', 'raise']) {
-      for (const text of ['fg', 'muted']) assert.ok(contrast(named[text], named[back]) >= 7, `${theme}: ${text} on ${back}`);
-      for (const text of ['accent', 'warn']) assert.ok(contrast(named[text], named[back]) >= 4.5, `${theme}: ${text} on ${back}`);
+      for (const text of ['fg', 'muted', 'accent', 'warn']) assert.ok(contrast(named[text], named[back]) >= 7, `${theme}: ${text} on ${back}`);
     }
     assert.ok(contrast(named.on, named['on-text']) >= 7);
     await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling'); await page.button('start-list', 'paper_b');

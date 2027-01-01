@@ -11,6 +11,6 @@
 :root.light {
   color-scheme:light;
   --bg:#f3f3f1; --panel:#ffffff; --raise:#ebebe8; --edge:#b9b9b3; --fg:#161616; --muted:#3f3f3f;
-  --accent:#1f5fd6; --accent-dim:#1f5fd61c; --on:#161616; --on-text:#ffffff; --warn:#7a4a00;
+  --accent:#0f439f; --accent-dim:#0f439f1c; --on:#161616; --on-text:#ffffff; --warn:#643b00;
   --map:#ffffff;
 }

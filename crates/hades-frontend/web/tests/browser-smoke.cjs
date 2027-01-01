@@ -185,6 +185,11 @@ function devtools(child) {
       assert.ok((await edge('canvas')).width < map);
       assert.equal(await run("document.querySelector('#graph canvas').clientWidth === document.getElementById('graph').clientWidth"), true, 'the map is drawn at its new size');
     }
+    // The arrow keys start from what is seen, in each layout and with no share kept.
+    const key = name => run(`document.getElementById('gap-map').onkeydown({key:'${name}', target:document.getElementById('gap-map'), preventDefault() {}})`);
+    const reader = (await edge('reader')).height;
+    await key('ArrowDown'); assert.ok((await edge('reader')).height > reader + 10, 'down gives the reader more');
+    await key('ArrowUp'); assert.ok(Math.abs((await edge('reader')).height - reader) < 8, 'up takes it back');
     const high = (await edge('canvas')).height; await drag('gap-map', 0, -100);
     assert.ok((await edge('canvas')).height > high + 60, 'the map takes what the reader gives');
     const roomy = (await edge('canvas')).width;

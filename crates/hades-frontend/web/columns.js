@@ -54,8 +54,10 @@
   // The reader and the map stand side by side or one above the other.
   const share = (event, held, box = $("stage-content").getBoundingClientRect(), bar = $("gap-map")) =>
     bar.offsetHeight > bar.offsetWidth ? (event.clientX - held.x - box.left) / box.width : (event.clientY - held.y - box.top) / box.height;
+  // Where the gap is now, which a layout and not a kept share can have set.
+  const standing = (r = $("gap-map").getBoundingClientRect()) => share({clientX:r.left, clientY:r.top}, {x:0, y:0}) * 100;
   gap("gap-map", "split", "%", (event, held) => within(share(event, held) * 100, 15, 85),
-    way => within((kept.split ?? 50) + way * 4, 15, 85));
+    way => within(standing() + way * 4, 15, 85));
 
   for (const [side, name, arrows] of [["left", "left column", "‹›"], ["right", "right column", "›‹"]]) {
     const button = $(`fold-${side}`), fold = `fold-${side}`;
