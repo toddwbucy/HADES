@@ -522,6 +522,8 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   another flag may show more diagnostics or fewer symbols. Reading a tree's Git
   state ignores the programs its own Git config names. A filter that only the
   repository's config defines is off, so files that need it can read as dirty.
+  A repository that sets `filter.<name>.process` where your filter of that name
+  has only `clean` is refused.
   This needs Git 2.31 or later, and an older Git is refused. A source file can
   still make libclang leave empty `.pcm` files in the temporary folder.
 

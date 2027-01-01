@@ -30,6 +30,11 @@ pub enum Error {
          so a repository's own settings would apply"
     )]
     OldGit,
+    #[error(
+        "cannot read source Git state: the repository sets filter.{0}.process, \
+         which would switch off the operator's filter.{0}.clean"
+    )]
+    FilterConflict(String),
     #[error("cannot inspect source Git {0}")]
     Git(&'static str),
     #[error("source Git {0} is not valid UTF-8")]
@@ -212,6 +217,18 @@ const QUIET: [(&str, &str); 3] = [
     ("status.submoduleSummary", "false"),
 ];
 
+/// Variables that would point git at another repository, index, object store
+/// or configuration than the one asked about.
+const LOCATION_VARIABLES: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    // It would replace the files that `git config` reads.
+    "GIT_CONFIG",
+];
+
 fn git(
     directory: &Path,
     args: &[&str],
@@ -223,20 +240,17 @@ fn git(
         .arg("-C")
         .arg(directory)
         .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        // It would replace the files that `git config` reads.
-        .env_remove("GIT_CONFIG")
         .env("GIT_OPTIONAL_LOCKS", "0")
         // A partial clone fetches missing objects, and a transport can be a
         // command from the repository's config. Nothing here needs a fetch.
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("LC_ALL", "C");
+    for variable in LOCATION_VARIABLES {
+        command.env_remove(variable);
+    }
     // Passed through the environment because a filter's name may contain `=`,
-    // which `-c` cannot express, and because submodule children inherit it.
-    // Entries the operator already set are kept.
+    // which `-c` cannot express. Entries the operator already set are kept.
     let first: usize = std::env::var("GIT_CONFIG_COUNT")
         .ok()
         .and_then(|n| n.parse().ok())
@@ -348,54 +362,54 @@ fn is_harmless_lfs_key(key: &str) -> bool {
         && (key.ends_with(".access") || key.ends_with(".locksverify")))
 }
 
-/// Overrides for the filters that the repository's own config defines.
+/// Overrides for the filters that one work tree's own config defines. They are
+/// built per tree, because `includeIf.gitdir` can give a submodule other
+/// settings of the operator's than its parent has.
 ///
 /// A filter from the operator's system or global config stays as it is, so a
 /// tree that uses one (git-lfs, say) reads as before. Where the repository
 /// redefines a filter, the operator's definition is restored, and a filter only
 /// the repository defines is switched off. git-lfs also reads the repository's
 /// `lfs.*` settings, so one outside the harmless ones switches its filter off.
-fn filter_overrides(repository: &Path) -> Result<Vec<(String, String)>> {
+fn filter_overrides(tree: &Path) -> Result<Vec<(String, String)>> {
     let mut operators = HashMap::new();
     let mut redefined: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut lfs_settings = false;
-    for tree in work_trees(repository)? {
-        let listed = git(
-            &tree,
-            &[
-                "config",
-                "--show-scope",
-                "-z",
-                "--get-regexp",
-                r"^(filter|lfs)\.",
-            ],
-            None,
-            &[],
-        )?;
-        // Status 1 means that nothing matched.
-        if !listed.status.success() && listed.status.code() != Some(1) {
-            return Err(Error::Git("config"));
-        }
-        let listed = String::from_utf8(listed.stdout).map_err(|_| Error::Encoding("config"))?;
-        // `<scope>\0<key>\n<value>\0`, repeated.
-        let mut fields = listed.split_terminator('\0');
-        while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
-            let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
-            let own = matches!(scope, "local" | "worktree");
-            if let Some(filter) = key.strip_prefix("filter.") {
-                if own {
-                    if let Some((name, variable)) = filter.rsplit_once('.') {
-                        redefined
-                            .entry(name.to_owned())
-                            .or_default()
-                            .insert(variable.to_owned());
-                    }
-                } else {
-                    operators.insert(key.to_owned(), value.to_owned());
+    let listed = git(
+        tree,
+        &[
+            "config",
+            "--show-scope",
+            "-z",
+            "--get-regexp",
+            r"^(filter|lfs)\.",
+        ],
+        None,
+        &[],
+    )?;
+    // Status 1 means that nothing matched.
+    if !listed.status.success() && listed.status.code() != Some(1) {
+        return Err(Error::Git("config"));
+    }
+    let listed = String::from_utf8(listed.stdout).map_err(|_| Error::Encoding("config"))?;
+    // `<scope>\0<key>\n<value>\0`, repeated.
+    let mut fields = listed.split_terminator('\0');
+    while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+        let own = matches!(scope, "local" | "worktree");
+        if let Some(filter) = key.strip_prefix("filter.") {
+            if own {
+                if let Some((name, variable)) = filter.rsplit_once('.') {
+                    redefined
+                        .entry(name.to_owned())
+                        .or_default()
+                        .insert(variable.to_owned());
                 }
-            } else if own && key.starts_with("lfs.") && !is_harmless_lfs_key(key) {
-                lfs_settings = true;
+            } else {
+                operators.insert(key.to_owned(), value.to_owned());
             }
+        } else if own && key.starts_with("lfs.") && !is_harmless_lfs_key(key) {
+            lfs_settings = true;
         }
     }
     // No lfs filter at all for a repository that steers git-lfs.
@@ -413,6 +427,14 @@ fn filter_overrides(repository: &Path) -> Result<Vec<(String, String)>> {
             }
             operators.get(&format!("filter.{name}.{variable}")).cloned()
         };
+        // Git skips `clean` when `process` is set at all, even to nothing, and
+        // an override cannot unset it. Without the operator's filter no state
+        // would be right.
+        let clean = trusted("clean").is_some_and(|command| !command.is_empty());
+        let process = trusted("process");
+        if variables.contains("process") && process.is_none() && clean {
+            return Err(Error::FilterConflict(name.escape_debug().to_string()));
+        }
         // Only what the repository sets is overridden: git reads an empty
         // `process` as present, which would also switch off `clean`.
         for variable in ["clean", "smudge", "process"] {
@@ -423,8 +445,9 @@ fn filter_overrides(repository: &Path) -> Result<Vec<(String, String)>> {
                 ));
             }
         }
-        // A required filter without a command fails the status.
-        let runs = trusted("clean").is_some() || trusted("process").is_some();
+        // A required filter without a command fails the status. Git takes
+        // `process` where there is one, and `clean` only where there is none.
+        let runs = process.map_or(clean, |command| !command.is_empty());
         let required = trusted("required").filter(|_| runs);
         overrides.push((
             format!("filter.{name}.required"),
@@ -493,30 +516,35 @@ fn observe(repository: &Path, checkpoint: Option<&Path>) -> Result<SourceGit> {
             spec.push(relative);
             spec
         });
-    let status = git(
-        repository,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-            // Finding renames reads file contents and cannot change whether
-            // the tree is dirty.
-            "--no-renames",
-            "--",
-            ".",
-        ],
-        excluded,
-        &filter_overrides(repository)?,
-    )?;
-    if !status.status.success() {
-        return Err(Error::Git("dirty state"));
+    // One status for each work tree, with that tree's own overrides. Git would
+    // run the status of a submodule itself, with the overrides of its parent,
+    // so it is told to compare only the commit that is checked out there.
+    let mut dirty = false;
+    for (index, tree) in work_trees(repository)?.iter().enumerate() {
+        let status = git(
+            tree,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignore-submodules=dirty",
+                // Finding renames reads file contents and cannot change
+                // whether the tree is dirty.
+                "--no-renames",
+                "--",
+                ".",
+            ],
+            // The checkpoint is excluded from the tree that was asked about.
+            excluded.clone().filter(|_| index == 0),
+            &filter_overrides(tree)?,
+        )?;
+        if !status.status.success() {
+            return Err(Error::Git("dirty state"));
+        }
+        dirty |= !status.stdout.is_empty();
     }
-    Ok(SourceGit {
-        commit,
-        dirty: !status.stdout.is_empty(),
-    })
+    Ok(SourceGit { commit, dirty })
 }
 
 /// One-shot synchronous observation for synchronous callers. Async ingestion
@@ -531,11 +559,20 @@ pub fn resolve(root: &Path) -> Result<Option<SourceGit>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Git for a fixture, at `directory` whatever the caller's environment
+    /// says. `cargo test` from a git hook inherits the hook's repository.
+    fn test_git(directory: &Path) -> Command {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(directory);
+        for variable in LOCATION_VARIABLES {
+            command.env_remove(variable);
+        }
+        command
+    }
+
     fn committed_fixture(root: &Path) {
         let git = |args: &[&str]| {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(root)
+            let output = test_git(root)
                 .args(["-c", "commit.gpgsign=false"])
                 .args(args)
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -672,12 +709,7 @@ mod tests {
         let tree = tempfile::tempdir().unwrap();
         assert_eq!(resolve(tree.path()).unwrap(), None);
         let run = |args: &[&str]| {
-            let output = Command::new("git")
-                .arg("-C")
-                .arg(tree.path())
-                .args(args)
-                .output()
-                .unwrap();
+            let output = test_git(tree.path()).args(args).output().unwrap();
             assert!(output.status.success(), "{output:?}");
             output
         };
@@ -716,9 +748,7 @@ mod tests {
 
     /// Run git with only the fixture's own configuration.
     fn fixture_git(root: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(root)
+        let output = test_git(root)
             .args(["-c", "commit.gpgsign=false", "-c", "user.name=Fixture"])
             .args(["-c", "user.email=fixture@example.invalid"])
             .args(args)
@@ -880,9 +910,7 @@ mod tests {
         std::fs::write(root.join("a.txt"), "content\n").unwrap();
         fixture_git(root, &["add", "."]);
         fixture_git(root, &["commit", "-qm", "fixture"]);
-        let id = Command::new("git")
-            .arg("-C")
-            .arg(root)
+        let id = test_git(root)
             .args(["rev-parse", "HEAD^{tree}"])
             .output()
             .unwrap();
@@ -1019,6 +1047,156 @@ mod tests {
 
             assert!(output.status.success(), "{output:?}");
             assert_eq!(marker.exists(), runs, "{key}");
+        }
+    }
+
+    /// Commit `content` in a new repository at `root`, with `a.txt` assigned
+    /// to the filter `upper`. `clean` is the filter used while adding.
+    fn filtered_fixture(root: &Path, content: &str, clean: &str) {
+        std::fs::create_dir_all(root).unwrap();
+        fixture_git(root, &["init", "-q"]);
+        std::fs::write(root.join(".gitattributes"), "a.txt filter=upper\n").unwrap();
+        std::fs::write(root.join("a.txt"), content).unwrap();
+        let clean = format!("filter.upper.clean={clean}");
+        fixture_git(root, &["-c", &clean, "add", "."]);
+        fixture_git(root, &["commit", "-qm", "fixture"]);
+    }
+
+    /// Run one test of this module again with another environment.
+    fn run_child(test: &str, environment: &[(&str, &OsStr)]) -> Output {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("source_git::tests::{test}"),
+                "--nocapture",
+            ])
+            .envs(environment.iter().copied())
+            .output()
+            .unwrap()
+    }
+
+    /// `includeIf.gitdir` gives a submodule other filters than its parent.
+    #[test]
+    fn each_work_tree_keeps_the_operators_own_filters() {
+        const CHILD: &str = "HADES_GIT_PER_TREE_TEST_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            assert!(!resolve(Path::new(&root)).unwrap().unwrap().dirty);
+            return;
+        }
+        let tools = tempfile::tempdir().unwrap();
+        let marker = tools.path().join("marker");
+        let run = tools.path().join("run");
+        script(&run, &format!("echo ran >> '{}'\ncat", marker.display()));
+
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let nested = root.join("nested");
+        filtered_fixture(&nested, "content\n", "cat");
+        filtered_fixture(&root, "content\n", "tr a-z A-Z");
+        let other = tools.path().join("nested.gitconfig");
+        std::fs::write(&other, "[filter \"upper\"]\n\tclean = cat\n").unwrap();
+        let global = tools.path().join("gitconfig");
+        std::fs::write(
+            &global,
+            format!(
+                "[filter \"upper\"]\n\tclean = tr a-z A-Z\n\
+                 [includeIf \"gitdir:{}/.git\"]\n\tpath = {}\n",
+                nested.display(),
+                other.display()
+            ),
+        )
+        .unwrap();
+        for repository in [&root, &nested] {
+            fixture_git(
+                repository,
+                &["config", "filter.upper.clean", run.to_str().unwrap()],
+            );
+            age(&repository.join("a.txt"));
+        }
+
+        let output = run_child(
+            "each_work_tree_keeps_the_operators_own_filters",
+            &[
+                (CHILD, root.as_os_str()),
+                ("GIT_CONFIG_GLOBAL", global.as_os_str()),
+                ("GIT_CONFIG_NOSYSTEM", OsStr::new("1")),
+            ],
+        );
+
+        assert!(output.status.success(), "{output:?}");
+        assert!(!marker.exists(), "the repository's config ran a program");
+    }
+
+    /// Every kind of change in a submodule, at any depth, makes the tree dirty.
+    #[test]
+    fn changes_inside_submodules_are_dirty() {
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().join("root");
+        let middle = root.join("middle");
+        let deep = middle.join("deep");
+        for repository in [&deep, &middle, &root] {
+            filtered_fixture(repository, "content\n", "cat");
+        }
+        let dirty = || resolve(&root).unwrap().unwrap().dirty;
+        assert!(!dirty());
+        for repository in [&middle, &deep] {
+            let file = repository.join("a.txt");
+            std::fs::write(&file, "changed\n").unwrap();
+            assert!(dirty(), "modified file in {repository:?}");
+            std::fs::write(&file, "content\n").unwrap();
+            let untracked = repository.join("new.txt");
+            std::fs::write(&untracked, "new\n").unwrap();
+            assert!(dirty(), "untracked file in {repository:?}");
+            std::fs::remove_file(&untracked).unwrap();
+            assert!(!dirty());
+        }
+        fixture_git(&deep, &["commit", "-qm", "moved", "--allow-empty"]);
+        assert!(dirty(), "another commit checked out in a submodule");
+    }
+
+    /// Git skips `clean` when `process` is set at all, and a setting cannot be
+    /// unset from outside. The operator's filter cannot be applied, so no
+    /// state is reported.
+    #[test]
+    fn a_process_filter_over_the_operators_clean_is_refused() {
+        const CHILD: &str = "HADES_GIT_PROCESS_TEST_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let error = resolve(Path::new(&root)).unwrap_err().to_string();
+            assert!(error.contains("filter.upper.process"), "{error}");
+            assert!(!error.contains("repository-command"), "{error}");
+            return;
+        }
+        for required in ["false", "true"] {
+            let tools = tempfile::tempdir().unwrap();
+            let marker = tools.path().join("marker");
+            let run = tools.path().join("repository-command");
+            script(&run, &format!("echo ran >> '{}'\ncat", marker.display()));
+            let global = tools.path().join("gitconfig");
+            std::fs::write(
+                &global,
+                format!("[filter \"upper\"]\n\tclean = tr a-z A-Z\n\trequired = {required}\n"),
+            )
+            .unwrap();
+            let tree = tempfile::tempdir().unwrap();
+            let root = tree.path();
+            filtered_fixture(root, "content\n", "tr a-z A-Z");
+            fixture_git(
+                root,
+                &["config", "filter.upper.process", run.to_str().unwrap()],
+            );
+            age(&root.join("a.txt"));
+
+            let output = run_child(
+                "a_process_filter_over_the_operators_clean_is_refused",
+                &[
+                    (CHILD, root.as_os_str()),
+                    ("GIT_CONFIG_GLOBAL", global.as_os_str()),
+                    ("GIT_CONFIG_NOSYSTEM", OsStr::new("1")),
+                ],
+            );
+
+            assert!(output.status.success(), "required={required}: {output:?}");
+            assert!(!marker.exists(), "the repository's config ran a program");
         }
     }
 }
