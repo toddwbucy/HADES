@@ -1204,6 +1204,12 @@ async fn a_forget_of_two_files_leaves_one_proposal_that_cites_both() {
         let first = read_with_parts(&pool).await;
         read(&pool, code(11, 11, 1, &["src", "lib.py"])).await;
         let second = code(11, 11, 1, &["src", "lib.py"]).to;
+        // A row that does not name its file is somebody else's, and a forget leaves it.
+        let (files_of_code, second_key) = second.split_once('/').unwrap();
+        let row = json!({"_key": second_key, "ingest_root": key(1), "home_file": key(11)});
+        crud::insert_documents(&pool, files_of_code, &[row], true)
+            .await
+            .unwrap();
         let proposal = pending_note_about(&pool, &[&first, &second]).await;
         applied(&pool, vec![went(10), went(11)]).await;
         let (_dir, files) = user_files(&pool);
