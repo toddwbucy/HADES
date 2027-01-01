@@ -590,14 +590,15 @@ fn allowed_compile_arguments(raw: &[String], cwd: &Path) -> Vec<String> {
             continue;
         }
 
-        // The joined spelling. A rest that starts with `-` is another option,
-        // such as `-include-pch`, which loads a binary file.
+        // The joined spelling. After `-include` or `-imacros`, a rest that
+        // starts with `-` is another option, such as `-include-pch`, which
+        // loads a binary file. After a directory option it is a directory name.
         let joined = PATH_OPTIONS
             .iter()
             .find_map(|option| Some((*option, arg.strip_prefix(option)?)))
             .or_else(|| Some(("--sysroot", arg.strip_prefix("--sysroot=")?)));
         if let Some((option, path)) = joined {
-            if !path.starts_with('-') {
+            if !(path.starts_with('-') && matches!(option, "-include" | "-imacros")) {
                 out.extend(path_option(option, path, cwd));
             }
             continue;
@@ -1186,6 +1187,11 @@ void f(double) {}\n";
                     "-xc",
                     "-target",
                     "x86_64-linux-gnu",
+                    "-I-generated",
+                    "-isystem-vendor",
+                    "--sysroot=-root",
+                    "-include-pch",
+                    "-imacros-pch",
                 ]),
                 cwd
             ),
@@ -1208,6 +1214,11 @@ void f(double) {}\n";
                 "-x",
                 "c",
                 "--target=x86_64-linux-gnu",
+                "-I",
+                "/build/-generated",
+                "-isystem",
+                "/build/-vendor",
+                "--sysroot=/build/-root",
             ])
         );
     }
@@ -1356,7 +1367,7 @@ void f(double) {}\n";
         let source = "int answer() { return 1; }\n";
         let file = dir.join("main.cu");
         fs::write(&file, source).unwrap();
-        let tool = tool.display();
+        let tool = tool.display().to_string();
         let victim_name = victim.display();
         let arch = "--offload-arch=native".to_string();
         fs::write(
@@ -1372,6 +1383,29 @@ void f(double) {}\n";
             vec!["--serialize-diagnostics".into(), victim_name.to_string()],
             vec!["-MJ".into(), victim_name.to_string()],
         ];
+        // A directory name that begins with a dash stays a directory name.
+        let joined = [
+            "-I",
+            "-isystem",
+            "-iquote",
+            "-idirafter",
+            "-isysroot",
+            "--sysroot=",
+        ]
+        .iter()
+        .flat_map(|option| {
+            [
+                vec![arch.clone(), format!("{option}--nvptx-arch-tool={tool}")],
+                vec![
+                    format!("{option}{arch}"),
+                    format!("{option}-fplugin={tool}"),
+                    format!("{option}-load"),
+                    format!("{option}--config={}", dir.join("flags.rsp").display()),
+                    format!("{option}-MJ{victim_name}"),
+                ],
+            ]
+        });
+        let cases: Vec<Vec<String>> = cases.into_iter().chain(joined).collect();
         for case in cases {
             fs::write(&victim, "untouched").unwrap();
             let mut arguments = vec!["clang++".to_string()];
