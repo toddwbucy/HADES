@@ -107,7 +107,7 @@ test('a way is a folder without a mark with a mark below it', () => {
 });
 
 const plan = (more = {}) => ({plan:'p1', map:{add:0, take_off:0}, embed:{files:0, bytes:0},
-  remove:{unmapped:0, not_embedded:0, gone:0, linked:0}, way:[], notes:[], ...more});
+  remove:{unmapped:0, not_embedded:0, gone:0, linked:0}, linked:[], way:[], notes:[], ...more});
 
 test('the line To do', () => {
   assert.equal(M.todo(plan({map:{add:3, take_off:0}, embed:{files:45, bytes:54e6}}), true),
@@ -153,7 +153,7 @@ async function load(server = {}, {key = 'k'.repeat(64)} = {}) {
   const location = {origin:'http://127.0.0.1:4321', pathname:'/folders', search:''};
   const routes = {
     start:() => ({database:'notes_kb', graphs:[], collections:[]}),
-    marks:() => ({marks:marks(), missing:[], by_type:[], first:false, run:null}),
+    marks:() => ({marks:marks(), missing:[], by_type:[], other_disks:[], first:false, run:null}),
     list:({at}) => ({at, rows:TREE[at] || [], files:at ? 1 : 7, left_out:0}),
     plan:() => plan(),
     ingest:() => ({run:run()}),
@@ -301,7 +301,7 @@ test('a name with markup, quotes, a break and a right-to-left mark is text only'
 
 test('the checkboxes show what is inherited, and the words say what waits', async () => {
   const page = await load({
-    marks:() => ({marks:marks({mapped:['Documents'], embedded:['Documents']}), missing:[], by_type:['Documents/letters'], run:null}),
+    marks:() => ({marks:marks({mapped:['Documents'], embedded:['Documents']}), other_disks:[], missing:[], by_type:['Documents/letters'], run:null}),
     list:({at}) => ({at, files:0, left_out:0, rows:at
       ? [row('Documents/papers', {stored:'embedded', waiting:3}), row('Documents/letters', {stored:'embedded'})]
       : [row('Documents', {stored:'embedded', has_folders:true}), row('Pictures', {stored:'mapped'}), row('Projects', {other_disk:true})]}),
@@ -440,7 +440,7 @@ for (const [what, field, box, sent] of [['gone files', 'gone', 'gone-box', 'remo
 test('the first Ingest is announced, and saves the marks even with nothing to count', async () => {
   let first = true;
   const page = await load({
-    marks:() => ({marks:marks({mapped:['Documents']}), missing:[], by_type:[], first, run:null}),
+    marks:() => ({marks:marks({mapped:['Documents']}), other_disks:[], missing:[], by_type:[], first, run:null}),
     ingest:() => { first = false; return {run:run({running:false, part:'done'})}; },
   });
   assert.equal(page.$('first').hidden, false);
@@ -467,6 +467,29 @@ test('a folder on another disk is not ticked by the folder above, and keeps its 
   assert.deepEqual(page.sent('plan').at(-1).body.marks.mapped, ['Documents', 'Documents/disk']);
 });
 
+test('an entry of a folder on another disk is kept before it was listed', async () => {
+  const page = await load({marks:() => ({marks:marks({mapped:['Documents/disk']}), missing:[], by_type:[],
+    other_disks:['Documents/disk'], first:false, run:null})});
+  await page.tick('Map Documents'); await page.wait(400);
+  assert.deepEqual(page.sent('plan').at(-1).body.marks.mapped, ['Documents/disk', 'Documents']);
+});
+
+test('the linked documents are named in the question, and the rest counted', async () => {
+  const linked = ['Documents/<b>a</b>.pdf', 'Documents/c d.md'];
+  const page = await load({plan:() => plan({linked, remove:{unmapped:0, not_embedded:0, gone:0, linked:7}})});
+  await page.press('ingest');
+  const names = page.$('links-list').all().filter(n => n.tag === 'bdi');
+  assert.deepEqual(names.map(n => n.textContent), linked);
+  assert.ok(names.every(n => !n.children.length));
+  assert.match(page.text('links-list'), /and 5 more/);
+});
+
+test('with every linked document named, the question says of no more', async () => {
+  const page = await load({plan:() => plan({linked:['a.md'], remove:{unmapped:0, not_embedded:0, gone:0, linked:1}})});
+  await page.press('ingest');
+  assert.equal(page.text('links-list'), 'a.md');
+});
+
 test('files that could not be read are counted on the row', async () => {
   const page = await load({list:({at}) => ({at, files:0, left_out:0, rows:[row('Documents', {failed:3}), row('Pictures', {failed:1})]})});
   assert.match(page.rowOf('Documents').textContent, /3 files could not be read/);
@@ -474,7 +497,7 @@ test('files that could not be read are counted on the row', async () => {
 });
 
 test('the notes of a run are shown as text', async () => {
-  const page = await load({marks:() => ({marks:marks(), missing:[], by_type:[], first:false,
+  const page = await load({marks:() => ({marks:marks(), other_disks:[], missing:[], by_type:[], first:false,
     run:run({running:false, part:'done', notes:['<b>2 files</b> were skipped.']})})});
   assert.match(page.text('run'), /<b>2 files<\/b> were skipped\./);
 });
@@ -483,7 +506,7 @@ test('a refused Ingest during another one shows the running job', async () => {
   let saved = marks();
   const steps = [run({part:'read'}), run({running:false, part:'done'})];
   const page = await load({
-    marks:() => ({marks:saved, missing:[], by_type:[], first:false, run:null}),
+    marks:() => ({marks:saved, other_disks:[], missing:[], by_type:[], first:false, run:null}),
     plan:() => plan({map:{add:1, take_off:0}}),
     ingest:() => ({status:409, body:{code:'RUNNING', error:'one is running'}}),
     run:() => ({run:steps.shift()}),
@@ -523,7 +546,7 @@ test('a run shows its part, count and failures, and locks the marks until it end
   ];
   let saved = marks();
   const page = await load({
-    marks:() => ({marks:saved, missing:[], by_type:[], run:null}),
+    marks:() => ({marks:saved, other_disks:[], missing:[], by_type:[], run:null}),
     plan:({marks:m}) => m.mapped.length && !saved.mapped.length ? plan({map:{add:1, take_off:0}}) : plan(),
     ingest:() => { saved = marks({mapped:['Documents']}); return {run:run()}; },
     run:() => ({run:steps.shift()}),
@@ -557,7 +580,7 @@ test('a run shows its part, count and failures, and locks the marks until it end
 });
 
 test('a page opened during a run shows it and asks for no plan', async () => {
-  const page = await load({marks:() => ({marks:marks(), missing:[], by_type:[], run:run({total:null, done:12, part:'map'})})});
+  const page = await load({marks:() => ({marks:marks(), other_disks:[], missing:[], by_type:[], run:run({total:null, done:12, part:'map'})})});
   assert.match(page.text('run'), /Bringing the map up to date/);
   assert.match(page.text('run'), /12 so far/);
   assert.equal(page.box('Map Documents').disabled, true);
@@ -584,7 +607,7 @@ test('a run that failed keeps the marks of this page', async () => {
 test('while the viewer does not answer during a run, the page asks again', async () => {
   let calls = 0;
   const page = await load({
-    marks:() => ({marks:marks(), missing:[], by_type:[], run:run()}),
+    marks:() => ({marks:marks(), other_disks:[], missing:[], by_type:[], run:run()}),
     run:() => { if (!calls++) throw new Error('gone'); return {run:run({done:3})}; },
   });
   await page.wait(1000);
@@ -628,7 +651,7 @@ test('a 401 says to open the link again', async () => {
   assert.match(page.text('notice'), /open the link/i);
   assert.equal(page.sent('marks').length, 0);
   const later = await load({
-    marks:() => ({marks:marks(), missing:[], by_type:[], run:run()}),
+    marks:() => ({marks:marks(), other_disks:[], missing:[], by_type:[], run:run()}),
     run:() => ({status:401, body:'no'}),
   });
   await later.wait(5000);
@@ -638,7 +661,7 @@ test('a 401 says to open the link again', async () => {
 
 test('a mark on a folder that is gone is shown and can be taken off', async () => {
   const page = await load({
-    marks:() => ({marks:marks({mapped:['Old stuff'], embedded:['Old stuff']}), missing:['Old stuff'], by_type:[], run:null}),
+    marks:() => ({marks:marks({mapped:['Old stuff'], embedded:['Old stuff']}), other_disks:[], missing:['Old stuff'], by_type:[], run:null}),
   });
   assert.equal(page.$('missing').hidden, false);
   assert.match(page.text('missing'), /Old stuff.*not there/s);

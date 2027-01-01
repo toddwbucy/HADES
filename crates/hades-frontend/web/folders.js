@@ -300,6 +300,10 @@
     $('links-box').checked = false;
     $('links-text').textContent = linked ? `${many(linked, 'document stays', 'documents stay')} because of a link.` : '';
     $('answer-yes').textContent = removes(plan) ? 'Yes, ingest and remove' : 'Ingest';
+    const items = plan.linked.map(place => { const item = el('li'); item.append(name(place)); return item; });
+    const more = linked - items.length;
+    if (more > 0) items.push(el('li', '', `and ${more} more`));
+    $('links-list').replaceChildren(...items);
     $('question').hidden = false;
     $('answer-no').focus();
   }
@@ -434,6 +438,8 @@
     if (!keep) state.marks = answer.marks;
     state.missing = answer.missing;
     state.byType = answer.by_type;
+    // Known before they are listed, so that a mark above leaves their entries.
+    for (const place of answer.other_disks) state.apart.add(place);
     state.first = answer.first;
     return answer.run;
   }

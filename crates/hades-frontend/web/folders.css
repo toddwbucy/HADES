@@ -39,3 +39,4 @@ footer { position:sticky; bottom:0; max-height:70vh; overflow-y:auto; background
 .part { font-weight:600; }
 .summary { white-space:pre-wrap; overflow-wrap:anywhere; }
 .unseen { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+#links-list { max-height:25vh; overflow-y:auto; margin-bottom:8px; }
