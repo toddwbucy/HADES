@@ -156,8 +156,10 @@ file or a search hit, and double-click a node to add what it connects to.
 
 The context tray copies bounded node/edge references and excerpts for an agent.
 A copied view link reopens a selected object until the viewer restarts on another
-port. The page is read-only. See
-[Knowledge workspace](docs/frontend-workspace.md) for controls and limits.
+port. The graph page only reads. **Choose folders** opens a screen that puts folders
+of your home into the graph; see
+[Choose your folders](docs/frontend-workspace.md#choose-your-folders-on-the-page).
+See [Knowledge workspace](docs/frontend-workspace.md) for controls and limits.
 
 ### Read and review a document
 

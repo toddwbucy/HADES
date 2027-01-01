@@ -141,7 +141,8 @@ in the database and stays, and the daemon and the two MCP tools work as before. 
 
 ## Current graph-workspace boundaries
 
-The page reads and never writes. Editing, embedding submission, job progress, durable
+The reading page never writes. Only [the folder screen](#choose-your-folders-on-the-page)
+does. Editing in the graph, durable
 conversation sessions, automatic agent notifications, and live change subscriptions
 remain future work. Copying a reference does not trigger agent execution. Reload the
 page to see changes made elsewhere; the map then starts from the address bar's object.
@@ -162,6 +163,106 @@ limits](viewer-limits.md). The page's texts for a refusal:
 | This database has no index for finding the passages of a document or file. | the operator applies a schema file to the database, `config/schemas/codebase.yaml` or, with a home map, `config/schemas/home.yaml`. Until then a search hit opens its document, and no text can be read |
 | This is too large to show here. | the reply is over the endpoint's limit |
 | a text with a code in brackets, such as `(REFUSED)` | the endpoint's own answer. Ask the backend's operator |
+
+## Choose your folders on the page
+
+This page is for choosing what goes into your graph. You do not need the commands
+below for it.
+
+**Open it**
+
+1. Start the viewer and open the link, as in [Start the workspace](#start-the-workspace).
+2. Press **Choose folders**, at the top of the page.
+
+You see the folders of your home folder. Press **▶** to see the folders inside one.
+Tick **Show hidden folders** to see the ones whose name starts with a dot.
+
+**Mark**
+
+Each folder has two boxes.
+
+- **Map** puts the names into your graph. No file content is sent.
+- **Embed** also sends the files and reads them, so that search finds them.
+
+A mark counts for all that is inside the folder. You can take one folder out again:
+untick its box. A hidden folder, and a folder on another disk, takes no mark from
+above. Tick it on its own. Without its own tick, and with no tick inside it, not
+even its name goes in. With a tick only inside it, its name goes in, and not the
+files directly in it.
+
+Nothing happens while you tick. The line at the bottom, **To do**, says what would
+happen.
+
+Your first Ingest makes the map hold **only** what you marked. What was on the map
+before and has no mark comes off it. The page asks you first. A folder that your
+settings file lists as `closed` keeps its name there. One whose name starts with a
+dot does not: it comes off too.
+
+**Ingest**
+
+Press **Ingest**. When something would be removed, a question opens.
+
+The number of files in the question can be a little too high, never too low.
+
+- **No, go back** changes nothing.
+- **Yes, ingest and remove** does it. **It is permanent. Only a backup brings it back.**
+  See [Deleting is permanent](#deleting-is-permanent).
+
+The question can have two more boxes. Both are off until you tick them.
+
+- **Remove the gone files too**: files that you deleted on your disk, and that the
+  database still holds.
+- **Remove these documents too, with their links**: documents that stay because
+  somebody linked to them. When the file of such a document is gone from your disk,
+  tick **both** boxes.
+
+You can close the page while Ingest runs. It goes on while the viewer runs.
+While the files are read, it shows how many are done, such as **12 of 38**. A file
+that cannot be read is counted only at the end.
+If the viewer is stopped in the middle, look at the **Embed** marks again before
+the next Ingest.
+
+**At the end**
+
+A line says what happened, for example: **Mapped 12 folders and 6 files. Read 3
+files.** When less was removed than the question said, the line says why.
+
+**Marks that changed somewhere else**
+
+The page may say **The marks were changed somewhere else**. Another tab, a command or
+your settings file saved them after this page loaded. The page now shows what is saved.
+Your ticks that were not saved are gone. Tick again.
+
+**Too many choices**
+
+One database holds at most 500 **Embed** choices. Tick a folder higher up, and untick
+fewer folders inside it.
+
+**A mark on a folder that is not there**
+
+The page lists it. If it is on a disk that is not connected, connect it first.
+Else press **Take the mark off**.
+
+**Folders that you cannot mark**
+
+- A folder that your settings file names as `private` or `closed`.
+- A folder that holds keys: `.ssh`, `.gnupg`, `.aws`, `.kube`, `.password-store`,
+  `.local/share/keyrings`, `.mozilla` and `.config/hades`.
+- `.claude`, except its `plans` folder and the `memory` folder of each project.
+- Build output and ignored folders, such as `node_modules`.
+- A folder that cannot be read.
+
+One limit: a folder with keys that was never under a mark, and that you rename or
+move into a marked folder, is not recognised.
+
+**Where your marks are kept**
+
+The **Map** marks are two lists in your [settings file](#what-is-private-the-settings-file):
+`mapped` and `not_mapped`. The page writes them at Ingest and keeps the file of
+before as `map.yaml.before`. `hades-viewer map` follows the same two lists. The
+**Embed** marks are kept in your database, as with `map choose`.
+
+**To leave this screen out**, start with `hades-viewer serve --no-folders`.
 
 ## Map the home folder
 
@@ -299,7 +400,9 @@ copies of the files that you uploaded.
   `.config` is mapped too and shows nothing but `app`.
 - `__pycache__`, `node_modules`, `target`, `venv`, `dist` and `build` are closed.
 - A folder on another file system, such as a second disk, is closed, unless `open` names
-  that folder itself. A btrfs subvolume counts as one. Below such a folder the map stays
+  that folder itself. With the list `mapped`, as the [folder screen](#choose-your-folders-on-the-page)
+  writes it, such a folder needs its own entry there: without one, and with none below
+  it, not even its name goes. A btrfs subvolume counts as one. Below such a folder the map stays
   on its disk, so a disk that is mounted deeper down needs an entry of its own.
   **While an opened disk is not mounted, its folder is empty**, and a run takes what it
   held off the map, or stops when that is [more than half of the map](#when-a-run-stops).

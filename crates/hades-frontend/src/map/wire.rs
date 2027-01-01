@@ -88,7 +88,7 @@ impl StoredRow {
 }
 
 /// The whole stored map at one revision, the home folder's own row left out.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Stored {
     pub revision: u64,
     pub rows: Vec<StoredRow>,

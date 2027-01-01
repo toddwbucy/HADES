@@ -8,7 +8,7 @@ use std::fmt;
 
 use serde_json::Value;
 
-use super::settings::Settings;
+use super::settings::{KeyWay, Place, Settings, claude_place, holds_keys};
 use super::walk::{Entry, Kind, Verdict, Walk, goes_only_on, join, on_the_way, verdict};
 use super::wire::{
     ROOT_KEY, RowKind, Stored, StoredRow, add_op, back_op, change_op, gone_op, move_op,
@@ -24,7 +24,8 @@ pub struct Plan {
     /// The folders that could not be read this time and keep their rows.
     pub kept: Vec<Kept>,
     /// How many of the rows that go are listed as private in the settings now,
-    /// or are inside a folder that is private or closed there.
+    /// or are inside a folder that is private or closed there. A folder without a
+    /// mark, once `mapped` is written, is as a private one here and below.
     pub by_settings: u64,
     /// How many files that were read are gone once the plan is applied, and not
     /// because of the settings: those keep their reading.
@@ -331,6 +332,8 @@ pub fn diff(
     hashes: &HashMap<usize, String>,
     new_key: &mut dyn FnMut() -> String,
 ) -> Result<Plan, WalkChanged> {
+    // Where another disk starts on the way to a mark, as the walk had it.
+    let settings = &*settings.with_marked(&walk.marked);
     let entries = &walk.entries;
     let mut identities: HashMap<Identity<'_>, usize> = HashMap::with_capacity(entries.len());
     let mut folders = HashSet::new();
@@ -469,7 +472,8 @@ struct Judged {
     /// They stay as they are, and so do the folders they are in.
     kept: HashSet<usize>,
     kept_in: Vec<Kept>,
-    /// How many go because of the settings: see [`Plan::by_settings`].
+    /// How many go because the settings make them private or closed: see
+    /// [`Plan::by_settings`].
     by_settings: u64,
     /// The rows that the settings take off the map, and why: `private` or `closed`.
     /// Also rows that are gone already, because they hold a name.
@@ -532,26 +536,84 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
         let identity = (start_entry.dev, start_entry.ino);
         let mut by_settings = closed == Some("settings") || walk.marked.closed.contains(&identity);
         let mut reason = "closed";
-        if above.is_some_and(|folder| was_in_hidden(walk, rows, &entry_of, folder)) {
-            (stays, by_settings) = (false, true);
+        // Apart from private and closed: a row that only loses its mark counts for
+        // the stop, because one misspelled entry of `mapped` does that to a tree.
+        let mut unmarked = false;
+        let was = above.and_then(|folder| was_in_hidden(walk, rows, &entry_of, folder, &way));
+        if let Some(was) = was {
+            stays = false;
+            by_settings |= was != Was::Unmarked;
+            unmarked |= was == Was::Unmarked;
+            if was == Was::Private {
+                reason = "private";
+            }
+        }
+        // The folders that the walk met on the way down, and then those of the rows.
+        let mut walked_way = Vec::new();
+        let mut at_entry = Some(start);
+        while let Some((index, parent)) = at_entry.and_then(|at| {
+            let entry = &walk.entries[at];
+            Some((at, entry.parent?))
+        }) {
+            walked_way.push(index);
+            at_entry = Some(parent);
+        }
+        let mut keys = KeyWay::default();
+        let mut allowed = Place::On;
+        let mut enter = |name: &str, identity| {
+            if allowed != Place::Off {
+                let marked = &walk.marked;
+                (keys, allowed) = keys.enter(&marked.keys, &marked.claude, identity, name);
+            }
+            allowed
+        };
+        let mut held = Place::On;
+        for &index in walked_way.iter().rev() {
+            let entry = &walk.entries[index];
+            held = enter(&entry.name, Some((entry.dev, entry.ino)));
         }
         for &step in way.iter().rev() {
             let row = &rows.rows[step];
+            let inside = held;
+            if row.kind == RowKind::Folder {
+                let known = stored_identity(row).map(|(dev, ino, _)| (dev, ino));
+                held = enter(&row.name, known);
+            }
+            // A file goes only from a folder that has its mark: one that has become
+            // the way to a mark keeps its name and none of its files.
+            let mut only_way_file =
+                row.kind == RowKind::File && settings.place(&place) != Place::On;
             place = join(&place, &row.name);
+            only_way_file |= row.kind == RowKind::File && settings.place(&place) == Place::Way;
             let is_in = |list: &[(u64, u64)]| {
                 stored_identity(row)
                     .is_some_and(|(dev, ino, btime)| walk.marked.holds(list, (dev, ino), btime))
             };
-            let private = is_in(&walk.marked.private);
+            let off = settings.place(&place) == Place::Off;
+            let not_mapped = is_in(&walk.marked.not_mapped) && settings.place(&place) != Place::Way;
+            // A folder that holds keys, by its name or its identity, goes as a
+            // private one, and so does a file that only its way holds.
+            let holds = settings.mapped.is_some()
+                && holds_keys(&place)
+                && settings.place(&place) != Place::Way;
+            let keyed = match row.kind {
+                RowKind::Folder => held == Place::Off,
+                RowKind::File => inside != Place::On,
+            };
+            let private =
+                is_in(&walk.marked.private) || settings.private.contains(&place) || holds || keyed;
+            let lost = only_way_file || not_mapped || off;
             let closed = step != at && is_in(&walk.marked.closed);
             // Not on another file system, as far as anyone knows.
             let verdict = verdict(&row.name, &place, 0, 0, settings);
-            if private || matches!(verdict, Verdict::Private) {
+            if private || lost || matches!(verdict, Verdict::Private) {
                 reason = "private";
             }
+            unmarked |= lost;
+            stays &= !lost && !matches!(verdict, Verdict::Private);
             match verdict {
                 _ if private || closed => (stays, by_settings) = (false, true),
-                Verdict::Private => (stays, by_settings) = (false, true),
+                Verdict::Private => {}
                 Verdict::Closed(reason) if step != at => {
                     stays = false;
                     by_settings |= reason == "settings";
@@ -562,7 +624,7 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
             stays &= !only_way || on_the_way(&place, settings);
             only_way = goes_only_on(only_way, &row.name, &place, settings);
         }
-        if by_settings && !stays {
+        if (by_settings || unmarked) && !stays {
             judged.withheld.insert(at, reason);
         }
         if !present {
@@ -587,37 +649,67 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
     judged
 }
 
+/// What [`was_in_hidden`] found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Was {
+    Private,
+    Closed,
+    /// A folder of `not_mapped`.
+    Unmarked,
+}
+
 /// Whether what the map holds in the matched row `folder` is now in a private or
 /// closed folder. A new folder that took the place of a renamed one has its row,
 /// and what the row holds went with the renamed one.
+///
+/// A folder that holds keys counts as a private one. `way` are the rows from the one that is
+/// asked about up to below `folder`, which [`claude_place`] judges by their names
+/// when a folder above them is `.claude` now.
 fn was_in_hidden(
     walk: &Walk,
     rows: &Rows<'_>,
     entry_of: &HashMap<usize, usize>,
     folder: usize,
-) -> bool {
+    way: &[usize],
+) -> Option<Was> {
     let mut at = Some(folder);
+    // The names below `at`, the deepest first.
+    let name = |row: &usize| rows.rows[*row].name.as_str();
+    let mut below: Vec<&str> = way.iter().map(name).collect();
     // A map with a ring in it is not walked for ever.
     for _ in 0..=rows.rows.len() {
-        let Some(folder) = at else {
-            return false;
-        };
+        let folder = at?;
         let row = &rows.rows[folder];
         if let Some((dev, ino, btime)) = stored_identity(row) {
             let marked = &walk.marked;
             let is_in = |list| marked.holds(list, (dev, ino), btime);
-            if is_in(&marked.private) || is_in(&marked.closed) {
-                return true;
+            if is_in(&marked.private) || marked.keys.contains(&(dev, ino)) {
+                return Some(Was::Private);
+            }
+            if is_in(&marked.closed) {
+                return Some(Was::Closed);
+            }
+            if marked.claude.contains(&(dev, ino)) {
+                let down: Vec<&str> = below.iter().rev().copied().collect();
+                if claude_place(&down) != Place::On {
+                    return Some(Was::Private);
+                }
             }
             // The walk met this very folder, so it is in nothing that is hidden.
             let entry = entry_of.get(&folder).map(|entry| &walk.entries[*entry]);
             if entry.is_some_and(|entry| (entry.dev, entry.ino) == (dev, ino)) {
-                return false;
+                return None;
+            }
+            // Only for one that the walk did not meet: a folder that is not mapped
+            // can be the way to a mark, and what was deleted there keeps its text.
+            if is_in(&marked.not_mapped) {
+                return Some(Was::Unmarked);
             }
         }
+        below.push(&row.name);
         at = rows.by_key.get(row.parent.as_str()).copied();
     }
-    false
+    None
 }
 
 /// Whether the folder at `place` is open only as the way down to an opened one.

@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 
 use super::report::plain;
 use super::run::{MapBackend, read_whole_map};
-use super::settings::Settings;
+use super::settings::{Place, Settings};
 use super::wire::key_at;
+use super::wire::{ROOT_KEY, RowKind};
 
 /// What the person asked for, on the folders and files that they named.
 #[derive(Debug, Default)]
@@ -65,18 +66,57 @@ pub(crate) async fn choose<B: MapBackend>(
         let mut places = Vec::new();
         for (names, number) in paths.iter().zip(1..) {
             let private = is_private(settings, names);
-            // One that was chosen before it became private can still be taken back.
+            // A folder that is only the way holds nothing that could be read, and a
+            // choice on the home folder would cover every mark.
+            let mut unmarked = settings.place(&names.join("/")) != Place::On;
+            // Known by identity, so also under another name.
+            let mut at = ROOT_KEY;
+            let way = names.iter().map_while(|name| {
+                let row = stored
+                    .rows
+                    .iter()
+                    .find(|row| row.present && row.parent == at && row.name == *name)?;
+                at = &row.key;
+                let identity = row.dev.parse().ok().zip(row.ino.parse().ok());
+                Some((row.kind, name.as_str(), identity))
+            });
+            let way: Vec<_> = way.collect();
+            // A file is read only from a folder that has its mark, also when
+            // `mapped` names the file itself.
+            let last = way.get(names.len().wrapping_sub(1));
+            if last.is_some_and(|(kind, ..)| *kind == RowKind::File) {
+                unmarked |= settings.place(&names[..names.len() - 1].join("/")) != Place::On;
+            }
+            let folders = way
+                .into_iter()
+                .filter(|(kind, ..)| *kind == RowKind::Folder);
+            let held = settings.key_place(folders.map(|(_, name, known)| (name, known)));
+            anyhow::ensure!(
+                asked.remove || held != Place::Off,
+                "path {number} holds keys, so it cannot be chosen"
+            );
+            // One that was chosen before it became private, or lost its mark, can
+            // still be taken back.
             anyhow::ensure!(
                 asked.remove || !private,
                 "path {number} is private in your settings, so it cannot be chosen"
             );
-            let key = key_at(&stored, names).with_context(|| match private {
-                true => format!("path {number} is private in your settings, and not in the map"),
-                false => format!(
-                    "'{}' is not in the stored map. Run `hades-viewer map` first, or look \
-                     whether it is hidden, ignored or in a closed folder",
-                    plain(&names.join("/"))
-                ),
+            anyhow::ensure!(
+                asked.remove || !unmarked,
+                "path {number} has no mark in your settings, so it cannot be chosen"
+            );
+            let key = key_at(&stored, names).with_context(|| {
+                if private {
+                    format!("path {number} is private in your settings, and not in the map")
+                } else if unmarked {
+                    format!("path {number} has no mark in your settings, and is not in the map")
+                } else {
+                    format!(
+                        "'{}' is not in the stored map. Run `hades-viewer map` first, or look \
+                         whether it is hidden, ignored or in a closed folder",
+                        plain(&names.join("/"))
+                    )
+                }
             })?;
             let mut place = json!({"node": key});
             if !asked.remove {
@@ -278,5 +318,100 @@ mod tests {
             *backend.chooses.borrow(),
             [json!({"remove": [{"node": key}]})]
         );
+    }
+
+    #[tokio::test]
+    async fn a_place_without_a_mark_is_refused_as_a_private_one_is() {
+        let (_dir, backend) = mapped().await;
+        let settings = Settings {
+            mapped: Some(vec!["Papers".into()]),
+            not_mapped: vec!["Papers/deep".into()],
+            ..Settings::default()
+        };
+        for path in [
+            "Papers/deep",
+            "Papers/deep/a.pdf",
+            "caf\u{e9} projects",
+            "Papers/.no",
+        ] {
+            let paths = [names(path)];
+            let asked = Choosing::default();
+            let error = choose(&backend, &settings, &paths, &asked).await;
+            let error = format!("{:#}", error.unwrap_err());
+            assert!(error.contains("path 1 has no mark"), "{error}");
+            assert!(!error.contains(path), "{error}");
+        }
+        assert!(backend.chooses.borrow().is_empty());
+        // A choice from before it lost its mark can still be taken back.
+        let remove = Choosing {
+            remove: true,
+            ..Choosing::default()
+        };
+        let paths = [names("Papers/deep")];
+        choose(&backend, &settings, &paths, &remove).await.unwrap();
+        let paths = [names("Papers/a.pdf"), names("Papers")];
+        let asked = Choosing::default();
+        choose(&backend, &settings, &paths, &asked).await.unwrap();
+    }
+
+    /// Nothing is read of a folder that is only the way, and a choice on the home
+    /// folder would cover every mark.
+    #[tokio::test]
+    async fn a_folder_on_the_way_cannot_be_chosen() {
+        let (_dir, backend) = mapped().await;
+        let settings = Settings {
+            mapped: Some(vec!["Papers/deep".into()]),
+            ..Settings::default()
+        };
+        for paths in [[names("Papers")], [Vec::new()]] {
+            let asked = Choosing::default();
+            let error = choose(&backend, &settings, &paths, &asked).await;
+            let error = format!("{:#}", error.unwrap_err());
+            assert!(error.contains("path 1 has no mark"), "{error}");
+        }
+        assert!(backend.chooses.borrow().is_empty());
+        let asked = Choosing::default();
+        let paths = [names("Papers/deep")];
+        choose(&backend, &settings, &paths, &asked).await.unwrap();
+    }
+
+    /// Mapped before it turned out to hold keys.
+    #[tokio::test]
+    async fn a_folder_with_the_identity_of_a_key_folder_cannot_be_chosen() {
+        let (dir, backend) = mapped().await;
+        std::os::unix::fs::symlink("Papers/deep", dir.path().join(".ssh")).unwrap();
+        let settings = Settings {
+            mapped: Some(vec!["Papers".into()]),
+            ..Settings::default()
+        };
+        let marked = settings.check_folders(dir.path()).unwrap();
+        let settings = settings.with_marked(&marked);
+        for path in ["Papers/deep", "Papers/deep/a.pdf"] {
+            let paths = [names(path)];
+            let error = choose(&backend, &settings, &paths, &Choosing::default()).await;
+            let error = format!("{:#}", error.unwrap_err());
+            assert!(error.contains("path 1 holds keys"), "{error}");
+            assert!(!error.contains("deep"), "{error}");
+        }
+        assert!(backend.chooses.borrow().is_empty());
+        let paths = [names("Papers/a.pdf")];
+        choose(&backend, &settings, &paths, &Choosing::default())
+            .await
+            .unwrap();
+    }
+
+    /// An entry of `mapped` that names a file gives nothing that could be read.
+    #[tokio::test]
+    async fn a_file_that_mapped_names_in_a_folder_without_a_mark_cannot_be_chosen() {
+        let (_dir, backend) = mapped().await;
+        let settings = Settings {
+            mapped: Some(vec!["Papers/deep".into(), "Papers/a.pdf".into()]),
+            ..Settings::default()
+        };
+        let paths = [names("Papers/a.pdf")];
+        let error = choose(&backend, &settings, &paths, &Choosing::default()).await;
+        let error = format!("{:#}", error.unwrap_err());
+        assert!(error.contains("path 1 has no mark"), "{error}");
+        assert!(backend.chooses.borrow().is_empty());
     }
 }

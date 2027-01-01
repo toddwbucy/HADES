@@ -13,7 +13,7 @@ use anyhow::Context;
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use rustix::io::Errno;
 
-use super::settings::{Marked, Settings, identity};
+use super::settings::{KeyWay, Marked, Place, Settings, identity};
 use super::walk::{Kind, Verdict, Walk, goes_only_on, join, stamp, verdict};
 
 /// Why a file was not opened.
@@ -107,26 +107,44 @@ pub(crate) fn open_entry(root: &OwnedFd, walk: &Walk, entry: usize) -> Result<Fi
 /// Whether these settings let the walk's entry leave the machine: the rules by
 /// which a walk would record it, but for the ignore files, which promise nothing.
 fn may_leave(walk: &Walk, entry: usize, settings: &Settings, marked: &Marked) -> bool {
+    let settings = &*settings.with_marked(marked);
     let mut above_dev = walk.entries[0].dev;
     let mut rel = String::new();
     let mut only_the_way = false;
+    // What the marks say of the folder that holds the file.
+    let mut inside = settings.place("");
+    let mut keys = KeyWay::default();
     for index in way_to(walk, entry) {
         let seen = &walk.entries[index];
         rel = join(&rel, &seen.name);
         if !matches!(seen.kind, Kind::Folder { .. }) {
+            // Not one that is only the way to a mark either.
+            if settings.place(&rel) != Place::On {
+                return false;
+            }
             break;
         }
         let known = (seen.dev, seen.ino);
         if marked.private.contains(&known)
             || marked.closed.contains(&known)
+            || (marked.not_mapped.contains(&known) && settings.place(&rel) != Place::Way)
             || verdict(&seen.name, &rel, seen.dev, above_dev, settings) != Verdict::Open
         {
             return false;
         }
+        let allowed;
+        (keys, allowed) = keys.enter(&marked.keys, &marked.claude, Some(known), &seen.name);
+        if allowed == Place::Off {
+            return false;
+        }
         above_dev = seen.dev;
         only_the_way = goes_only_on(only_the_way, &seen.name, &rel, settings);
+        inside = match allowed {
+            Place::On => settings.place(&rel),
+            other => other,
+        };
     }
-    !only_the_way
+    !only_the_way && inside == Place::On
 }
 
 /// The one door through which a file leaves the machine.
@@ -195,7 +213,7 @@ impl<'a> Gate<'a> {
 mod tests {
     use std::fs;
     use std::io::Read;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{MetadataExt as _, symlink};
 
     use super::super::testing::{Locked, in_time, is_superuser, make_pipe, put};
     use super::super::walk::walk_for_tests;
@@ -422,5 +440,198 @@ mod tests {
         assert!(!may("disk/code/x.md", &[]));
         assert!(!may("disk/deep/x.md", &["disk"]));
         assert!(may("disk/deep/x.md", &["disk", "disk/deep"]));
+    }
+
+    /// The settings of the moment, as for a private folder.
+    #[test]
+    fn a_file_of_a_folder_that_lost_its_mark_is_withheld() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["a/b/x.md", "a/y.md"] {
+            put(dir.path(), path, "text");
+        }
+        let list = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        let with = |mapped: &[&str], not_mapped: &[&str]| Settings {
+            mapped: Some(list(mapped)),
+            not_mapped: list(not_mapped),
+            ..Settings::default()
+        };
+        let walk = walk_for_tests(dir.path(), &with(&["a"], &[])).unwrap();
+        for (path, now, refused) in [
+            ("a/b/x.md", with(&["a"], &[]), false),
+            ("a/b/x.md", with(&[], &[]), true),
+            ("a/b/x.md", with(&["a"], &["a/b"]), true),
+            ("a/y.md", with(&["a"], &["a/b"]), false),
+            // Now only the way down to a marked folder.
+            ("a/y.md", with(&["a/b"], &[]), true),
+            ("a/b/x.md", with(&["a/b"], &[]), false),
+        ] {
+            let marked = now.check_folders(dir.path()).unwrap();
+            let may = may_leave(&walk, entry(&walk, path), &now, &marked);
+            assert_eq!(!may, refused, "{path}");
+        }
+        // By its identity, under another name.
+        let folder = &walk.entries[entry(&walk, "a/b")];
+        let marked = Marked {
+            not_mapped: vec![(folder.dev, folder.ino)],
+            ..Marked::default()
+        };
+        let file = entry(&walk, "a/b/x.md");
+        assert!(!may_leave(&walk, file, &with(&["a"], &[]), &marked));
+    }
+
+    /// The settings are read again before each file.
+    #[test]
+    fn a_not_mapped_folder_that_goes_away_stops_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["a/b/x.md", "a/y.md"] {
+            put(dir.path(), path, "text");
+        }
+        let now = || {
+            Ok(Settings {
+                mapped: Some(vec!["a".into()]),
+                not_mapped: vec!["a/b".into()],
+                ..Settings::default()
+            })
+        };
+        let walk = walk_for_tests(dir.path(), &now().unwrap()).unwrap();
+        let gate = Gate::new(dir.path(), &walk, &now).unwrap();
+        let file = entry(&walk, "a/y.md");
+        assert!(gate.open(file).unwrap().is_ok());
+        fs::rename(dir.path().join("a/b"), dir.path().join("a/c")).unwrap();
+        let error = format!("{:#}", gate.open(file).unwrap_err());
+        assert!(error.contains("entry 1 of not_mapped"), "{error}");
+        assert!(!gate.may_be_named(file));
+    }
+
+    /// An entry of `mapped` that names a file does not open the folder that holds it.
+    #[test]
+    fn a_named_file_in_a_folder_on_the_way_is_withheld() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["a/b/x.md", "a/named.md"] {
+            put(dir.path(), path, "text");
+        }
+        let with = |mapped: &[&str]| Settings {
+            mapped: Some(mapped.iter().map(|e| e.to_string()).collect()),
+            ..Settings::default()
+        };
+        let walk = walk_for_tests(dir.path(), &with(&["a"])).unwrap();
+        let now = || Ok(with(&["a/b", "a/named.md"]));
+        let gate = Gate::new(dir.path(), &walk, &now).unwrap();
+        let named = gate.open(entry(&walk, "a/named.md")).unwrap();
+        assert_eq!(named.err(), Some(NotOpened::Withheld));
+        assert!(gate.open(entry(&walk, "a/b/x.md")).unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_disk_that_became_the_way_keeps_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["a/disk/file.md", "a/disk/sub/x.md"] {
+            put(dir.path(), path, "text");
+        }
+        let walk = walked(dir.path());
+        let settings = Settings {
+            mapped: Some(vec!["a".into(), "a/disk/sub".into()]),
+            ..Settings::default()
+        };
+        let marked = Marked {
+            apart: vec!["a/disk".into()],
+            ..Marked::default()
+        };
+        let may = |path: &str| may_leave(&walk, entry(&walk, path), &settings, &marked);
+        assert!(!may("a/disk/file.md"));
+        assert!(may("a/disk/sub/x.md"));
+    }
+
+    #[test]
+    fn a_not_mapped_folder_that_becomes_a_link_stops_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["a/b/x.md", "a/y.md"] {
+            put(dir.path(), path, "text");
+        }
+        let now = || {
+            Ok(Settings {
+                mapped: Some(vec!["a".into()]),
+                not_mapped: vec!["a/b".into()],
+                ..Settings::default()
+            })
+        };
+        let walk = walk_for_tests(dir.path(), &now().unwrap()).unwrap();
+        let gate = Gate::new(dir.path(), &walk, &now).unwrap();
+        fs::rename(dir.path().join("a/b"), dir.path().join("a/c")).unwrap();
+        std::os::unix::fs::symlink("c", dir.path().join("a/b")).unwrap();
+        let error = format!("{:#}", gate.open(entry(&walk, "a/y.md")).unwrap_err());
+        assert!(error.contains("is a link"), "{error}");
+    }
+
+    /// A key folder can get its second name while the run goes on: by a link, and by
+    /// a bind mount, which only its identity tells.
+    #[test]
+    fn a_folder_that_became_a_key_folder_is_withheld() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["d/ssh/id", "d/claude/todos/x", "d/claude/plans/p"] {
+            put(dir.path(), path, "text");
+        }
+        let walk = walked(dir.path());
+        let of = |path: &str| {
+            let meta = fs::metadata(dir.path().join(path)).unwrap();
+            (meta.dev(), meta.ino())
+        };
+        let settings = Settings {
+            mapped: Some(vec!["d".into()]),
+            ..Settings::default()
+        };
+        let marked = Marked {
+            keys: vec![of("d/ssh")],
+            claude: vec![of("d/claude")],
+            ..Marked::default()
+        };
+        let may = |path: &str| may_leave(&walk, entry(&walk, path), &settings, &marked);
+        assert!(!may("d/ssh/id"));
+        assert!(!may("d/claude/todos/x"));
+        assert!(may("d/claude/plans/p"));
+
+        let now = || Ok(settings.clone());
+        let gate = Gate::new(dir.path(), &walk, &now).unwrap();
+        symlink("d/ssh", dir.path().join(".ssh")).unwrap();
+        let told = gate.open(entry(&walk, "d/ssh/id")).unwrap();
+        assert_eq!(told.err(), Some(NotOpened::Withheld));
+    }
+
+    #[test]
+    fn a_folder_that_the_identity_of_not_mapped_knows_stays_here() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a/b/x.md", "text");
+        let walk = walked(dir.path());
+        let meta = fs::metadata(dir.path().join("a/b")).unwrap();
+        let settings = Settings {
+            mapped: Some(vec!["a".into()]),
+            ..Settings::default()
+        };
+        let may = |marked: &Marked| may_leave(&walk, entry(&walk, "a/b/x.md"), &settings, marked);
+        assert!(may(&Marked::default()));
+        assert!(!may(&Marked {
+            not_mapped: vec![(meta.dev(), meta.ino())],
+            ..Marked::default()
+        }));
+    }
+
+    /// `not_mapped` leaves the file out, and a mark below it makes it only the way.
+    #[test]
+    fn a_file_that_became_the_way_is_withheld() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a/s.md", "text");
+        let with = |mapped: &[&str], not_mapped: &[&str]| {
+            let list = |entries: &[&str]| entries.iter().map(|e| e.to_string()).collect();
+            Settings {
+                mapped: Some(list(mapped)),
+                not_mapped: list(not_mapped),
+                ..Settings::default()
+            }
+        };
+        let walk = walk_for_tests(dir.path(), &with(&["a"], &[])).unwrap();
+        let now = || Ok(with(&["a", "a/s.md/child"], &["a/s.md"]));
+        let gate = Gate::new(dir.path(), &walk, &now).unwrap();
+        let file = gate.open(entry(&walk, "a/s.md")).unwrap();
+        assert_eq!(file.err(), Some(NotOpened::Withheld));
     }
 }

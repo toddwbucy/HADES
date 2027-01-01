@@ -27,6 +27,10 @@ macro_rules! reply_file {
     };
 }
 
+#[path = "fake_home.rs"]
+mod fake_home;
+use fake_home::Home;
+
 /// One request as it arrived: the tool, if it was a call of one, and everything
 /// that was sent beside the body.
 #[derive(Clone)]
@@ -46,6 +50,7 @@ pub struct FakeEndpoint {
     refusal: Arc<Mutex<Option<String>>>,
     listening: tokio::task::JoinHandle<()>,
     open: Arc<Mutex<tokio::task::JoinSet<()>>>,
+    home: Arc<Mutex<Home>>,
 }
 
 impl FakeEndpoint {
@@ -79,19 +84,22 @@ impl FakeEndpoint {
         let refusal = Arc::new(Mutex::new(None));
         let open = Arc::new(Mutex::new(tokio::task::JoinSet::new()));
         let (record, count) = (calls.clone(), connections.clone());
+        let home = Arc::new(Mutex::new(Home::default()));
+        let homes = home.clone();
         let (refused, tasks) = (refusal.clone(), open.clone());
         let listening = tokio::spawn(async move {
             loop {
                 let (stream, _) = tcp.accept().await.unwrap();
                 count.fetch_add(1, Ordering::SeqCst);
                 let (acceptor, record) = (acceptor.clone(), record.clone());
-                let refused = refused.clone();
+                let (refused, home) = (refused.clone(), homes.clone());
                 tasks.lock().unwrap().spawn(async move {
                     let Ok(stream) = acceptor.accept(stream).await else {
                         return;
                     };
-                    let service =
-                        service_fn(|request| respond(request, record.clone(), refused.clone()));
+                    let service = service_fn(|request| {
+                        respond(request, record.clone(), refused.clone(), home.clone())
+                    });
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service)
                         .await;
@@ -106,7 +114,13 @@ impl FakeEndpoint {
             refusal,
             listening,
             open,
+            home,
         }
+    }
+
+    /// The places of the map that the stand-in holds, with the state of each file.
+    pub fn places(&self) -> std::collections::BTreeMap<String, Option<String>> {
+        self.home.lock().unwrap().places()
     }
 
     pub fn calls(&self) -> Vec<RecordedCall> {
@@ -196,6 +210,7 @@ async fn respond(
     request: hyper::Request<Incoming>,
     record: Arc<Mutex<Vec<RecordedCall>>>,
     refusal: Arc<Mutex<Option<String>>>,
+    home: Arc<Mutex<Home>>,
 ) -> Result<hyper::Response<Full<Bytes>>, hyper::Error> {
     let request_line = format!("{} {}", request.method(), request.uri());
     let headers = request.headers().iter().map(|(name, value)| {
@@ -218,7 +233,11 @@ async fn respond(
             let failed = refused.is_some();
             let text = refused.unwrap_or_else(|| {
                 json!({"request_id": null, "success": true, "error": null, "error_code": null,
-                    "data": reply(tool, &params["arguments"])})
+                "data": if tool.starts_with("home_") || tool == "ingest_status" {
+                    home.lock().unwrap().reply(tool, &params["arguments"])
+                } else {
+                    reply(tool, &params["arguments"])
+                }})
                 .to_string()
             });
             let content = json!([{"type": "text", "text": text}]);

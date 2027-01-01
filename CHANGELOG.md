@@ -17,6 +17,16 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ## [Unreleased]
 
+### Added
+
+- The viewer has a folder screen (g13): mark folders of your home for **Map** and
+  **Embed**, see what would happen, and press Ingest. Nothing is removed without an
+  answer to a question. The Map marks are the lists `mapped` and `not_mapped` of the
+  settings file, which `hades-viewer map` follows too. Folders that hold keys cannot be
+  marked. `hades-viewer serve --no-folders` leaves the screen out. With `mapped`, a
+  folder on another disk needs its own entry: without one, and with none below it, it
+  leaves no trace on the map, and what the map held of it is taken off.
+
 ### Fixed
 
 - The extractor counts the pages of a PDF whatever its name says, so

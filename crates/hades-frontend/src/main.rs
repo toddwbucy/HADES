@@ -18,6 +18,7 @@ mod access;
 mod calls;
 mod contract;
 mod conversations;
+mod folders;
 mod map;
 mod mcp_client;
 mod passages;
@@ -54,7 +55,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serve the viewer on this machine, and print the link that opens it.
+    /// Serve the viewer and the folder screen on this machine, and print the link
+    /// that opens them.
     Serve(ServeArgs),
     /// Map the home folder into the user's own database over MCP. It sends
     /// names, sizes and times, and no file content. `map choose` names what is
@@ -123,6 +125,10 @@ struct ServeArgs {
     /// as a service worker, can use the viewer as its own page once it starts.
     #[arg(long, default_value = DEFAULT_BIND)]
     bind: String,
+    /// Leave out the folder screen, which reads your home folder and writes the
+    /// settings of the map. It is also left out when HOME is not set.
+    #[arg(long)]
+    no_folders: bool,
 }
 
 /// The targets of the crates that read ignore rules. At debug level they write
@@ -159,7 +165,10 @@ async fn main() -> Result<()> {
         Command::Serve(args) => {
             let (endpoint, identity_dir) = args.endpoint.named()?;
             shutdown::install_shutdown_signals()?;
-            server::serve(endpoint, identity_dir, &args.bind).await
+            let home = (!args.no_folders)
+                .then(|| std::env::var_os("HOME"))
+                .flatten();
+            server::serve(endpoint, identity_dir, &args.bind, home).await
         }
         // With no signal handler: a run is ended by the signal itself, and the
         // next run sends what is left.
@@ -320,6 +329,16 @@ mod tests {
                 identity_dir: (held == 1).then(|| "id".into()),
             };
             assert!(to.named().unwrap_err().to_string().contains(missing));
+        }
+    }
+
+    #[test]
+    fn the_folder_screen_is_left_out_when_asked() {
+        for (more, off) in [(&[][..], false), (&["--no-folders"][..], true)] {
+            let Command::Serve(serve) = parse("serve", more).unwrap() else {
+                panic!("not a serve command")
+            };
+            assert_eq!(serve.no_folders, off);
         }
     }
 

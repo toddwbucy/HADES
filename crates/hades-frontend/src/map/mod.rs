@@ -8,18 +8,18 @@
 //! read and is missing, to compare their hashes here (g13 step 3). Only `upload.rs` sends what is in a file, and only through the gate of `open.rs`.
 
 mod choose;
-mod diff;
-mod forget;
-mod ingest;
+pub(crate) mod diff;
+pub(crate) mod forget;
+pub(crate) mod ingest;
 #[cfg(test)]
-mod model;
+pub(crate) mod model;
 mod open;
 pub(crate) mod report;
 mod rules;
-mod run;
+pub(crate) mod run;
 pub(crate) mod settings;
-mod upload;
-mod walk;
+pub(crate) mod upload;
+pub(crate) mod walk;
 pub(crate) mod wire;
 
 use std::cell::Cell;
@@ -50,7 +50,7 @@ pub struct MapArgs {
     /// Folder to map (defaults to the home folder).
     #[arg(long, global = true)]
     root: Option<PathBuf>,
-    /// Settings file with the lists private, closed and open (defaults to
+    /// Settings file with the lists private, closed, open, mapped and not_mapped (defaults to
     /// ~/.config/hades/map.yaml, which may be absent).
     #[arg(long, global = true)]
     settings: Option<PathBuf>,
@@ -141,7 +141,11 @@ pub async fn command(args: MapArgs, home: Option<&OsStr>) -> anyhow::Result<()> 
     let real = root.canonicalize().unwrap_or_else(|_| root.clone());
     // On every way out below, because an error can name a file that lies in a
     // private folder, or a folder with a name that is made for a terminal.
-    let safe = |text: &str| report::without_private(text, &[&root, &real], &settings);
+    let safe = |text: &str| {
+        let roots = [root.as_path(), &real];
+        let text = report::without_private(text, &roots, &settings);
+        report::without_unmapped(&text, &roots, &settings)
+    };
     let told = match &args.task {
         None | Some(Task::Upload | Task::Ingest(_)) => {
             mapped(&args, &source, &settings, home, &root, &safe).await
@@ -203,7 +207,8 @@ async fn chosen(
     let real = root
         .canonicalize()
         .context("the mapped folder cannot be read")?;
-    settings.check_folders(&real)?;
+    let marked = settings.check_folders(&real)?;
+    let settings = &*settings.with_marked(&marked);
     let cwd = std::env::current_dir().context("the current folder cannot be read")?;
     let paths = asked.paths.iter().zip(1..).map(|(path, number)| {
         // The current folder is known by its real path, and a path can be typed
@@ -281,6 +286,7 @@ async fn mapped(
         dry_run: args.dry_run,
         allow_large_removal: args.allow_large_removal,
         tell: Some(|line| eprintln!("{line}")),
+        no_more_than: None,
     };
     let summary = run::run(&client, &walk, settings, asked).await?;
     for line in report::kept(&summary) {
@@ -323,7 +329,14 @@ async fn mapped(
         return Ok(());
     }
     let mut read = ingest::ReadSummary::default();
-    let told = ingest::read(&client, again, &|line| eprintln!("{line}"), &mut read).await;
+    let told = ingest::read(
+        &client,
+        again,
+        &|line| eprintln!("{line}"),
+        &|_| {},
+        &mut read,
+    )
+    .await;
     let now = || settings_now(from.0, from.1, from.2);
     // Without their places the files are still told by their keys.
     if let Err(error) = ingest::name_the_failed(&client, root, &walk, &now, &mut read).await {
@@ -436,7 +449,7 @@ pub(crate) fn check_marked(settings: &Settings, root: &Path) -> anyhow::Result<(
     let real = root
         .canonicalize()
         .context("the home folder cannot be read")?;
-    settings.check_folders(&real).map(|_| ())
+    settings.check_private_and_closed(&real).map(|_| ())
 }
 
 /// Refuses the way to the settings file when others can write the folder that the
@@ -588,8 +601,13 @@ pub(crate) mod testing {
 
     impl Locked {
         pub fn new(path: PathBuf) -> Self {
+            Self::with(path, 0o000)
+        }
+
+        /// The same with the rights that `left` names.
+        pub fn with(path: PathBuf, left: u32) -> Self {
             let mode = std::fs::metadata(&path).unwrap().mode();
-            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o000)).unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(left)).unwrap();
             Self(path, mode)
         }
     }
@@ -933,5 +951,40 @@ mod tests {
         // The user did not type the value of HOME, so the error leaves it out.
         let error = format!("{:#}", home_root(None, Some(file.as_os_str())).unwrap_err());
         assert!(!error.contains(file.to_str().unwrap()), "{error}");
+    }
+
+    /// An error can name a path, and a folder that was taken off the map is not named.
+    #[tokio::test]
+    async fn an_error_of_a_command_names_no_folder_that_is_not_mapped() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            map: MapArgs,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        testing::put(&root, "Docs/Diary/x", "");
+        testing::put(
+            &root,
+            "map.yaml",
+            "mapped: [Docs]\nnot_mapped: [Docs/Diary]\n",
+        );
+        let at = |name: &str| root.join(name).to_str().unwrap().to_owned();
+        let line = [
+            "map",
+            "--settings",
+            &at("map.yaml"),
+            "--root",
+            &at(""),
+            "--identity-dir",
+            &at("Docs/Diary/id"),
+            "--mcp-endpoint",
+            "https://127.0.0.1:1/mcp",
+        ];
+        let args = Line::parse_from(line).map;
+        let error = format!("{:#}", command(args, None).await.unwrap_err());
+        assert!(error.contains("(a folder that is not mapped)"), "{error}");
+        assert!(!error.contains("Diary"), "{error}");
     }
 }

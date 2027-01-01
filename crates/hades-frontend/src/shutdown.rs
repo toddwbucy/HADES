@@ -19,6 +19,11 @@ pub fn install_shutdown_signals() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether a signal has asked the program to end.
+pub fn is_requested() -> bool {
+    *SHUTDOWN.borrow()
+}
+
 pub async fn shutdown_requested() {
     let mut receiver = SHUTDOWN.subscribe();
     let _ = receiver.wait_for(|requested| *requested).await;

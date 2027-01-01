@@ -75,6 +75,21 @@ pub(crate) trait Endpoint: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Value, ToolError>> + Send;
 }
 
+/// So that the folder screen and the calls share one client.
+impl<E: Endpoint> Endpoint for std::sync::Arc<E> {
+    fn database(&self) -> &str {
+        E::database(self)
+    }
+
+    fn call(
+        &self,
+        tool: &'static str,
+        arguments: Value,
+    ) -> impl Future<Output = Result<Value, ToolError>> + Send {
+        E::call(self, tool, arguments)
+    }
+}
+
 impl Endpoint for McpClient {
     fn database(&self) -> &str {
         McpClient::database(self)

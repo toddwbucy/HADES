@@ -149,4 +149,5 @@ async function load({search = '', key = 'k'.repeat(64), answer}) {
     },
   };
 }
-module.exports = {load};
+// folders.test.cjs loads its own page on the same small document.
+module.exports = {load, Element, parse};

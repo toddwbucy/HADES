@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use fake_endpoint::FakeEndpoint;
 use rustls_pki_types::CertificateDer;
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A word that is in no other text, so finding it anywhere is a leak.
@@ -30,7 +31,10 @@ struct Machine {
 
 impl Machine {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::within(tempfile::tempdir().unwrap())
+    }
+
+    fn within(dir: tempfile::TempDir) -> Self {
         for folder in ["id", "bin", "home"] {
             std::fs::create_dir(dir.path().join(folder)).unwrap();
         }
@@ -194,10 +198,21 @@ impl Reply {
 }
 
 async fn get(addr: SocketAddr, target: &str, headers: &str) -> Reply {
+    exchange(addr, "GET", target, headers, "").await
+}
+
+async fn exchange(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &str,
+    body: &str,
+) -> Reply {
     let exchange = async {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let request =
-            format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{headers}\r\n");
+        let request = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{headers}\r\n{body}"
+        );
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut reply = Vec::new();
         stream.read_to_end(&mut reply).await.unwrap();
@@ -290,6 +305,43 @@ impl Page {
             self.cookie, self.key
         );
         get(self.addr, target, &headers).await
+    }
+
+    /// A write as the page of the folder screen makes it.
+    async fn post(&self, route: &str, body: serde_json::Value) -> Reply {
+        let body = body.to_string();
+        let headers = format!(
+            "Cookie: {}\r\nx-hades-page-key: {}\r\nx-hades-database: laptop_kb\r\n\
+             x-hades-workspace: 1\r\nOrigin: http://{}\r\nContent-Length: {}\r\n",
+            self.cookie,
+            self.key,
+            self.addr,
+            body.len()
+        );
+        let target = format!("/api/folders/{route}");
+        exchange(self.addr, "POST", &target, &headers, &body).await
+    }
+
+    async fn ok(&self, route: &str, body: serde_json::Value) -> serde_json::Value {
+        let reply = self.post(route, body).await;
+        assert_eq!(reply.status, 200, "{route}: {}", reply.body);
+        reply.json()
+    }
+
+    /// Starts the run of a plan, waits for its end and gives its summary.
+    async fn ingest(&self, plan: &serde_json::Value, confirmed: bool) -> String {
+        let body = json!({"plan": plan["plan"], "confirmed": confirmed, "remove_gone": false});
+        self.ok("ingest", body).await;
+        let start = Instant::now();
+        loop {
+            let run = self.ok("run", json!({})).await["run"].clone();
+            if run["running"] == false {
+                assert_eq!(run["error"], serde_json::Value::Null, "{run}");
+                return run["summary"].as_str().unwrap().to_owned();
+            }
+            assert!(start.elapsed() < LIMIT, "the run does not end: {run}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -524,5 +576,145 @@ async fn the_page_works_in_a_browser() {
                 || call.tool.as_deref() == Some("orient")
                 || call.arguments["db"] == "laptop_kb"
         );
+    }
+}
+
+// --- the folder screen ---
+
+/// Writes one file of the made-up home.
+fn put(home: &Path, place: &str, text: &str) {
+    let path = home.join(place);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_folder_screen_marks_plans_ingests_and_takes_off() {
+    let machine = Machine::new();
+    let home = machine.path("home");
+    for place in [
+        "Docs/a.md",
+        "Docs/old/b.md",
+        "Pictures/c.md",
+        "Unmarked/secretname.md",
+    ] {
+        put(&home, place, "text");
+    }
+    let endpoint = machine.endpoint().await;
+    let (_viewer, page) = machine.open(&endpoint).await;
+    assert_eq!(page.get("/folders").await.status, 200);
+    assert_eq!(page.get("/api/start").await.json()["folders"], true);
+    let tree = page.ok("list", json!({"at": "", "hidden": false})).await;
+    assert_eq!(tree["rows"].as_array().unwrap().len(), 3, "{tree}");
+
+    let both = json!({"mapped": ["Docs", "Pictures"], "not_mapped": [],
+                      "embedded": ["Docs"], "not_embedded": []});
+    let state = page.ok("marks", json!({})).await["state"].clone();
+    let plan = page.ok("plan", json!({"marks": both, "from": state})).await;
+    assert_eq!(plan["map"]["add"], 3, "{plan}");
+    assert_eq!(plan["map"]["files"], 3, "{plan}");
+    assert_eq!(plan["embed"]["files"], 2, "{plan}");
+    assert!(endpoint.places().is_empty());
+    let summary = page.ingest(&plan, false).await;
+    assert_eq!(summary, "Mapped 3 folders and 3 files. Read 2 files.");
+    let places = endpoint.places();
+    assert_eq!(places["Docs/a.md"].as_deref(), Some("current"));
+    assert_eq!(places["Docs/old/b.md"].as_deref(), Some("current"));
+    assert_eq!(places["Pictures/c.md"].as_deref(), Some("mapped"));
+
+    // Take a folder off: the question, and without its answer nothing happens.
+    let one = json!({"mapped": ["Pictures"], "not_mapped": [],
+                     "embedded": [], "not_embedded": []});
+    let state = page.ok("marks", json!({})).await["state"].clone();
+    let plan = page.ok("plan", json!({"marks": one, "from": state})).await;
+    assert_eq!(plan["map"]["take_off"], 2, "{plan}");
+    assert_eq!(plan["remove"]["unmapped"], 2, "{plan}");
+    let body = json!({"plan": plan["plan"], "confirmed": false, "remove_gone": false});
+    let refused = page.post("ingest", body).await;
+    assert_eq!(refused.json()["code"], "CONFIRM", "{}", refused.body);
+    assert_eq!(endpoint.places(), places);
+    let summary = page.ingest(&plan, true).await;
+    assert_eq!(
+        summary,
+        "Took 2 folders off the map. Removed what was read of 2 files."
+    );
+    let left: Vec<String> = endpoint.places().into_keys().collect();
+    assert_eq!(left, ["Pictures", "Pictures/c.md"]);
+
+    let sent = format!(
+        "{:?}",
+        endpoint
+            .calls()
+            .iter()
+            .map(|c| c.arguments.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(!sent.contains("secretname") && !sent.contains("Unmarked"));
+}
+
+/// Not a test: the viewer over a made-up home and the stand-in endpoint, for a
+/// person to try the folder screen in a browser. It runs until it is stopped.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs until stopped: a folder screen to try by hand"]
+async fn a_folder_screen_to_try() {
+    if std::env::var_os("HADES_TRY_FOLDERS").is_none() {
+        return;
+    }
+    let cache = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/hades-tmp");
+    std::fs::create_dir_all(&cache).unwrap();
+    // Each start makes a new one. An older one can be deleted by hand.
+    let dir = tempfile::Builder::new()
+        .prefix("folder-trial-")
+        .tempdir_in(cache)
+        .unwrap();
+    let machine = Machine::within(dir);
+    let home = machine.path("home");
+    made_up_home(&home);
+    let endpoint = machine.endpoint().await;
+    let mut viewer = machine.start(&endpoint, &[]);
+    let link = viewer.link().await;
+    println!("\nThe made-up home is {}", home.display());
+    println!("Open this link once: {link}");
+    println!("Then press \"Folders\". To stop, press Ctrl+C here.\n");
+    viewer.ended(Duration::from_secs(24 * 60 * 60)).await;
+}
+
+fn made_up_home(home: &Path) {
+    let long = "a-very-long-folder-name-that-goes-on-and-on-".repeat(5);
+    for place in [
+        "Documents/letters/2025/spring.md",
+        "Documents/letters/2026/winter.md",
+        "Documents/papers/new/one.md",
+        "Documents/papers/old/two.md",
+        "Documents/papers/old-2/three.md",
+        "Pictures/holiday/beach/list.txt",
+        "Code/app/src/main.rs",
+        "Code/app/node_modules/pkg/index.js",
+        "node_modules/pkg/index.js",
+        "Work/closed-project/plan.md",
+        "Private/diary.md",
+        ".cache/thing/x",
+        ".config/fish/config.fish",
+        ".local/share/notes/n.md",
+        "Odd <b>bold<b> & \"quoted\" 'names'/a <i>file<i>.md",
+        "loose-file.txt",
+    ] {
+        put(home, place, "made up\n");
+    }
+    put(home, &format!("{long}/inside.md"), "made up\n");
+    for number in 0..300 {
+        put(home, &format!("Reading/paper-{number:03}.md"), "made up\n");
+    }
+    for place in [".ssh/id_ed25519", ".ssh/known_hosts"] {
+        put(home, place, "");
+    }
+    put(
+        home,
+        ".config/hades/map.yaml",
+        "private:\n- Private\nclosed:\n- Work/closed-project\n",
+    );
+    // The viewer refuses a settings file that others can write.
+    for (place, mode) in [(".config/hades", 0o700), (".config/hades/map.yaml", 0o600)] {
+        std::fs::set_permissions(home.join(place), std::fs::Permissions::from_mode(mode)).unwrap();
     }
 }
