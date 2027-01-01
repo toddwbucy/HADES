@@ -10,7 +10,7 @@ const decode = text => text.replace(/&(amp|lt|gt|quot);/g, entity => ENTITIES[en
 
 class Element {
   constructor(tag) {
-    this.tag = tag; this.attributes = {}; this.childNodes = []; this.parentElement = null; this.style = {};
+    this.tag = tag; this.attributes = {}; this.childNodes = []; this.parentElement = null; this.style = {setProperty(name, value) { this[name] = value; }, removeProperty(name) { delete this[name]; }};
     this.listeners = {}; this.own = {};
     this.dataset = new Proxy({}, {get:(_, key) => this.attributes[`data-${String(key)}`],
       set:(_, key, value) => { this.attributes[`data-${key}`] = String(value); return true; }});

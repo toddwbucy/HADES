@@ -129,13 +129,18 @@
     </details>
   </aside>
 
+  <div id="gap-left" class="gap" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Width of the left column" title="Drag to change the width. Double-click to put it back."><button id="fold-left" class="fold" type="button"></button></div>
+
   <main id="stage" class="split-mode">
     <div id="stage-toolbar"><span id="view-title">Explore your knowledge</span><div class="tab-row" id="view-tabs"><button data-view="reading">Read</button><button data-view="split" class="active">Split</button><button data-view="graph">Graph</button></div></div>
     <div id="stage-content">
       <article id="reader"><div id="reader-kind" class="eyebrow">A shared point of reference</div><h1 id="reader-title">Knowledge, in context.</h1><div id="reader-meta"></div><div id="notice" role="alert" hidden></div><div id="reader-body">Connecting…</div><div id="reader-note"></div><div id="reader-actions"></div><div id="reader-links"></div></article>
+      <div id="gap-map" class="gap" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Share of the reader and the map" title="Drag to change the share. Double-click to put it back."></div>
       <div id="canvas"><div id="graph"></div><div id="overlay">Select a node to read · double-click to expand</div><div class="canvas-label">RELATIONSHIP MAP</div></div>
     </div>
   </main>
+
+  <div id="gap-right" class="gap" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Width of the right column" title="Drag to change the width. Double-click to put it back."><button id="fold-right" class="fold" type="button"></button></div>
 
   <aside id="inspector">
     <details id="workspace-references" open><summary>Reference tray</summary>
@@ -176,5 +181,6 @@
 <script src="/workspace-model.js"></script>
 <script src="/viewer.js"></script>
 <script src="/workspace.js"></script>
+<script src="/columns.js"></script>
 </body>
 </html>

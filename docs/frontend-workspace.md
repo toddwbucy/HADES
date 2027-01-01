@@ -79,9 +79,9 @@ A new port has two effects after a restart:
 
 - A saved or shared view link stops working, because it holds the old port.
 - What the page keeps in the browser starts empty, because a browser keeps it per
-  port. That is the **Layout** choice.
+  port. That is the **Layout** choice, the theme, and the widths and folds of the columns.
 
-`--bind 127.0.0.1:<port>` sets a fixed port. The layout choice then lasts over a
+`--bind 127.0.0.1:<port>` sets a fixed port. These choices then last over a
 restart, and so does a saved view link once the new link of that start has been
 opened. A fixed port is for a machine only you use. On a shared machine it leaves
 this open: another user's program can serve a page on that port while the viewer is

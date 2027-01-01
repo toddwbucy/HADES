@@ -23,6 +23,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   comes first, and a dark one behind a button. Every dot and line has a contrast of 3 or more
   on the map, and every color is checked by a test. Text is larger, and is set in Atkinson
   Hyperlegible Next, which the viewer serves itself. Dots and lines are larger.
+- The columns of the viewer can be dragged wider or narrower, also by the arrow keys, and one
+  click folds a side column away. A double click on a gap puts the width back. The right
+  column starts narrower, so the map gets more room.
 - The viewer opens on a graph that holds connections. A graph that links nothing yet, such as
   the code graph of a database with no code, goes last in the list.
 - The map of the viewer is easier to see (s78): larger dots, lighter colors for what steps

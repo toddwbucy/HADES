@@ -424,3 +424,14 @@ test('a long name is cut on the map until its node is picked', async () => {
   assert.equal(shown(), 'A very long title of a pape\u2026');
   assert.equal(page.run('graph.getNodeAttribute("documents/paper_a", "label")'), name);
 });
+
+test('one click folds a column, and the next one opens it', async () => {
+  const page = await load({answer:library()});
+  for (const side of ['left', 'right']) {
+    const button = page.$(`fold-${side}`), folded = () => page.document.body.classList.contains(`fold-${side}`);
+    assert.equal(folded(), false); assert.match(button.getAttribute('aria-label'), /^Fold /);
+    await page.click(button); assert.equal(folded(), true); assert.match(button.getAttribute('aria-label'), /^Open /);
+    assert.equal(JSON.parse(page.run(`localStorage.getItem('hades.viewer.columns')`))[`fold-${side}`], true);
+    await page.click(button); assert.equal(folded(), false);
+  }
+});
