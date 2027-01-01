@@ -66,7 +66,7 @@
 
 - [ ] **Step 1:** Test first, over a made-up export with the marker `PLANTED` in every string value and in one object key that is not a plain word: `assertNotIn("PLANTED", output)`, and the counts below are exact. A name or a `type` value is printed only when it matches `[a-z0-9_]{1,40}`, else it is counted as `another`.
 - [ ] **Step 2:** Run `python3 -m unittest scripts/tests/test_claude_ai_export_shape.py`. Expected: FAIL, no script.
-- [ ] **Step 3:** Write the script. It counts: the files of the folder by name and size, the top-level form, field names per level, `sender` values, block types, conversations and messages, the largest element in bytes, characters of kept text, messages with no parent inside their conversation, conversations with more than one leaf, message ids that stand in two conversations, `human` messages whose parent is `human` with the field names of both, and ids that are no UUID. With two folders: ids of conversations and messages in both, in one only, and of the shared ones how many changed their parent or date.
+- [ ] **Step 3:** Write the script. It counts: the files of the folder by name and size, the top-level form, field names per level, `sender` values, block types, conversations and messages, the largest element in bytes, characters of kept text, messages with no parent inside their conversation, conversations with more than one leaf, message ids that stand in two conversations, `human` messages whose parent is `human` with the field names of both, and ids that are no UUID. With two folders: ids of conversations and messages in both, in one only, and of the shared ones how many changed their parent, their date or their title.
 - [ ] **Step 4:** The test passes. Commit `feat: measure the shape of a claude.ai export`.
 - [ ] **Step 5:** The main session runs it with the owner and writes the numbers into this table.
 
@@ -203,6 +203,7 @@ impl Talks<'_> { fn full<'s>(&self, s: &'s Session) -> anyhow::Result<Cow<'s, Se
 - [ ] **Step 1:** Tests with `Fake` and made-up exports:
   - `a_second_run_over_one_export_sends_nothing`.
   - `a_grown_conversation_sends_its_last_part_and_new_ones`.
+  - `a_new_title_sends_the_conversation_again_whole`: the same ids with another title. Each part is sent again, and the old title is in no part that stays.
   - `a_new_branch_replaces_the_parts_behind_it`: no stored text holds the left branch, and it is not counted in `Built.shorter`.
   - `an_older_export_removes_nothing`: less messages, and one conversation less. No forget call, `not_in_export == 1`.
   - `a_run_that_is_cut_off_sends_the_rest_once`: `Fake` fails after the second put.
