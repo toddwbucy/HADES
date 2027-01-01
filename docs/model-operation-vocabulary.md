@@ -2,14 +2,14 @@
 
 **Status:** v1.0
 **Date:** 2026-04-07
-**Scope:** Closed operation set for AI model agents interacting with HADES over the daemon socket
+**Scope:** Closed operation set for AI model agents interacting with HADES over MCP or the daemon socket
 **Relates to:** task_6e3f1c (Model-facing operation vocabulary audit), task_149770 (Codebase schema ontology)
 
 ---
 
 ## 1. Purpose
 
-AI model agents (24-32B Mistral, Qwen, etc.) interact with the HADES knowledge graph through the daemon socket at `/run/hades/hades.sock`. This document defines the **closed vocabulary** of operations they may invoke.
+AI model agents (24-32B Mistral, Qwen, etc.) reach the HADES knowledge graph through the MCP endpoint, or on the host through the daemon socket at `/run/hades/hades.sock`. This document defines the **closed vocabulary** of operations they may invoke.
 
 ### Core Principle
 
@@ -33,7 +33,7 @@ Every text an agent reads from HADES follows from that: tool descriptions, param
 
 Every kind of thing HADES stores, and the MCP tool that retrieves it, as surveyed for s27 on 2026-12-19, with the four `hades_ws_` rows added for g8. ROUTE means an agent-tier tool returns the documents and the agent can learn the keys it needs from some tool. PARTIAL means only `db_get` or `db_lookup` reach the documents, with a key no tool lists, or only some fields or capped rows come back. NO ROUTE means no tool returns it.
 
-`db_get`, `db_lookup` and `db_count` accept any collection name. `db_list` and `db_query` accept only a profile (`default`, `codebase`), so neither lists the keys of any other collection. That one limit causes most of the PARTIAL rows.
+`db_get`, `db_lookup` and `db_count` accept any collection name. `db_list` and `db_query` accept only a profile (`default`, `codebase`), so neither lists the keys of any other collection. That one limit causes most of the PARTIAL rows. `db_collections` names every collection with its type and count.
 
 | Stored kind | MCP route | Status |
 | --- | --- | --- |
@@ -114,6 +114,8 @@ The counts are the code's, 83 commands in all (`crates/hades-core/src/command_ta
 |---------|-----------|---------|---------|
 | `orient` | `collection?` | Database metadata, collection schemas, sample documents | First call — understand what data exists |
 | `codebase.stats` | — | Collection counts for all 8 codebase collections | Codebase graph health at a glance |
+| `db.collections` | — | Collections with their types and counts | See what a database holds |
+| `db.graph.list` | — | Named graphs and their edge definitions | Find the graph to walk |
 
 ### 3.2 Semantic Search
 
@@ -180,9 +182,7 @@ Models manage their own work through the full task lifecycle. An agent's credent
 
 | Command | Parameters | Returns | Purpose |
 |---------|-----------|---------|---------|
-| `smell.check` | `path`, `verbose?` | Smell violations found | Check file against smell rules |
-| `smell.verify` | `path`, `claims[]` | Verification results | Verify compliance claims (CS-NN format) |
-| `smell.report` | `path` | Full compliance report | Generate compliance report with embeddings |
+| `smell.stored_report` | `path` | Recorded smells, at most 100 | Read stored results. No file is scanned |
 | `link_code_smell` | `source_id`, `smell_id`, `enforcement`, `methods[]`, `summary?` | Created edge | Link document to smell compliance node. Refused to an agent's credential |
 
 ### 3.8 Workspaces
@@ -225,6 +225,9 @@ These operations are **never** available to model agents:
 | `db.create_index` | Builds, rebuilds or drops vector indexes by the size rule | Performance impact, schema change. While a new index trains, searches of that collection use the scan |
 | `db.graph.create` | Graph lifecycle | Structural schema change |
 | `db.graph.drop` | Graph deletion | Destructive, potentially drops collections |
+| `smell.check` | Reads files on the host | Reads any file the daemon can read |
+| `smell.verify` | Reads files on the host | Reads any file the daemon can read |
+| `smell.report` | Reads files on the host | Reads any file the daemon can read |
 
 ### Why `db.aql` Is the Critical Exclusion
 
@@ -247,8 +250,9 @@ Not part of the model vocabulary — models don't need these. A command of the `
 | `status` | System status, workspace discovery |
 | `db.health` | Database connectivity check |
 | `db.stats` | Database-wide statistics |
-| `db.collections` | List all collections with counts |
-| `db.graph.list` | List all named graphs |
+| `db.schema.list` | Read the stored schema: its entries |
+| `db.schema.show` | Read the stored schema: one entry |
+| `db.schema.version` | Read the stored schema: version and checksum |
 
 ---
 
@@ -328,7 +332,7 @@ All other names use standard vocabulary that models handle well:
 ## 8. Implementation Reference
 
 - **Access tier enum**: `hades_core::dispatch::AccessTier` (`Agent`, `Admin`, `Internal`, `Provisioning`, `Workspace`, `Commit`)
-- **Classification method**: `DaemonCommand::access_tier()` — exhaustive match on all 77 variants
+- **Classification method**: `DaemonCommand::access_tier()` — exhaustive match on all 83 variants
 - **Write scope**: `DaemonCommand::write_scope()` — whether a command writes nothing, only the workspace collections, or anything else. It holds an agent's credential to the workspace collections
 - **Convenience method**: `DaemonCommand::is_agent_safe()` — returns `true` for `Agent` tier
 - **Wire protocol**: `DaemonCommand` uses `#[serde(tag = "command", content = "params")]`

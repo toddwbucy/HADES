@@ -5229,6 +5229,20 @@ mod tests {
         }
     }
 
+    // Two documents list the tools by hand (#328).
+    #[test]
+    fn the_documents_name_every_tool() {
+        let deployment = include_str!("../../../../docs/mcp-deployment.md");
+        let (_, table) = deployment.split_once("## What the endpoint is").unwrap();
+        let (table, _) = table.split_once("Every call is serialized").unwrap();
+        let vocabulary = include_str!("../../../../docs/model-operation-vocabulary.md");
+        for tool in HadesMcpServer::tool_router().list_all() {
+            let name = format!("`{}`", tool.name);
+            assert!(table.contains(&name), "mcp-deployment.md table: {name}");
+            assert!(vocabulary.contains(&name), "vocabulary: {name}");
+        }
+    }
+
     #[test]
     fn tool_surface_includes_authored_kg_writes() {
         let router = HadesMcpServer::tool_router();

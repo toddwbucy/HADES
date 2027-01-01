@@ -40,6 +40,9 @@ operator. They are the ones to check while reading.
 
 ## 1. Today
 
+> Section 1 is the state before s10. `--mcp-token-file` was removed in s11. See
+> [MCP deployment](../mcp-deployment.md#clients-and-credentials).
+
 ### Transport
 
 `hades daemon --mcp-bind ADDR --mcp-token-file FILE` serves MCP over Streamable

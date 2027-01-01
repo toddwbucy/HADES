@@ -512,6 +512,50 @@ const WRITING_FORMS: &[(&str, &str)] = &[
     ("task.dep", r#"{"key":"k","remove":"d"}"#),
 ];
 
+// Tiers and counts that the two documents state by hand (#328).
+#[test]
+fn the_documents_state_the_tiers_of_the_table() {
+    let protocol = include_str!("../../../docs/daemon-protocol.md");
+    let vocabulary = include_str!("../../../docs/model-operation-vocabulary.md");
+    let tier = |name: &str| {
+        let row = TABLE.iter().find(|row| row.0 == name);
+        format!("{:?}", row.unwrap_or_else(|| panic!("no command {name}")).2)
+    };
+    for row in TABLE {
+        assert!(protocol.contains(&format!("`{}`", row.0)), "{}", row.0);
+    }
+    for heading in protocol.lines().filter_map(|l| l.strip_prefix("### `")) {
+        if let Some((name, stated)) = heading.split_once("` (") {
+            assert_eq!(stated.trim_end_matches(')'), tier(name), "{name}");
+        }
+    }
+    let mut section = "";
+    for line in vocabulary.lines() {
+        if let Some(title) = line.strip_prefix("## ") {
+            section = match title.split_once('.').map(|(number, _)| number) {
+                Some("3") => "Agent",
+                Some("4") => "Admin",
+                Some("5") => "Internal",
+                _ => "",
+            };
+        } else if !section.is_empty()
+            && let Some((name, rest)) = line.strip_prefix("| `").and_then(|l| l.split_once('`'))
+            && rest.starts_with(" |")
+        {
+            assert_eq!(tier(name), section, "{name}");
+        }
+    }
+    for line in vocabulary.lines().filter(|l| l.starts_with("| **")) {
+        let tier = line.split("**").nth(1).unwrap();
+        let count = TABLE.iter().filter(|r| format!("{:?}", r.2) == tier);
+        assert!(line.ends_with(&format!("| {} |", count.count())), "{tier}");
+    }
+    let all = TABLE.len();
+    assert!(vocabulary.contains(&format!("{all} commands in all")));
+    assert!(vocabulary.contains(&format!("all {all} variants")));
+    assert!(protocol.contains(&format!("**{all} commands**")));
+}
+
 fn request(name: &str, params: &str) -> Value {
     json!({"command": name, "params": serde_json::from_str::<Value>(params).unwrap()})
 }

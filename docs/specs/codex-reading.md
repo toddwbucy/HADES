@@ -6,7 +6,7 @@ Investigation for [#214](https://github.com/toddwbucy/HADES/issues/214).
 Verified on 2026-10-18 with **codex-cli 0.163.0** on Linux, using the configured
 `gpt-6-astra` model. The original investigation below is preserved as protocol
 evidence. The Codex broker and reading-desk integration now implement its follow-ups;
-see setup and recovery in `docs/codex-reading.md`. Claude-specific verification is deferred.
+their setup page was removed with the feature. Claude-specific verification is deferred.
 
 ## Decision
 
