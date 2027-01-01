@@ -1558,6 +1558,199 @@ async fn collection_is_absent(client: &hades_core::db::ArangoClient, name: &str)
     }
 }
 
+const A_TOKEN: &str = "fake-token-of-user-a-for-tests";
+const A_AGENT_TOKEN: &str = "fake-token-of-agent-a-for-tests";
+const B_TOKEN: &str = "fake-token-of-user-b-for-tests";
+const B_AGENT_TOKEN: &str = "fake-token-of-agent-b-for-tests";
+
+/// A daemon with logins on that serves users a and b and an agent of each, and a
+/// connection of each of the four (g8). One set-up for every test of the wall
+/// around an agent, so that what an agent's entry comes to need is added once.
+struct AgentWall {
+    daemon: PrivateDaemon,
+    log: PathBuf,
+    a: PrivateMcp,
+    a_agent: PrivateMcp,
+    b: PrivateMcp,
+    b_agent: PrivateMcp,
+    /// The files of the daemon, removed when the test ends.
+    _private: tempfile::TempDir,
+}
+
+async fn start_agent_wall(fx: &AccountFixture) -> AgentWall {
+    use sha2::Digest;
+    use std::os::unix::fs::PermissionsExt;
+
+    let private = tempfile::tempdir().unwrap();
+    let token = private.path().join("token");
+    std::fs::write(&token, "private-fixture-token\n").unwrap();
+    let clients = private.path().join("wall-clients.yaml");
+    let mut entries = String::from("clients:\n");
+    // An agent's entry holds `agent_of` and nothing else of its own: its
+    // database and its login come from its user's entry (g8).
+    let user = |account: &hades_core::test_support::TestAccount| {
+        format!(
+            "default_db: {}\n    arango_user: {}",
+            account.database, account.user
+        )
+    };
+    for (name, secret, whose) in [
+        ("a", A_TOKEN, user(&fx.a)),
+        ("a-agent", A_AGENT_TOKEN, "agent_of: a".to_string()),
+        ("b", B_TOKEN, user(&fx.b)),
+        ("b-agent", B_AGENT_TOKEN, "agent_of: b".to_string()),
+    ] {
+        let hash: String = sha2::Sha256::digest(secret.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        entries.push_str(&format!(
+            "  - name: {name}\n    tier: read\n    token_sha256: {hash}\n    {whose}\n"
+        ));
+    }
+    std::fs::write(&clients, entries).unwrap();
+    let users = private.path().join("users");
+    std::fs::create_dir(&users).unwrap();
+    std::fs::set_permissions(&users, std::fs::Permissions::from_mode(0o750)).unwrap();
+    for account in [&fx.a, &fx.b] {
+        let path = users.join(format!("{}.password", account.user));
+        std::fs::write(&path, format!("{}\n", account.password)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    let socket = private.path().join("daemon.sock");
+    let log = private.path().join("daemon.log");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    // Provisioning stays off, and no step embeds or extracts anything, so
+    // both of those services are named at sockets that do not exist.
+    let child = Command::new(env!("CARGO_BIN_EXE_hades"))
+        .args(["--db", &fx.shared.database, "daemon", "--socket"])
+        .arg(&socket)
+        .args(["--mcp-bind", &address.to_string()])
+        .arg("--mcp-clients-file")
+        .arg(&clients)
+        .args([
+            "--mcp-tls-cert",
+            mcp_endpoint_file(&token, McpFile::Cert).as_str(),
+            "--mcp-tls-key",
+            mcp_endpoint_file(&token, McpFile::Key).as_str(),
+            "--mcp-require-accounts",
+        ])
+        .arg("--mcp-users-dir")
+        .arg(&users)
+        .env("ARANGO_SOCKET", &fx.socket)
+        .env("ARANGO_RO_SOCKET", &fx.socket)
+        .env("ARANGO_RW_SOCKET", &fx.socket)
+        .env("ARANGO_USERNAME", &fx.shared.user)
+        .env("ARANGO_PASSWORD", &fx.shared.password)
+        // The root login must not be what makes a call work.
+        .env_remove("ARANGO_AUTH_ROOT_PASSWORD")
+        .env(
+            "HADES_EMBEDDER_SOCKET",
+            private.path().join("absent-embedder.sock"),
+        )
+        .env(
+            "HADES_EXTRACTOR_SOCKET",
+            private.path().join("absent-extractor.sock"),
+        )
+        .env("HADES_USE_GPU", "false")
+        .env("TOKIO_WORKER_THREADS", "2")
+        // The secret check below reads this log, so its level is fixed.
+        .env("RUST_LOG", "info")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut daemon = PrivateDaemon {
+        child,
+        ingests: Vec::new(),
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+            assert!(
+                daemon.child.try_wait().unwrap().is_none(),
+                "{}",
+                std::fs::read_to_string(&log).unwrap()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let a = PrivateMcp::connect_as(address, A_TOKEN).await;
+    let a_agent = PrivateMcp::connect_as(address, A_AGENT_TOKEN).await;
+    let b = PrivateMcp::connect_as(address, B_TOKEN).await;
+    let b_agent = PrivateMcp::connect_as(address, B_AGENT_TOKEN).await;
+    AgentWall {
+        daemon,
+        log,
+        a,
+        a_agent,
+        b,
+        b_agent,
+        _private: private,
+    }
+}
+
+/// Call a tool and keep its result for the secret check at the end.
+async fn seen_call(mcp: &PrivateMcp, seen: &mut Vec<String>, tool: &str, args: Value) -> Value {
+    let result = mcp.call_tool_result(tool, args).await;
+    seen.push(result.to_string());
+    result
+}
+
+/// The `data` of a call that must succeed.
+async fn seen_done(mcp: &PrivateMcp, seen: &mut Vec<String>, tool: &str, args: Value) -> Value {
+    let envelope = tool_envelope(&seen_call(mcp, seen, tool, args).await);
+    assert_eq!(envelope["success"], true, "{tool}: {envelope}");
+    envelope["data"].clone()
+}
+
+/// A call that must be refused with exactly this code and text.
+async fn seen_refused(
+    mcp: &PrivateMcp,
+    seen: &mut Vec<String>,
+    tool: &str,
+    args: Value,
+    code: &str,
+    text: &str,
+) {
+    let result = seen_call(mcp, seen, tool, args).await;
+    assert_eq!(result["isError"], true, "{tool}: {result}");
+    let envelope = tool_envelope(&result);
+    assert_eq!(envelope["error_code"], code, "{tool}: {envelope}");
+    assert_eq!(envelope["error"], text, "{tool}: {envelope}");
+}
+
+/// No secret of the four clients or their accounts is in the daemon's log or in a
+/// reply. A failure names the kind and never the secret.
+fn assert_agent_wall_kept_its_secrets(fx: &AccountFixture, log: &Path, seen: &[String]) {
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(
+        log.contains("mcp tool call"),
+        "the daemon log was not captured"
+    );
+    for (kind, secret) in [
+        ("the shared account's password", fx.shared.password.as_str()),
+        ("a's password", fx.a.password.as_str()),
+        ("b's password", fx.b.password.as_str()),
+        ("a's token", A_TOKEN),
+        ("the token of a's agent", A_AGENT_TOKEN),
+        ("b's token", B_TOKEN),
+        ("the token of b's agent", B_AGENT_TOKEN),
+    ] {
+        assert!(!log.contains(secret), "the daemon log holds {kind}");
+        assert!(
+            !seen.iter().any(|result| result.contains(secret)),
+            "a tool result holds {kind}"
+        );
+    }
+}
+
 /// Two users, an agent of each, and one workspace (g8). An agent's calls log in
 /// to ArangoDB as its user's account, so the database would let `a-agent` do
 /// everything `a` can. The tier check and the agent's gate in `handle_request`
@@ -1571,43 +1764,8 @@ async fn collection_is_absent(client: &hades_core::db::ArangoClient, name: &str)
 async fn account_wall_workspace_over_mcp() {
     use hades_core::db::crud;
     use hades_core::workspace::COLLECTIONS;
-    use sha2::Digest;
-    use std::os::unix::fs::PermissionsExt;
 
-    const A_TOKEN: &str = "fake-token-of-user-a-for-tests";
-    const A_AGENT_TOKEN: &str = "fake-token-of-agent-a-for-tests";
-    const B_TOKEN: &str = "fake-token-of-user-b-for-tests";
-    const B_AGENT_TOKEN: &str = "fake-token-of-agent-b-for-tests";
-
-    /// Call a tool and keep its result for the secret check at the end.
-    async fn call(mcp: &PrivateMcp, seen: &mut Vec<String>, tool: &str, args: Value) -> Value {
-        let result = mcp.call_tool_result(tool, args).await;
-        seen.push(result.to_string());
-        result
-    }
-
-    /// The `data` of a call that must succeed.
-    async fn done(mcp: &PrivateMcp, seen: &mut Vec<String>, tool: &str, args: Value) -> Value {
-        let envelope = tool_envelope(&call(mcp, seen, tool, args).await);
-        assert_eq!(envelope["success"], true, "{tool}: {envelope}");
-        envelope["data"].clone()
-    }
-
-    /// A call that must be refused with exactly this code and text.
-    async fn refused(
-        mcp: &PrivateMcp,
-        seen: &mut Vec<String>,
-        tool: &str,
-        args: Value,
-        code: &str,
-        text: &str,
-    ) {
-        let result = call(mcp, seen, tool, args).await;
-        assert_eq!(result["isError"], true, "{tool}: {result}");
-        let envelope = tool_envelope(&result);
-        assert_eq!(envelope["error_code"], code, "{tool}: {envelope}");
-        assert_eq!(envelope["error"], text, "{tool}: {envelope}");
-    }
+    use crate::{seen_call as call, seen_done as done, seen_refused as refused};
 
     with_temp_accounts("mcpws", |fx| async move {
         let a_db = fx.client(&fx.a, &fx.a.database);
@@ -1624,110 +1782,15 @@ async fn account_wall_workspace_over_mcp() {
         .await
         .unwrap();
 
-        let private = tempfile::tempdir().unwrap();
-        let token = private.path().join("token");
-        std::fs::write(&token, "private-fixture-token\n").unwrap();
-        let clients = private.path().join("wall-clients.yaml");
-        let mut entries = String::from("clients:\n");
-        // An agent's entry holds `agent_of` and nothing else of its own: its
-        // database and its login come from its user's entry (g8).
-        let user = |account: &hades_core::test_support::TestAccount| {
-            format!(
-                "default_db: {}\n    arango_user: {}",
-                account.database, account.user
-            )
-        };
-        for (name, secret, whose) in [
-            ("a", A_TOKEN, user(&fx.a)),
-            ("a-agent", A_AGENT_TOKEN, "agent_of: a".to_string()),
-            ("b", B_TOKEN, user(&fx.b)),
-            ("b-agent", B_AGENT_TOKEN, "agent_of: b".to_string()),
-        ] {
-            let hash: String = sha2::Sha256::digest(secret.as_bytes())
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            entries.push_str(&format!(
-                "  - name: {name}\n    tier: read\n    token_sha256: {hash}\n    {whose}\n"
-            ));
-        }
-        std::fs::write(&clients, entries).unwrap();
-        let users = private.path().join("users");
-        std::fs::create_dir(&users).unwrap();
-        std::fs::set_permissions(&users, std::fs::Permissions::from_mode(0o750)).unwrap();
-        for account in [&fx.a, &fx.b] {
-            let path = users.join(format!("{}.password", account.user));
-            std::fs::write(&path, format!("{}\n", account.password)).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-        }
-
-        let socket = private.path().join("daemon.sock");
-        let log = private.path().join("daemon.log");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-        // Provisioning stays off, and no step embeds or extracts anything, so
-        // both of those services are named at sockets that do not exist.
-        let child = Command::new(env!("CARGO_BIN_EXE_hades"))
-            .args(["--db", &fx.shared.database, "daemon", "--socket"])
-            .arg(&socket)
-            .args(["--mcp-bind", &address.to_string()])
-            .arg("--mcp-clients-file")
-            .arg(&clients)
-            .args([
-                "--mcp-tls-cert",
-                mcp_endpoint_file(&token, McpFile::Cert).as_str(),
-                "--mcp-tls-key",
-                mcp_endpoint_file(&token, McpFile::Key).as_str(),
-                "--mcp-require-accounts",
-            ])
-            .arg("--mcp-users-dir")
-            .arg(&users)
-            .env("ARANGO_SOCKET", &fx.socket)
-            .env("ARANGO_RO_SOCKET", &fx.socket)
-            .env("ARANGO_RW_SOCKET", &fx.socket)
-            .env("ARANGO_USERNAME", &fx.shared.user)
-            .env("ARANGO_PASSWORD", &fx.shared.password)
-            // The root login must not be what makes a call work.
-            .env_remove("ARANGO_AUTH_ROOT_PASSWORD")
-            .env(
-                "HADES_EMBEDDER_SOCKET",
-                private.path().join("absent-embedder.sock"),
-            )
-            .env(
-                "HADES_EXTRACTOR_SOCKET",
-                private.path().join("absent-extractor.sock"),
-            )
-            .env("HADES_USE_GPU", "false")
-            .env("TOKIO_WORKER_THREADS", "2")
-            // The secret check below reads this log, so its level is fixed.
-            .env("RUST_LOG", "info")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut daemon = PrivateDaemon {
-            child,
-            ingests: Vec::new(),
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while tokio::net::UnixStream::connect(&socket).await.is_err() {
-                assert!(
-                    daemon.child.try_wait().unwrap().is_none(),
-                    "{}",
-                    std::fs::read_to_string(&log).unwrap()
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let a = PrivateMcp::connect_as(address, A_TOKEN).await;
-        let a_agent = PrivateMcp::connect_as(address, A_AGENT_TOKEN).await;
-        let b = PrivateMcp::connect_as(address, B_TOKEN).await;
-        let b_agent = PrivateMcp::connect_as(address, B_AGENT_TOKEN).await;
+        let AgentWall {
+            a,
+            a_agent,
+            b,
+            b_agent,
+            log,
+            daemon: _daemon,
+            _private,
+        } = start_agent_wall(&fx).await;
         let mut seen = Vec::new();
         let person = json!({"name": "a", "role": "person", "user": "a"});
         let agent = json!({"name": "a-agent", "role": "agent", "user": "a"});
@@ -2099,28 +2162,216 @@ async fn account_wall_workspace_over_mcp() {
         assert_eq!(events[0]["operation"], "delete", "{history}");
         assert_eq!(events[0]["caller"], person, "{history}");
 
-        // 15. No secret reached the log or a client. A failure names the kind
-        // of secret and never prints it.
-        let log = std::fs::read_to_string(&log).unwrap();
-        assert!(
-            log.contains("mcp tool call"),
-            "the daemon log was not captured"
-        );
-        for (kind, secret) in [
-            ("the shared account's password", fx.shared.password.as_str()),
-            ("a's password", fx.a.password.as_str()),
-            ("b's password", fx.b.password.as_str()),
-            ("a's token", A_TOKEN),
-            ("the token of a's agent", A_AGENT_TOKEN),
-            ("b's token", B_TOKEN),
-            ("the token of b's agent", B_AGENT_TOKEN),
-        ] {
-            assert!(!log.contains(secret), "the daemon log holds {kind}");
-            assert!(
-                !seen.iter().any(|result| result.contains(secret)),
-                "a tool result holds {kind}"
-            );
+        // 15. No secret reached the log or a client.
+        assert_agent_wall_kept_its_secrets(&fx, &log, &seen);
+    })
+    .await;
+}
+
+/// The point of proposals (g8): an agent proposes, its own commit is refused and
+/// writes nothing, and only the credential that owns the database commits. As above,
+/// an agent's calls log in as its user's account, so HADES's own checks are what
+/// keep the agent out of the graph.
+#[tokio::test]
+async fn account_wall_proposals_over_mcp() {
+    use crate::{seen_call as call, seen_done as done, seen_refused as refused};
+    use hades_core::db::crud;
+
+    with_temp_accounts("mcpprop", |fx| async move {
+        let a_db = fx.client(&fx.a, &fx.a.database);
+        let b_db = fx.client(&fx.b, &fx.b.database);
+        let a_pool = ArangoPool::new(a_db.clone(), a_db.clone());
+        crud::create_collection(&a_pool, "documents", Some(2))
+            .await
+            .unwrap();
+        for key in ["paper-1", "paper-2"] {
+            crud::insert_document(&a_pool, "documents", &json!({"_key": key, "title": key}))
+                .await
+                .unwrap();
         }
+        let AgentWall {
+            a,
+            a_agent,
+            b,
+            b_agent,
+            log,
+            daemon: _daemon,
+            _private,
+        } = start_agent_wall(&fx).await;
+        let mut seen = Vec::new();
+        let agent = json!({"name": "a-agent", "role": "agent", "user": "a"});
+        // What a decision can write: the graph, and the events of the workspaces.
+        let counts = async || {
+            let mut counts = Vec::new();
+            for name in ["notes_nodes", "notes_edges", "hades_ws_events"] {
+                counts.push(crud::count_collection(&a_pool, name).await.unwrap());
+            }
+            counts
+        };
+
+        // 1. The agent proposes a note that cites an entry, and a link.
+        let created = done(
+            &a_agent,
+            &mut seen,
+            "workspace_create",
+            json!({"request_id": "create", "name": "claims"}),
+        )
+        .await;
+        let id = created["workspace"].as_str().unwrap().to_string();
+        let added = done(
+            &a_agent,
+            &mut seen,
+            "workspace_add",
+            json!({"request_id": "add", "workspace": id, "entries": [
+                {"kind": "item", "target": "documents/paper-1", "excerpt": "as part 4 says"},
+            ]}),
+        )
+        .await;
+        let entry = added["entries"][0]["id"].clone();
+        let note = done(
+            &a_agent,
+            &mut seen,
+            "workspace_propose",
+            json!({"request_id": "note", "workspace": id, "kind": "node", "label": "Claim",
+                "evidence": [entry], "links": [{"to": "documents/paper-1", "relation": "found_in"}]}),
+        )
+        .await;
+        assert_eq!(note["revision"], 1, "{note}");
+        let link = done(
+            &a_agent,
+            &mut seen,
+            "workspace_propose",
+            json!({"request_id": "link", "workspace": id, "kind": "edge",
+                "from": "documents/paper-1", "to": "documents/paper-2", "relation": "matches"}),
+        )
+        .await;
+        let proposals = [note["proposal"].clone(), link["proposal"].clone()];
+        let before = counts().await;
+        assert_eq!(before[..2], [0, 0], "a proposal reached the graph");
+
+        // 2. The agent's own decisions are refused and write nothing.
+        for (i, proposal) in proposals.iter().enumerate() {
+            for op in ["commit", "decline", "retract"] {
+                refused(
+                    &a_agent,
+                    &mut seen,
+                    &format!("workspace_{op}"),
+                    json!({"request_id": format!("{op}-{i}"), "proposal": proposal, "revision": 1}),
+                    "ACCESS_DENIED",
+                    &format!(
+                        "workspace {op} is held for the credential that owns database '{}'. \
+                         This credential is an agent of 'a'.",
+                        fx.a.database
+                    ),
+                )
+                .await;
+            }
+        }
+        assert_eq!(counts().await, before);
+
+        // 3. Nothing of A's is listed or decided from B's side.
+        for mcp in [&b, &b_agent] {
+            let listed = done(mcp, &mut seen, "workspace_proposals", json!({})).await;
+            assert_eq!(listed["proposals"], json!([]), "{listed}");
+        }
+        let foreign = call(
+            &b,
+            &mut seen,
+            "workspace_commit",
+            json!({"request_id": "foreign", "proposal": proposals[0], "revision": 1}),
+        )
+        .await;
+        assert_eq!(foreign["isError"], true, "{foreign}");
+        assert_eq!(tool_envelope(&foreign)["error_code"], "NOT_FOUND", "{foreign}");
+        assert!(collection_is_absent(&b_db, "notes_nodes").await);
+
+        // 4. The person reads both, each in the agent's name, and commits them.
+        let pending = done(&a, &mut seen, "workspace_proposals", json!({})).await;
+        let listed = pending["proposals"].as_array().unwrap();
+        assert_eq!(listed.len(), 2, "{pending}");
+        for proposal in listed {
+            assert_eq!(proposal["proposed_by"], agent, "{proposal}");
+        }
+        let commit = |request: &str, proposal: &Value| {
+            json!({"request_id": request, "proposal": proposal, "revision": 1})
+        };
+        let mut ids = Vec::new();
+        for (i, proposal) in proposals.iter().enumerate() {
+            let arguments = commit(&format!("person-{i}"), proposal);
+            let done = done(&a, &mut seen, "workspace_commit", arguments).await;
+            ids.push(done["created_ids"].clone());
+        }
+        let written: usize = ids.iter().map(|ids| ids.as_array().unwrap().len()).sum();
+        assert_eq!(written, 3, "{ids:?}");
+        let after = counts().await;
+        assert_eq!(after[..2], [1, 2]);
+        let arguments = commit("again", &proposals[0]);
+        let again = done(&a, &mut seen, "workspace_commit", arguments).await;
+        assert_eq!(again["created_ids"], ids[0], "{again}");
+        assert_eq!(again["changed"], false, "{again}");
+        assert_eq!(counts().await, after);
+
+        // 5. The agent finds the note in the graph, with both names on it.
+        let near = done(
+            &a_agent,
+            &mut seen,
+            "graph_neighbors",
+            json!({"vertex": "documents/paper-1", "graph": "notes"}),
+        )
+        .await;
+        let note_id = ids[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .find_map(|id| id.strip_prefix("notes_nodes/"))
+            .unwrap()
+            .to_string();
+        assert!(near.to_string().contains(&note_id), "{near}");
+        let row = done(
+            &a_agent,
+            &mut seen,
+            "db_get",
+            json!({"collection": "notes_nodes", "key": note_id}),
+        )
+        .await;
+        let row = row.to_string();
+        for held in ["a-agent", "committed_by", "as part 4 says"] {
+            assert!(row.contains(held), "no {held} in {row}");
+        }
+
+        // 6. The person takes both back.
+        for (i, proposal) in proposals.iter().enumerate() {
+            let arguments = commit(&format!("back-{i}"), proposal);
+            done(&a, &mut seen, "workspace_retract", arguments).await;
+        }
+        assert_eq!(counts().await[..2], [0, 0]);
+
+        // 7. Each event names its caller, and no refused call left one.
+        let history = done(&a, &mut seen, "workspace_history", json!({"workspace": id})).await;
+        let events: Vec<_> = history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| json!([event["operation"], event["caller"]["name"]]))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                json!(["create", "a-agent"]),
+                json!(["add", "a-agent"]),
+                json!(["propose", "a-agent"]),
+                json!(["propose", "a-agent"]),
+                json!(["commit", "a"]),
+                json!(["commit", "a"]),
+                json!(["retract", "a"]),
+                json!(["retract", "a"]),
+            ],
+            "{history}"
+        );
+
+        // 8. No secret reached the log or a client.
+        assert_agent_wall_kept_its_secrets(&fx, &log, &seen);
     })
     .await;
 }

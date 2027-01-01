@@ -601,6 +601,27 @@ async fn the_new_refusals_read_as_a_catalog() {
         "collection 'documents' declares no field 'color'; declared fields: kind, project",
         "a condition is a value, a list of values, {\"not\": value} or {\"from\": value, \
          \"to\": value}",
+        // The proposal operations, from `workspace/proposals.rs` and `decide.rs` (g8).
+        "workspace '0123456789abcdef' holds 500 pending proposals and one workspace holds \
+         at most 500",
+        "proposal '0123456789abcdef-p1' is at revision 3, not 1",
+        "proposal '0123456789abcdef-p1' is declined, and commit takes a pending proposal",
+        "proposal '0123456789abcdef-p1' names 'documents/a' in draft.from, and this database \
+         no longer holds that row",
+        "proposal '0123456789abcdef-p1' cites entry '0123456789abcdef-1', which changed after \
+         revision 1 was recorded",
+        "row 'notes_nodes/0123456789abcdef-p1' exists already, and proposal \
+         '0123456789abcdef-p1' did not write it",
+        "row 'notes_nodes/0123456789abcdef-p1' no longer carries the stamp of proposal \
+         '0123456789abcdef-p1', and retract removes only rows that do",
+        "edge 'notes_edges/x' ends at 'notes_nodes/y', and retract removes no row that \
+         another edge ends at",
+        "workspace '0123456789abcdef' holds committed proposal '0123456789abcdef-p1', and \
+         delete erases no history behind rows in the graph",
+        "workspace '0123456789abcdef' is being deleted and takes no other write. Another \
+         delete of it continues where the last one stopped",
+        "no live entry '0123456789abcdef-2' in workspace '0123456789abcdef'",
+        "no proposal '0123456789abcdef-p9' in database 'laptop_kb'",
     ] {
         assert!(directive_phrases(text).is_empty(), "{text}");
     }
@@ -1106,7 +1127,7 @@ async fn modern_tools_list_has_no_session_header() {
     assert_eq!(status, StatusCode::OK, "{value}");
     assert_json_content_type(&headers);
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 44);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 50);
 }
 
 #[tokio::test]
@@ -1121,7 +1142,7 @@ async fn legacy_tools_list_without_session_succeeds() {
     .await;
     assert_eq!(status, StatusCode::OK, "{value}");
     assert!(headers.get("mcp-session-id").is_none());
-    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 44);
+    assert_eq!(value["result"]["tools"].as_array().unwrap().len(), 50);
 }
 
 /// The chat's one tool left with the chat (g9 step 2): it is not listed, and a
@@ -2405,6 +2426,30 @@ fn workspace_calls() -> Vec<WorkspaceCall> {
         ("workspace_discard", "write", "discard", on(json!({}))),
         ("workspace_restore", "write", "restore", on(json!({}))),
         ("workspace_delete", "decide", "delete", on(json!({}))),
+        (
+            "workspace_proposals",
+            "read",
+            "proposals",
+            json!({"status": "declined", "workspace": WS, "after": format!("{WS}-p2"), "limit": 5}),
+        ),
+        (
+            "workspace_commit",
+            "decide",
+            "commit",
+            json!({"proposal": format!("{WS}-p1"), "revision": 1}),
+        ),
+        (
+            "workspace_decline",
+            "decide",
+            "decline",
+            json!({"proposal": format!("{WS}-p1"), "revision": 1, "reason": "no"}),
+        ),
+        (
+            "workspace_retract",
+            "decide",
+            "retract",
+            json!({"proposal": format!("{WS}-p1"), "revision": 2}),
+        ),
     ]
     .into_iter()
     .map(|(tool, command, op, own)| {
@@ -2423,7 +2468,53 @@ fn workspace_calls() -> Vec<WorkspaceCall> {
             frame: json!({"command": format!("workspace.{command}"), "params": params}),
         }
     })
+    .chain(draft_calls())
     .collect()
+}
+
+/// The two draft tools, a call for each kind. Their arguments are flat, and the
+/// draft of the command holds them.
+fn draft_calls() -> Vec<WorkspaceCall> {
+    let entry = format!("{WS}-1");
+    let node = json!({
+        "graph": "notes", "label": "Claim", "text": "t",
+        "is": [{"text": "a claim", "entry": entry}], "is_not": [{"text": "a proof", "entry": null}],
+        "evidence": [entry], "links": [{"to": "documents/a", "relation": "found_in", "text": "l"}],
+        "inferred": true, "rationale": "r",
+    });
+    let edge = json!({
+        "graph": "notes", "from": "documents/a", "to": "documents/b", "relation": "matches",
+        "text": "t", "evidence": [entry], "inferred": false, "rationale": "r",
+    });
+    let target = [
+        ("workspace_propose", "propose", json!({"workspace": WS})),
+        (
+            "workspace_revise",
+            "revise",
+            json!({"proposal": format!("{WS}-p1"), "revision": 1}),
+        ),
+    ];
+    let mut calls = Vec::new();
+    for (tool, op, names) in target {
+        for (kind, draft) in [("node", &node), ("edge", &edge)] {
+            let envelope = json!({"request_id": "r1", "sender_label": "a-model"});
+            let arguments = joined(&joined(&envelope, &names), draft);
+            let arguments = joined(&arguments, &json!({"kind": kind}));
+            let tagged = joined(draft, &json!({"kind": kind}));
+            let operation = joined(
+                &joined(&names, &json!({"op": op})),
+                &json!({"draft": tagged}),
+            );
+            calls.push(WorkspaceCall {
+                tool,
+                arguments,
+                frame: json!({"command": "workspace.write", "params": {
+                    "request_id": "r1", "label": "a-model", "operation": operation,
+                }}),
+            });
+        }
+    }
+    calls
 }
 
 #[tokio::test]
@@ -2504,19 +2595,25 @@ async fn each_workspace_tool_builds_its_command() {
             (tool.name.to_string(), names)
         })
         .collect();
-    let mut table: Vec<(String, Vec<String>)> = calls
-        .iter()
-        .map(|call| {
-            let with_db = joined(&call.arguments, &json!({"db": "x"}));
-            let mut names: Vec<String> = with_db.as_object().unwrap().keys().cloned().collect();
-            names.sort();
-            (call.tool.to_string(), names)
-        })
+    // A draft tool has two calls, one for each kind, and takes the arguments
+    // of both.
+    let mut named: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        Default::default();
+    for call in &calls {
+        let with_db = joined(&call.arguments, &json!({"db": "x"}));
+        let names = with_db.as_object().unwrap().keys().cloned();
+        named
+            .entry(call.tool.to_string())
+            .or_default()
+            .extend(names);
+    }
+    let table: Vec<(String, Vec<String>)> = named
+        .into_iter()
+        .map(|(tool, names)| (tool, names.into_iter().collect()))
         .collect();
-    table.sort();
     listed.sort();
     assert_eq!(listed, table);
-    assert_eq!(table.len(), 11);
+    assert_eq!(table.len(), 17);
 
     for (i, call) in calls.iter().enumerate() {
         let arguments = joined(&call.arguments, &json!({"db": "named_kb"}));
@@ -2584,6 +2681,19 @@ async fn a_workspace_argument_left_out_takes_its_stated_default() {
                 "seen": true}),
             json!({"op": "change", "workspace": WS, "entry": entry, "revision": 1,
                 "excerpt": null, "note": null, "seen": true, "text": null}),
+        ),
+        (
+            "workspace_proposals",
+            json!({}),
+            json!({"op": "proposals", "status": "pending", "workspace": null, "after": null,
+                "limit": null}),
+        ),
+        (
+            "workspace_propose",
+            json!({"request_id": "r1", "workspace": WS, "kind": "node", "label": "Claim"}),
+            json!({"op": "propose", "workspace": WS, "draft": {"kind": "node", "graph": "notes",
+                "label": "Claim", "text": "", "is": [], "is_not": [], "evidence": [],
+                "links": [], "inferred": false, "rationale": null}}),
         ),
     ];
     for (i, (tool, arguments, operation)) in cases.into_iter().enumerate() {
@@ -2681,12 +2791,65 @@ async fn each_workspace_tool_is_held_to_the_callers_own_database() {
     }
 }
 
+#[tokio::test]
+async fn a_field_of_the_other_kind_is_refused_before_dispatch() {
+    let fake = ok_fake();
+    let router = workspace_router(fake.clone(), workspace_clients("laptop_kb"));
+    let base = json!({"request_id": "r1", "workspace": WS});
+    let edge = json!({"kind": "edge", "from": "documents/a", "to": "documents/b",
+        "relation": "matches"});
+    let node = json!({"kind": "node", "label": "Claim"});
+    for (i, (arguments, wanted)) in [
+        (
+            joined(&edge, &json!({"is": [{"text": "x"}]})),
+            "a draft of kind edge holds no is",
+        ),
+        (
+            joined(&edge, &json!({"label": "x"})),
+            "a draft of kind edge holds no label",
+        ),
+        (
+            joined(&node, &json!({"relation": "matches"})),
+            "a draft of kind node holds no relation",
+        ),
+        (
+            json!({"kind": "field", "label": "x"}),
+            "kind is node or edge, not 'field'",
+        ),
+        (
+            json!({"kind": "node"}),
+            "a draft of kind node: missing field `label`",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for tool in ["workspace_propose", "workspace_revise"] {
+            let mut arguments = joined(&base, &arguments);
+            if tool == "workspace_revise" {
+                arguments.as_object_mut().unwrap().remove("workspace");
+                arguments["proposal"] = json!(format!("{WS}-p1"));
+                arguments["revision"] = json!(1);
+            }
+            let id = 280 + i as u64;
+            let reply = call_tool_as(&router, "Bearer reader-token", id, tool, arguments).await;
+            assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+            let refusal = envelope(&reply["result"]);
+            assert_eq!(refusal["error_code"], "INVALID_PARAMS", "{refusal}");
+            assert_eq!(refusal["error"], wanted, "{tool}");
+            assert!(directive_phrases(wanted).is_empty());
+        }
+    }
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
 #[test]
 fn the_workspace_texts_state_the_limits_of_the_code() {
-    use hades_core::db::transaction::MAX_TRANSACTION_BYTES;
     use hades_core::workspace::{
-        LIST_MAX, MAX_ADD, MAX_LABEL_BYTES, MAX_LIVE_ENTRIES, MAX_NAME_BYTES, MAX_PURPOSE_BYTES,
-        MAX_REPLY_BYTES, MAX_REQUEST_BYTES, MAX_TEXT_BYTES, PAGE_DEFAULT, PAGE_MAX,
+        LIST_MAX, MAX_ADD, MAX_DRAFT_BYTES, MAX_EVIDENCE, MAX_EVIDENCE_BYTES, MAX_LABEL_BYTES,
+        MAX_LINE_BYTES, MAX_LINKS, MAX_LIVE_ENTRIES, MAX_NAME_BYTES, MAX_NODE_LABEL_BYTES,
+        MAX_PENDING_PROPOSALS, MAX_PURPOSE_BYTES, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
+        MAX_STATEMENTS, MAX_TEXT_BYTES, PAGE_DEFAULT, PAGE_MAX, STATE_PROPOSALS,
     };
     let tools = HadesMcpServer::tool_router().list_all();
     let find = |name: &str| tools.iter().find(|tool| tool.name == name).unwrap();
@@ -2697,8 +2860,8 @@ fn the_workspace_texts_state_the_limits_of_the_code() {
         ("workspace_list", reply.clone()),
         ("workspace_state", page.clone()),
         ("workspace_state", reply.clone()),
-        ("workspace_history", page),
-        ("workspace_history", reply),
+        ("workspace_history", page.clone()),
+        ("workspace_history", reply.clone()),
         ("workspace_add", format!("Adds 1 to {MAX_ADD} entries")),
         ("workspace_add", format!("more than {MAX_ADD} entries")),
         (
@@ -2709,15 +2872,63 @@ fn the_workspace_texts_state_the_limits_of_the_code() {
             "workspace_add",
             format!("pass {MAX_LIVE_ENTRIES} live entries"),
         ),
+        ("workspace_proposals", page.clone()),
+        ("workspace_proposals", reply.clone()),
         (
-            "workspace_delete",
-            format!("holds, {MAX_TRANSACTION_BYTES} bytes of changes"),
+            "workspace_propose",
+            format!("up to {MAX_EVIDENCE} entry ids"),
+        ),
+        (
+            "workspace_propose",
+            format!("a draft over {} KiB", MAX_DRAFT_BYTES / 1024),
+        ),
+        (
+            "workspace_propose",
+            format!("evidence over {} KiB", MAX_EVIDENCE_BYTES / 1024),
+        ),
+        (
+            "workspace_propose",
+            format!("{MAX_PENDING_PROPOSALS} pending proposals"),
+        ),
+        ("workspace_decline", format!("up to {MAX_LINE_BYTES} bytes")),
+        (
+            "workspace_state",
+            format!("up to {STATE_PROPOSALS} pending proposals"),
         ),
     ] {
         let text = find(tool).description.as_deref().unwrap_or_default();
         assert!(text.contains(&wanted), "{tool}: no '{wanted}' in: {text}");
     }
+    // A staged delete has no size at which it is refused.
+    let delete = find("workspace_delete").description.as_deref().unwrap();
+    assert!(delete.contains("finished is false"), "{delete}");
+    assert!(!delete.contains("33554432"), "{delete}");
     for (tool, argument, wanted) in [
+        (
+            "workspace_propose",
+            "label",
+            format!("1 to {MAX_NODE_LABEL_BYTES} bytes"),
+        ),
+        (
+            "workspace_propose",
+            "sender_label",
+            format!("at most {MAX_LABEL_BYTES} bytes"),
+        ),
+        (
+            "workspace_propose",
+            "is",
+            format!("up to {MAX_STATEMENTS} statements"),
+        ),
+        (
+            "workspace_propose",
+            "links",
+            format!("Up to {MAX_LINKS} edges"),
+        ),
+        (
+            "workspace_propose",
+            "rationale",
+            format!("up to {MAX_LINE_BYTES} bytes"),
+        ),
         (
             "workspace_state",
             "limit",
@@ -2872,7 +3083,6 @@ async fn workspace_refusals() -> Vec<String> {
     let note = json!({"kind": "note", "text": "t"});
     let big = json!({"kind": "note", "text": "x".repeat(12_000)});
     let item = |target: &str| json!([{"kind": "item", "target": target}]);
-    let size = "Maximal transaction size limit of 33554432 bytes is reached";
 
     // By the agent, which holds every write. (tool, arguments, answers, words)
     let by_agent: Vec<(&str, Value, Vec<Reply>, &str)> = vec![
@@ -2882,6 +3092,40 @@ async fn workspace_refusals() -> Vec<String> {
             discard(),
             vec![],
             "and this call names neither",
+        ),
+        (
+            "workspace_propose",
+            write(json!({"kind": "node", "label": " "})),
+            vec![],
+            "'draft.label': 1 to 200 bytes",
+        ),
+        (
+            "workspace_propose",
+            write(json!({"kind": "node", "label": "l", "inferred": true})),
+            vec![],
+            "an inferred draft holds a rationale",
+        ),
+        (
+            "workspace_propose",
+            write(json!({"kind": "node", "label": "l",
+                "is": [{"text": "t", "entry": entry}]})),
+            vec![],
+            "is not in this draft's evidence",
+        ),
+        (
+            "workspace_propose",
+            write(
+                json!({"kind": "edge", "from": "tasks/a", "to": "documents/b",
+                "relation": "r"}),
+            ),
+            vec![],
+            "collection 'tasks' is not in graph 'notes'",
+        ),
+        (
+            "workspace_propose",
+            write(json!({"kind": "node", "label": "l", "evidence": [entry, entry]})),
+            vec![],
+            "at most 10 entries, each named once",
         ),
         (
             "workspace_add",
@@ -3066,21 +3310,12 @@ async fn workspace_refusals() -> Vec<String> {
             "Agent session cannot invoke Provisioning-tier command on this endpoint",
         ),
     ];
-    let by_person = vec![
-        (
-            "workspace_delete",
-            discard(),
-            transaction(vec![held(false, 1)]),
-            "is not discarded, and delete erases only a discarded workspace",
-        ),
-        (
-            "workspace_delete",
-            discard(),
-            transaction(vec![held(true, 1), error(500, 32, size)]),
-            "one transaction holds at most 33554432 bytes of changes. \
-             This delete passed that size, was refused, and erased nothing",
-        ),
-    ];
+    let by_person = vec![(
+        "workspace_delete",
+        discard(),
+        transaction(vec![held(false, 1)]),
+        "is not discarded, and delete erases only a discarded workspace",
+    )];
     let mut texts = Vec::new();
     let mut conflicts = 0;
     for (client, cases) in [("reader", by_agent), ("laptop", by_person)] {

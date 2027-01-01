@@ -90,6 +90,58 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   value, any of some values, not, and a range. `orient` lists the fields as
   `filter_fields`. A filtered search ranks every matching vector exactly.
 - `lookup_fields` of a schema file takes a list field, written as `tags[*]` (g16).
+- Six MCP tools for workspace proposals (g8): `workspace_propose`,
+  `workspace_revise` and `workspace_proposals`, which an agent of the user holds
+  too, and `workspace_commit`, `workspace_decline` and `workspace_retract`, which
+  are held for the credential that owns the database. An agent's commit is
+  refused and writes nothing. The texts of `workspace_delete`, `workspace_discard`,
+  `workspace_restore`, `workspace_list` and `workspace_state` say what they do
+  now.
+- `scripts/check_workspace_ops.py` (g8): a person's commands to list, commit,
+  decline and retract proposals, and `roundtrip`, which checks with a person's
+  and an agent's credential that the agent's commit is refused and writes nothing.
+- `home_forget` also takes the name of a removed code file out of the nodes of
+  authored graphs (g8, g13). A committed note holds a copy of its evidence, and
+  an entry there names the file it points at.
+- `delete` of a discarded workspace runs in stages (g8), so no size of workspace
+  stops it. Each stage is one bounded transaction, and a delete that broke off or
+  ran for 30 seconds goes on with the next `delete` of that workspace, under any
+  request id. The receipt counts the entries, proposals and events erased and
+  says whether the delete is `finished`. A workspace being deleted takes no other
+  write, `restore` included, and no read shows a part of it. A workspace that
+  holds a committed proposal is refused by that proposal's id until the proposal
+  is retracted.
+- `decline` and `retract` of a workspace proposal (g8), held for the credential
+  that owns the database. `decline` closes a pending proposal with an optional
+  reason of up to 2,000 bytes and writes nothing to the graph. `retract` removes
+  the rows a commit wrote and no other. It is refused, and nothing is removed,
+  when a row no longer carries the proposal's stamp or when another edge of any
+  edge collection ends at one. A row that is gone already is passed over and
+  named, and a dropped graph does not hold a retract back.
+- `commit` of a workspace proposal (g8), held for the credential that owns the
+  database: it writes the note and its links, or the one link, to the authored
+  graph the draft names, everything or nothing in one transaction. Each row holds
+  who first proposed it, everybody who revised it and who committed it, and its
+  own copy of the evidence. A statement of a note names who wrote the draft that
+  was committed. The
+  call names the revision that was read. It is refused, and nothing is written,
+  when the proposal has moved on, when a cited entry has changed or was removed,
+  when a row that a link ends at is gone, or when a key is taken. A second commit
+  of the same proposal returns the first one's ids.
+- `kg_add_edge` looks at the edge's two ends inside the transaction that inserts
+  it, so a retract cannot remove an end in between.
+- Proposals in a workspace (g8): `propose` stages a draft of a note or a link,
+  `revise` replaces the draft of a pending one, and the read `proposals` pages
+  them by status, oldest first. A proposal keeps a copy of the evidence it cites
+  and names who proposed and who last revised it. A proposal alone reaches no
+  graph. The first page of `state` lists up to 100 pending proposals without
+  their drafts, and a workspace shows its counts of pending and committed ones.
+  A workspace holds at most 500 pending proposals.
+- The first workspace of a database also makes an authored graph named `notes`
+  (g8), with the collections it links: `notes_nodes`, `notes_edges`, and
+  `documents` and `codebase_files` where they are missing. A database where that
+  name is taken keeps what it holds and gets no graph. Workspace setup accepts
+  the new collections in a managed database.
 - The three MCP check scripts present a client certificate (g9 step 4, s46):
   `check_mcp_workflow.py`, `check_retrieval_eval.py` and `check_mcp_account_wall.py`
   take `--client-cert-file` and `--client-key-file`. The account check takes one pair
@@ -959,6 +1011,9 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   scripts accept only `https://` URLs. Clients need OpenSSL 3.5 or later (Node
   24.5.0 or later, the first 24.x on OpenSSL 3.5, and Python built on 3.5).
 
+- `kg.create` answers `CONFLICT` for every form of a lost race for one graph
+  name (g8): ArangoDB's errors 1210 and 1200 beside 1925. Those two were a
+  query failure before.
 - MCP tool, parameter and server-instruction text now reads as a library
   catalog (s27). It states what is held, how to retrieve it, what it costs and
   what is refused, and no longer tells the agent what to do. For example,

@@ -64,8 +64,8 @@ use hades_core::service::{self, ConnectionPolicy};
 #[cfg(test)]
 use hades_core::service::{DatabaseScope, WorkspaceGrant};
 use hades_core::workspace::{
-    CallerRole, DecideOp, DecideRequest, EntryKind, NewEntry, ReadOp, ReadRequest, WriteOp,
-    WriteRequest,
+    CallerRole, DecideOp, DecideRequest, Draft, DraftLink, DraftStatement, EntryKind, NewEntry,
+    ProposalStatus, ReadOp, ReadRequest, WriteOp, WriteRequest,
 };
 
 use super::mcp_accounts::{Account, AccountSet};
@@ -1563,6 +1563,16 @@ macro_rules! revision_field_doc {
         "The entry's revision, as workspace_state reports it."
     };
 }
+macro_rules! proposal_field_doc {
+    () => {
+        "A proposal id, as workspace_proposals and workspace_propose return it."
+    };
+}
+macro_rules! proposal_revision_field_doc {
+    () => {
+        "The proposal's revision, as workspace_proposals reports it."
+    };
+}
 macro_rules! after_field_doc {
     () => {
         "The more value of the page before. Omitted: the first page. more is null on the last page."
@@ -1717,6 +1727,187 @@ struct WorkspaceOnlyArgs {
     label: Option<String>,
     #[schemars(description = workspace_field_doc!())]
     workspace: String,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceProposalsArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = "The status listed. Default pending.")]
+    status: Option<ProposalStatus>,
+    #[schemars(description = "A workspace id. Omitted: every workspace that is not discarded.")]
+    workspace: Option<String>,
+    #[schemars(description = after_field_doc!())]
+    after: Option<String>,
+    #[schemars(description = limit_field_doc!())]
+    limit: Option<u32>,
+}
+
+/// Shared doc texts of the two draft tools.
+macro_rules! sender_label_field_doc {
+    () => {
+        "Free text such as a model name, at most 200 bytes. Stored as a label on the proposal \
+         and the event, never as identity."
+    };
+}
+macro_rules! kind_field_doc {
+    () => {
+        "node or edge"
+    };
+}
+
+/// The draft of a proposal, flat: a node's fields and an edge's side by side.
+/// Which of them a kind holds is for [`flat_draft`] to say.
+#[derive(serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+struct DraftArgs {
+    #[schemars(
+        description = "The authored graph the draft is for. Default notes, which holds notes."
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graph: Option<String>,
+    #[schemars(description = "The note's label, 1 to 200 bytes. Only a node holds one.")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    #[schemars(description = "The text of the note or of the edge, at most 12000 bytes.")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[schemars(description = "What the note is: up to 20 statements. Only a node holds them.")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is: Option<Vec<DraftStatement>>,
+    #[schemars(description = "What the note is not: up to 20 statements. Only a node holds them.")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_not: Option<Vec<DraftStatement>>,
+    #[schemars(description = "Up to 10 entry ids of the workspace that the draft rests on.")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<Vec<String>>,
+    #[schemars(
+        description = "Up to 10 edges from the new note to rows that exist. Only a node holds them."
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    links: Option<Vec<DraftLink>>,
+    #[schemars(
+        description = "The row an edge starts at, as collection/key. Only an edge holds one."
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<String>,
+    #[schemars(
+        description = "The row an edge ends at, as collection/key. Only an edge holds one."
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<String>,
+    #[schemars(
+        description = "The edge's relation, 1 to 64 letters, digits, underscores or hyphens. Only an edge holds one."
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relation: Option<String>,
+    #[schemars(
+        description = "True when the draft is an inference and not stated by its evidence."
+    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inferred: Option<bool>,
+    #[schemars(description = "The reasoning, up to 2000 bytes. Required when inferred is true.")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rationale: Option<String>,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceProposeArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = sender_label_field_doc!())]
+    sender_label: Option<String>,
+    #[schemars(description = workspace_field_doc!())]
+    workspace: String,
+    #[schemars(description = kind_field_doc!())]
+    kind: String,
+    #[serde(flatten)]
+    draft: DraftArgs,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceReviseArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = sender_label_field_doc!())]
+    sender_label: Option<String>,
+    #[schemars(description = proposal_field_doc!())]
+    proposal: String,
+    #[schemars(description = proposal_revision_field_doc!())]
+    revision: u64,
+    #[schemars(description = kind_field_doc!())]
+    kind: String,
+    #[serde(flatten)]
+    draft: DraftArgs,
+}
+
+/// For commit and retract, which name a proposal as it was read.
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceProposalArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = proposal_field_doc!())]
+    proposal: String,
+    #[schemars(description = proposal_revision_field_doc!())]
+    revision: u64,
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceDeclineArgs {
+    #[schemars(description = db_field_doc!())]
+    db: Option<String>,
+    #[schemars(description = request_id_field_doc!())]
+    request_id: String,
+    #[schemars(description = label_field_doc!())]
+    label: Option<String>,
+    #[schemars(description = proposal_field_doc!())]
+    proposal: String,
+    #[schemars(description = proposal_revision_field_doc!())]
+    revision: u64,
+    #[schemars(description = "Why it is declined, up to 2000 bytes. Stored on the proposal.")]
+    reason: Option<String>,
+}
+
+/// The draft that the flat arguments of `kind` make. A field of the other kind
+/// is named in the refusal, where the parse would only call it unknown.
+fn flat_draft(kind: &str, args: DraftArgs) -> Result<Draft, String> {
+    let other: &[&str] = match kind {
+        "node" => &["from", "to", "relation"],
+        "edge" => &["label", "is", "is_not", "links"],
+        _ => return Err(format!("kind is node or edge, not '{kind}'")),
+    };
+    // Only the arguments that were sent are in the object.
+    let mut fields = match serde_json::to_value(args) {
+        Ok(serde_json::Value::Object(fields)) => fields,
+        _ => return Err("the draft could not be read".into()),
+    };
+    if let Some(field) = other.iter().find(|field| fields.contains_key(**field)) {
+        return Err(format!("a draft of kind {kind} holds no {field}"));
+    }
+    fields.insert("kind".into(), kind.into());
+    serde_json::from_value(fields.into())
+        .map_err(|error| format!("a draft of kind {kind}: {error}"))
+}
+
+/// As [`workspace_write`], for a decision.
+fn workspace_decide(
+    request_id: String,
+    label: Option<String>,
+    operation: DecideOp,
+) -> DaemonCommand {
+    DaemonCommand::WorkspaceDecide(DecideRequest {
+        request_id,
+        label,
+        operation,
+        caller: None,
+    })
 }
 
 /// The command of a workspace write. The caller stays empty: the service layer
@@ -2932,7 +3123,7 @@ impl HadesMcpServer {
     // which is the service's to say, so every client is shown all eleven.
 
     #[tool(
-        description = "The workspaces of a database: id, name, purpose, who created each, its live entry count and its last change, newest change first. At most 100, a reply ends early at 1 MiB, and partial is true when more exist. No argument returns the rest. A workspace is scratch space, and nothing in one is in the graph. discarded lists the discarded ones in place of the live ones. A database with no workspace returns none."
+        description = "The workspaces of a database: id, name, purpose, who created each, its counts of live entries and of pending and committed proposals, and its last change, newest change first. At most 100, a reply ends early at 1 MiB, and partial is true when more exist. No argument returns the rest. A workspace is scratch space, and nothing in one is in the graph. discarded lists the discarded ones in place of the live ones. A database with no workspace returns none."
     )]
     async fn workspace_list(
         &self,
@@ -2953,7 +3144,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "One workspace and its entries, oldest first. An entry is an item (a pointer to a row, with an optional excerpt), a pin (a pointer with a note and a seen flag) or a note (text on the workspace or on another entry). Each entry names who added it: the credential, its role and the user it acts for. At most limit entries a call (default 100, most 500), and a reply ends early at 1 MiB. more is the after value of the next page. kinds keeps only the named kinds. Removed entries are left out unless removed is true. Refused: an id that is not a workspace of this database."
+        description = "One workspace and its entries, oldest first. An entry is an item (a pointer to a row, with an optional excerpt), a pin (a pointer with a note and a seen flag) or a note (text on the workspace or on another entry). Each entry names who added it: the credential, its role and the user it acts for. The first page also lists up to 100 pending proposals without their drafts, and workspace_proposals returns the drafts. At most limit entries a call (default 100, most 500), and a reply ends early at 1 MiB. more is the after value of the next page. kinds keeps only the named kinds. Removed entries are left out unless removed is true. Refused: an id that is not a workspace of this database."
     )]
     async fn workspace_state(
         &self,
@@ -3113,7 +3304,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Hides a workspace from workspace_list. Its entries and history stay, and workspace_restore brings it back. The one write a discarded workspace takes is workspace_restore, and workspace_delete erases it."
+        description = "Hides a workspace from workspace_list. Its entries and history stay, and workspace_restore brings it back. A discarded workspace takes no other write and no decision on its proposals."
     )]
     async fn workspace_discard(
         &self,
@@ -3132,7 +3323,9 @@ impl HadesMcpServer {
         .await
     }
 
-    #[tool(description = "Brings a discarded workspace back into workspace_list.")]
+    #[tool(
+        description = "Brings a discarded workspace back into workspace_list. Refused: a workspace that is being deleted."
+    )]
     async fn workspace_restore(
         &self,
         Extension(parts): Extension<Parts>,
@@ -3151,7 +3344,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Erases a discarded workspace with its entries and its history, and leaves one event that records who deleted it and when. The request_ids of the erased writes are forgotten with them. Held for the credential that owns the database, so an agent's credential is refused. Refused: a workspace that is not discarded, and a delete that passes what one transaction holds, 33554432 bytes of changes: it erases nothing."
+        description = "Erases a discarded workspace with its entries, its proposals and its history, and leaves one event that records who deleted it and when. The request_ids of the erased writes are forgotten with them. The rows go in batches. finished is false when a large workspace was not done within the call, and the same call again continues it. Once a delete has begun, the workspace takes no other write, and restore is refused. Returns the counts erased. Held for the credential that owns the database, so an agent's credential is refused. Refused: a workspace that is not discarded, and one with a committed proposal."
     )]
     async fn workspace_delete(
         &self,
@@ -3162,14 +3355,152 @@ impl HadesMcpServer {
             "workspace_delete",
             &parts,
             a.db,
-            DaemonCommand::WorkspaceDecide(DecideRequest {
-                request_id: a.request_id,
-                label: a.label,
-                operation: DecideOp::Delete {
+            workspace_decide(
+                a.request_id,
+                a.label,
+                DecideOp::Delete {
                     workspace: a.workspace,
                 },
-                caller: None,
+            ),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Proposals by status, oldest first: pending (the default), committed, declined or retracted. Each holds its id, revision and draft, a copy of the evidence it cites, and who proposed, last revised and decided it: the credential, its role and the user it acts for. A declined one holds the reason when one was given, and a committed one holds the ids it created. workspace keeps one workspace's. Without it, proposals of discarded workspaces are left out. At most limit a call (default 100, most 500), and a reply ends early at 1 MiB. more is the after value of the next page."
+    )]
+    async fn workspace_proposals(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceProposalsArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.run(
+            "workspace_proposals",
+            &parts,
+            a.db,
+            DaemonCommand::WorkspaceRead(ReadRequest {
+                operation: ReadOp::Proposals {
+                    status: a.status.unwrap_or_default(),
+                    workspace: a.workspace,
+                    after: a.after,
+                    limit: a.limit,
+                },
             }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Records a draft of a note or a link in a workspace. Nothing reaches the graph until the credential that owns the database commits it. kind is node or edge. A node takes label, text, is, is_not and links. An edge takes from, to, relation and text. Both take graph, evidence, inferred and rationale. graph names an authored graph and defaults to notes. An edge ends at a node of that graph, a document or a code file that exists now. evidence lists up to 10 entry ids of the same workspace, and a copy of each is kept with the draft. An inferred draft carries a rationale. Returns the proposal id and revision 1. Refused: a field the kind does not hold, an end or an entry that is not there, a draft over 64 KiB, evidence over 128 KiB, and a workspace with 500 pending proposals."
+    )]
+    async fn workspace_propose(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceProposeArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let draft = match flat_draft(&a.kind, a.draft) {
+            Ok(draft) => draft,
+            Err(reason) => return gate_refusal("INVALID_PARAMS", reason),
+        };
+        let operation = WriteOp::Propose {
+            workspace: a.workspace,
+            draft,
+        };
+        self.run(
+            "workspace_propose",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.sender_label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Replaces the draft of a pending proposal, whoever proposed it, and records who revised it. The arguments are the whole new draft, as in workspace_propose. The evidence is copied again as it is now. revision is the proposal's revision, and a stale one is refused with CONFLICT. Returns the new revision. Refused: a proposal that is committed, declined or retracted."
+    )]
+    async fn workspace_revise(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceReviseArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let draft = match flat_draft(&a.kind, a.draft) {
+            Ok(draft) => draft,
+            Err(reason) => return gate_refusal("INVALID_PARAMS", reason),
+        };
+        let operation = WriteOp::Revise {
+            proposal: a.proposal,
+            revision: a.revision,
+            draft,
+        };
+        self.run(
+            "workspace_revise",
+            &parts,
+            a.db,
+            workspace_write(a.request_id, a.sender_label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Writes a pending proposal to the graph, all of it or none. revision is the one that was reviewed, and any other is refused with CONFLICT. Each row records who first proposed it, everybody who revised it and who committed it. A statement of a note names who wrote the draft that was committed. Returns the ids created, and a repeat returns the same ids. The rows are found by graph_neighbors, graph_traverse and db_get. They are not embedded, so db_query does not find them. Held for the credential that owns the database: an agent's credential is refused. Refused: an edge end that no longer exists, and an evidence entry that changed or was removed after the revision was recorded."
+    )]
+    async fn workspace_commit(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceProposalArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = DecideOp::Commit {
+            proposal: a.proposal,
+            revision: a.revision,
+        };
+        self.run(
+            "workspace_commit",
+            &parts,
+            a.db,
+            workspace_decide(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Closes a pending proposal with an optional reason of up to 2000 bytes. Nothing is written to the graph, and the proposal stays readable under status declined. Held for the credential that owns the database: an agent's credential is refused, for its own proposals too."
+    )]
+    async fn workspace_decline(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceDeclineArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = DecideOp::Decline {
+            proposal: a.proposal,
+            revision: a.revision,
+            reason: a.reason,
+        };
+        self.run(
+            "workspace_decline",
+            &parts,
+            a.db,
+            workspace_decide(a.request_id, a.label, operation),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Removes the rows a commit created, and no other row. The proposal stays readable under status retracted. revision is the committed one. Returns the ids removed, and under already_gone the ids that were missing before. Held for the credential that owns the database: an agent's credential is refused. Refused: a proposal that is not committed, a row another edge ends at, and a row that no longer carries the proposal's stamp."
+    )]
+    async fn workspace_retract(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(a): Parameters<WorkspaceProposalArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let operation = DecideOp::Retract {
+            proposal: a.proposal,
+            revision: a.revision,
+        };
+        self.run(
+            "workspace_retract",
+            &parts,
+            a.db,
+            workspace_decide(a.request_id, a.label, operation),
         )
         .await
     }
@@ -3228,7 +3559,11 @@ impl ServerHandler for HadesMcpServer {
              workspace_create, workspace_rename, workspace_add, workspace_change, \
              workspace_remove, workspace_discard and workspace_restore write it, for a \
              credential with its own database account and for an agent of one. \
-             workspace_delete is held for the credential that owns the database. Each write \
+             workspace_delete is held for the credential that owns the database. \
+             workspace_propose and workspace_revise stage a note or a link, and \
+             workspace_proposals lists them. workspace_commit writes one to the graph, \
+             workspace_decline closes one and workspace_retract removes what a commit wrote. \
+             Those three are held for the credential that owns the database. Each write \
              is recorded with the credential that made it and the user it acts for. An \
              agent's credential writes workspaces only: task_create, task_update and every \
              provisioning tool are refused to it.\n\n\
@@ -5225,7 +5560,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(listed.len(), 44);
+        assert_eq!(listed.len(), 50);
         for name in &literals {
             assert!(listed.contains(name), "{name} is not a listed tool");
         }
@@ -5303,14 +5638,20 @@ mod tests {
                 // way, and the service refuses by credential (g8).
                 "workspace_add",
                 "workspace_change",
+                "workspace_commit",
                 "workspace_create",
+                "workspace_decline",
                 "workspace_delete",
                 "workspace_discard",
                 "workspace_history",
                 "workspace_list",
+                "workspace_proposals",
+                "workspace_propose",
                 "workspace_remove",
                 "workspace_rename",
                 "workspace_restore",
+                "workspace_retract",
+                "workspace_revise",
                 "workspace_state",
             ]
         );
@@ -5639,7 +5980,7 @@ mod tests {
             })
             .collect();
         tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        assert_eq!(tools.len(), 44);
+        assert_eq!(tools.len(), 50);
         let fixture: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("testdata/mcp_tools_list.json")).unwrap();
         assert_eq!(tools, fixture);

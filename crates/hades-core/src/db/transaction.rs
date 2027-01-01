@@ -13,8 +13,7 @@ use tracing::warn;
 use super::{ArangoClient, ArangoError, ArangoPool};
 
 /// The most bytes of changes ArangoDB holds for one transaction before it
-/// refuses the next change with error 32. It is named so that a refusal can
-/// state the number this file sends (g8).
+/// refuses the next change with error 32.
 pub const MAX_TRANSACTION_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Run serial database operations in a transaction. All declared collections
@@ -81,7 +80,7 @@ where
 }
 
 /// As `run_retaining`, under the size budget given. The workspace store names
-/// its budget, so that a test can reach the refusal with few rows (g8).
+/// its budget, so that a test can lower it and need fewer rows (g8).
 pub(crate) async fn run_within<T, F, Fut, R>(
     pool: &ArangoPool,
     collections: Vec<String>,

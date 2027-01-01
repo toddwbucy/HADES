@@ -17,7 +17,8 @@ use crate::cursor_mock;
 use crate::db::search_filter::Filter;
 use crate::db::vector_rank::Ranking;
 use crate::db::{ArangoError, ArangoPool};
-pub(crate) use handlers::{db_graph_list, kg_create, kg_layout, kg_names};
+pub(crate) use handlers::{db_graph_list, kg_create, kg_endpoint, kg_layout, kg_names};
+pub(crate) use handlers::{kg_edge_row, kg_node_row};
 
 /// Maximum value accepted for `limit` parameters in dispatch handlers.
 pub const MAX_LIMIT: u32 = 1000;
@@ -1170,14 +1171,16 @@ pub enum AccessTier {
     /// `ProvisioningLimits` naming which database prefixes and which directories
     /// are in bounds.
     Provisioning,
-    /// Writes that land only in the four workspace collections (g8).
+    /// Writes whose rows land only in the four workspace collections (g8).
+    /// [`WriteScope::Workspace`] says what else such a write can make.
     ///
     /// Separated the way [`AccessTier::Provisioning`] is, so a transport can
-    /// grant exactly this: a scratch surface to write on, and no write to the
+    /// grant exactly this: a scratch surface to write on, and no row in the
     /// graph.
     Workspace,
-    /// Deciding a proposal, and erasing a workspace (g8). In this build step it
-    /// holds only the second.
+    /// Deciding a proposal, and erasing a workspace (g8). A commit writes rows
+    /// to an authored graph and a retract removes them, so this tier reaches
+    /// past the workspace collections.
     ///
     /// Separated from [`AccessTier::Workspace`] because the two go to different
     /// credentials: an agent writes a workspace, and only the credential that
@@ -1192,7 +1195,11 @@ pub enum WriteScope {
     /// Changes nothing in any database. A read that calls the embedder or the
     /// extractor counts as this.
     None,
-    /// Writes only the `hades_ws_` collections.
+    /// Writes rows only in the `hades_ws_` collections.
+    ///
+    /// A `create` also makes the empty `notes` graph where it is missing, with
+    /// the collections it links, and so does a `propose` or `revise` of a draft
+    /// for that graph. None of them writes a row there.
     Workspace,
     /// Anything else: the graph, the task board, a schema, a collection, a database.
     /// Also work on the host, such as a scan of its files, by a command that
@@ -1219,10 +1226,11 @@ impl DaemonCommand {
     /// - `orient`, `codebase.stats`
     /// - `workspace.read`
     ///
-    /// **Workspace** — writes that land only in the four workspace collections:
+    /// **Workspace** — writes whose rows land only in the four workspace collections:
     /// - `workspace.write`
     ///
-    /// **Commit** — deciding a proposal, and erasing a workspace:
+    /// **Commit** — deciding a proposal, which can write the authored graph, and
+    /// erasing a workspace:
     /// - `workspace.decide`
     ///
     /// **Admin** — raw AQL, schema mutation, filesystem scans, destructive operations:
@@ -1385,7 +1393,10 @@ impl DaemonCommand {
     pub fn write_scope(&self) -> WriteScope {
         match self {
             // ── Workspaces (g8) ───────────────────────────────────
-            Self::WorkspaceWrite(_) | Self::WorkspaceDecide(_) => WriteScope::Workspace,
+            Self::WorkspaceWrite(_) => WriteScope::Workspace,
+            // A commit writes the authored graph, and a retract removes rows
+            // from it.
+            Self::WorkspaceDecide(_) => WriteScope::Other,
 
             // ── Reading desk ──────────────────────────────────────
             Self::ReadingOpen(_)
@@ -2011,6 +2022,7 @@ mod handlers {
     use crate::db::index;
     use crate::db::query::{self, ExecutionTarget};
     use crate::db::search_filter::{self, Filter};
+    use crate::db::transaction;
     use crate::db::vector_index::{self, VectorSource};
     use crate::db::vector_rank::{
         self, MAX_SCANNED_EMBEDDINGS, RankError, RankRequest, Ranked, Ranking,
@@ -4158,6 +4170,40 @@ mod handlers {
         Ok(())
     }
 
+    /// An edge of an authored graph ends at that graph's nodes, a document or a
+    /// code file. Shape only: whether the row exists is the caller's question.
+    /// `kg_add_edge` and a workspace draft share it, so the two cannot come to
+    /// differ on what a graph links (g8).
+    pub(crate) fn kg_endpoint(
+        graph: &str,
+        nodes: &str,
+        field: &str,
+        id: &str,
+    ) -> Result<(), HandlerError> {
+        let (collection, key) =
+            id.split_once('/')
+                .ok_or_else(|| HandlerError::InvalidParameter {
+                    name: field.into(),
+                    reason: "expected collection/key".into(),
+                })?;
+        if ![nodes, "documents", "codebase_files"].contains(&collection) {
+            return Err(HandlerError::InvalidParameter {
+                name: field.into(),
+                reason: format!("collection '{collection}' is not in graph '{graph}'"),
+            });
+        }
+        if key.is_empty()
+            || key.len() > 254
+            || key.bytes().any(|b| b == b'/' || b.is_ascii_control())
+        {
+            return Err(HandlerError::InvalidParameter {
+                name: field.into(),
+                reason: "endpoint key must be nonempty, at most 254 bytes, without '/' or control characters".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Accept user properties while reserving database and ownership fields.
     fn kg_data(data: &Value) -> Result<serde_json::Map<String, Value>, HandlerError> {
         let obj = data
@@ -4176,6 +4222,36 @@ mod handlers {
             });
         }
         Ok(obj.clone())
+    }
+
+    /// One row of an authored graph's node collection. `data` may hold no
+    /// reserved field. `kg_add_node` and a workspace commit share it, so the two
+    /// cannot come to write different rows (g8). `stamp` says which wrote it.
+    pub(crate) fn kg_node_row(
+        key: &str,
+        data: &Value,
+        stamp: Value,
+    ) -> Result<Value, HandlerError> {
+        kg_key(key)?;
+        let mut row = kg_data(data)?;
+        row.insert("_key".into(), json!(key));
+        row.insert("_hades".into(), stamp);
+        Ok(Value::Object(row))
+    }
+
+    /// One row of its edge collection. The caller has checked that both ends
+    /// exist.
+    pub(crate) fn kg_edge_row(
+        key: &str,
+        from: &str,
+        to: &str,
+        data: &Value,
+        stamp: Value,
+    ) -> Result<Value, HandlerError> {
+        let mut row = kg_node_row(key, data, stamp)?;
+        row["_from"] = json!(from);
+        row["_to"] = json!(to);
+        Ok(row)
     }
 
     /// Require the named graph to have the exact authored edge definition.
@@ -4293,10 +4369,16 @@ mod handlers {
         )
         .await
         .map_err(|error| match error {
+            // The call that comes second is told "graph already exists" (1925),
+            // a primary-key collision in _graphs (1210) or, on ArangoDB 3.12, a
+            // write-write conflict there (1200). The reading desk meets the same
+            // three. The first `create` of a workspace passes a conflict over, so
+            // one left out here would fail that `create` (g8).
             HandlerError::Query {
                 source:
                     crate::db::ArangoError::Api {
-                        error_num: 1925, ..
+                        error_num: 1925 | 1210 | 1200,
+                        ..
                     },
                 ..
             } => HandlerError::Conflict(format!(
@@ -4313,46 +4395,66 @@ mod handlers {
         pool: &ArangoPool,
         params: &KgAddNodeParams,
     ) -> Result<Value, HandlerError> {
+        // The row checks the key too. Asked here first, a bad key is refused
+        // before the graph is looked for, as it always was.
         kg_key(&params.key)?;
         let (nodes, _) = kg_layout(pool, &params.graph).await?;
-        let mut data = kg_data(&params.data)?;
-        data.insert("_key".into(), json!(params.key));
-        data.insert("_hades".into(), json!({"basis": "authored"}));
-        db_insert(pool, &nodes, &Value::Object(data)).await
+        let row = kg_node_row(&params.key, &params.data, json!({"basis": "authored"}))?;
+        db_insert(pool, &nodes, &row).await
     }
 
     /// Insert a keyed edge after confirming both graph endpoints exist.
+    ///
+    /// The ends are looked at once more inside the transaction that inserts.
+    /// A workspace retract locks the graph's edges too, so it cannot remove an
+    /// end between that look and the insert (g8).
     pub async fn kg_add_edge(
         pool: &ArangoPool,
         params: &KgAddEdgeParams,
     ) -> Result<Value, HandlerError> {
         kg_key(&params.key)?;
         let (nodes, edges) = kg_layout(pool, &params.graph).await?;
-        for (field, id) in [("from", &params.from), ("to", &params.to)] {
-            let (collection, key) =
-                id.split_once('/')
-                    .ok_or_else(|| HandlerError::InvalidParameter {
-                        name: field.into(),
-                        reason: "expected collection/key".into(),
-                    })?;
-            if ![nodes.as_str(), "documents", "codebase_files"].contains(&collection) {
-                return Err(HandlerError::InvalidParameter {
-                    name: field.into(),
-                    reason: format!(
-                        "collection '{collection}' is not in graph '{}'",
-                        params.graph
-                    ),
-                });
-            }
-            if key.is_empty()
-                || key.len() > 254
-                || key.bytes().any(|b| b == b'/' || b.is_ascii_control())
+        let ends = [("from", params.from.clone()), ("to", params.to.clone())];
+        for (field, id) in &ends {
+            kg_endpoint(&params.graph, &nodes, field, id)?;
+        }
+        // Before the transaction too: it cannot declare a collection that the
+        // database does not hold, and that end is refused by its id.
+        kg_ends_exist(pool, &ends).await?;
+        let row = kg_edge_row(
+            &params.key,
+            &params.from,
+            &params.to,
+            &params.data,
+            json!({"basis": "authored"}),
+        )?;
+        let mut read: Vec<String> = Vec::new();
+        for (_, id) in &ends {
+            if let Some((collection, _)) = id.split_once('/')
+                && !read.iter().any(|name| name == collection)
             {
-                return Err(HandlerError::InvalidParameter {
-                    name: field.into(),
-                    reason: "endpoint key must be nonempty, at most 254 bytes, without '/' or control characters".into(),
-                });
+                read.push(collection.to_owned());
             }
+        }
+        let written = vec![edges.clone()];
+        // A refusal is the value of the transaction, which has written nothing.
+        transaction::run_with_reads(pool, written, read, move |client| async move {
+            let pool = ArangoPool::new(client.clone(), client);
+            if let Err(refused) = kg_ends_exist(&pool, &ends).await {
+                return Ok(Err(refused));
+            }
+            Ok(db_insert(&pool, &edges, &row).await)
+        })
+        .await
+        .map_err(|source| HandlerError::Query {
+            context: "insert edge".into(),
+            source,
+        })?
+    }
+
+    /// Refuse the first end whose row the database does not hold.
+    async fn kg_ends_exist(pool: &ArangoPool, ends: &[(&str, String)]) -> Result<(), HandlerError> {
+        for (field, id) in ends {
             let exists = query::query_single(
                 pool,
                 "RETURN DOCUMENT(@id) != null",
@@ -4368,12 +4470,7 @@ mod handlers {
                 return Err(HandlerError::NodeNotFound(id.clone()));
             }
         }
-        let mut data = kg_data(&params.data)?;
-        data.insert("_key".into(), json!(params.key));
-        data.insert("_from".into(), json!(params.from));
-        data.insert("_to".into(), json!(params.to));
-        data.insert("_hades".into(), json!({"basis": "authored"}));
-        db_insert(pool, &edges, &Value::Object(data)).await
+        Ok(())
     }
 
     /// Drop a named graph via the Gharial API.
@@ -8788,6 +8885,79 @@ mod handlers {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// The rows `kg_add_node`, `kg_add_edge` and a workspace commit write (g8).
+#[cfg(test)]
+mod kg_row_tests {
+    use super::{HandlerError, kg_edge_row, kg_node_row};
+    use serde_json::{Value, json};
+
+    fn stamp() -> Value {
+        json!({"basis": "authored", "source": "workspace"})
+    }
+
+    /// The row of each builder for one key and one `data`.
+    fn both(key: &str, data: &Value) -> [Result<Value, HandlerError>; 2] {
+        [
+            kg_node_row(key, data, stamp()),
+            kg_edge_row(key, "notes_nodes/a", "documents/b", data, stamp()),
+        ]
+    }
+
+    #[track_caller]
+    fn refused(row: Result<Value, HandlerError>, parameter: &str) {
+        match row {
+            Err(HandlerError::InvalidParameter { name, .. }) => assert_eq!(name, parameter),
+            other => panic!("expected a refusal of {parameter}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_node_row_carries_its_stamp() {
+        assert_eq!(
+            kg_node_row("k", &json!({"label": "n"}), stamp()).unwrap(),
+            json!({
+                "_key": "k", "label": "n",
+                "_hades": {"basis": "authored", "source": "workspace"},
+            })
+        );
+    }
+
+    #[test]
+    fn an_edge_row_carries_its_ends_and_its_stamp() {
+        let data = json!({"relation": "supports"});
+        assert_eq!(
+            kg_edge_row("k", "notes_nodes/a", "documents/b", &data, stamp()).unwrap(),
+            json!({
+                "_key": "k", "_from": "notes_nodes/a", "_to": "documents/b",
+                "relation": "supports",
+                "_hades": {"basis": "authored", "source": "workspace"},
+            })
+        );
+    }
+
+    #[test]
+    fn a_row_takes_no_reserved_field() {
+        for field in ["_key", "_id", "_rev", "_from", "_to", "_hades"] {
+            for row in both("k", &json!({"label": "n", field: "x"})) {
+                refused(row, "data");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_key_makes_no_row() {
+        let data = json!({"label": "n"});
+        for row in both(&"k".repeat(128), &data) {
+            row.unwrap();
+        }
+        for bad in ["a/b", "", &"k".repeat(129)] {
+            for row in both(bad, &data) {
+                refused(row, "key");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8815,6 +8985,38 @@ mod tests {
             dir.join("rw.sock").display().to_string()
         );
         assert_eq!(route["writer"]["healthy"], false);
+    }
+
+    /// `kg_add_edge` and a workspace draft answer from this one rule (g8), so
+    /// its names, reasons and order are held here.
+    #[test]
+    fn an_endpoint_is_a_row_its_graph_can_link() {
+        let check = |id: &str| {
+            handlers::kg_endpoint("notes", "notes_nodes", "from", id).map_err(|e| e.to_string())
+        };
+        let long = "k".repeat(254);
+        for good in ["notes_nodes/n", "documents/a", "codebase_files/f"] {
+            assert_eq!(check(good), Ok(()));
+        }
+        assert_eq!(check(&format!("documents/{long}")), Ok(()));
+
+        let refused = |reason: &str| Err(format!("invalid parameter 'from': {reason}"));
+        assert_eq!(check("documents"), refused("expected collection/key"));
+        // The collection is judged before the key.
+        for bad in ["codebase_symbols/s", "codebase_symbols/"] {
+            assert_eq!(
+                check(bad),
+                refused("collection 'codebase_symbols' is not in graph 'notes'")
+            );
+        }
+        for bad in ["", "a/b", "a\nb", &format!("{long}k")] {
+            assert_eq!(
+                check(&format!("documents/{bad}")),
+                refused(
+                    "endpoint key must be nonempty, at most 254 bytes, without '/' or control characters"
+                )
+            );
+        }
     }
 
     #[tokio::test]

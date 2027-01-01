@@ -437,6 +437,13 @@ async fn clean_all(
     let all: HashSet<String> = moving.keys().cloned().collect();
     let entries = [workspace::ENTRIES, workspace::PROPOSALS];
     let entries = entries.into_iter().filter(|name| exists(name));
+    // The nodes of an authored graph: a commit copies the evidence of a note into it,
+    // and an entry there names what it points at (g8).
+    let nodes = collections.iter().filter(|one| {
+        let graph = one.name.strip_suffix("_nodes");
+        one.collection_type != EDGES && graph.is_some_and(|g| exists(&format!("{g}_edges")))
+    });
+    let entries = entries.chain(nodes.map(|one| one.name.as_str()));
     let holders: Vec<&str> = entries.chain(links.iter().copied()).collect();
     if !names.links.is_empty() {
         let none = HashSet::new();
