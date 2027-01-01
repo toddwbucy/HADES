@@ -335,3 +335,58 @@ test('the briefing holds no command', async () => {
   assert.ok(briefing.includes('http://127.0.0.1:4321/?db=laptop_kb&graph=papers&node=documents%2Fpaper_a'));
   assert.ok(briefing.length < 13000);
 });
+
+/// How far two colors are apart, by the rule of WCAG: 1 is none. A shape needs 3 to be
+/// seen, and a text 4.5.
+const contrast = (...colors) => {
+  const [light, dark] = colors.map(color => [1, 3, 5].map(at => parseInt(color.slice(at, at + 2), 16) / 255)
+    .map(c => c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
+    .map(([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b).sort((a, b) => b - a);
+  return (light + 0.05) / (dark + 0.05);
+};
+const MAP_LIGHTEST = '#1b2a31';
+
+test('every dot and line is easy to see on the map', async () => {
+  const page = await load({answer:library()});
+  assert.match(require('node:fs').readFileSync(require('node:path').join(__dirname, '../workspace.css'), 'utf8'),
+    new RegExp(`#canvas \\{[^}]*radial-gradient\\(ellipse at center,${MAP_LIGHTEST},`), 'the background that is measured');
+  await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling'); await page.button('start-list', 'paper_b');
+  await page.doubleClick('documents/paper_a');
+  // With a node selected the others step back, and with an emphasis the other lines do.
+  for (const set of ['selectNode(null)', 'selectNode("documents/paper_b")', 'selectNode(null); state.edgeVal = "another"']) {
+    await page.run(set); await page.settle();
+    const drawn = page.run(`[...graph.mapNodes((id, data) => nodeReducer(id, data)), ...graph.mapEdges((id, data) => edgeReducer(id, data))]
+      .filter(one => !one.hidden).map(one => one.color)`);
+    assert.ok(drawn.length >= 2);
+    for (const color of drawn) assert.ok(contrast(color, MAP_LIGHTEST) >= 3, `${set}: ${color}`);
+  }
+});
+
+test('the name of a picked node stands on a dark box of its own', async () => {
+  const page = await load({answer:library()});
+  const drawn = [];
+  const context = {measureText:text => ({width:text.length * 8}), beginPath() {}, arc() {}, stroke() { drawn.push(['ring', this.strokeStyle]); },
+    fillRect(x, y, w, h) { drawn.push(['box', this.fillStyle, x, w]); }, strokeRect() {}, fillText(text, x) { drawn.push(['text', this.fillStyle, x, text]); }};
+  const draw = page.run('drawNamed'), settings = {labelSize:14, labelFont:'Arial', labelWeight:'normal'};
+  draw(context, {x:10, y:10, size:5, label:'Pooling'}, settings);
+  const [ring, box, text] = drawn;
+  assert.deepEqual([ring[0], box[0], text[0], text[3]], ['ring', 'box', 'text', 'Pooling']);
+  assert.ok(contrast(text[1], box[1]) >= 7, `${text[1]} on ${box[1]}`);
+  assert.ok(box[2] < text[2] && box[2] + box[3] > text[2] + 7 * 8, 'the box holds the whole name');
+  // sigma wrote the name already, 3 to the right of the dot, and the box covers that.
+  assert.ok(box[2] <= 10 + 5 + 3, `the box starts at ${box[2]}`);
+  // A node whose name is not shown has its ring all the same.
+  drawn.length = 0; draw(context, {x:10, y:10, size:5, label:''}, settings);
+  assert.deepEqual(drawn.map(one => one[0]), ['ring']);
+});
+
+test('a long name is cut on the map until its node is picked', async () => {
+  const name = 'A very long title of a paper about pooling.pdf';
+  const page = await load({answer:library({'/api/node':query => node(query.id, {}, name)})});
+  await page.button('start-tabs', 'Documents'); await page.button('start-list', 'Pooling');
+  const shown = () => page.run('nodeReducer("documents/paper_a", graph.getNodeAttributes("documents/paper_a")).label');
+  assert.equal(shown(), name);
+  await page.run('selectNode(null)'); await page.settle();
+  assert.equal(shown(), 'A very long title of a pape\u2026');
+  assert.equal(page.run('graph.getNodeAttribute("documents/paper_a", "label")'), name);
+});
