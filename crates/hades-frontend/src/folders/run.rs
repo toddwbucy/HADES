@@ -2,7 +2,7 @@
 //! the read and the removal, each by the code of `map`.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::Context;
@@ -442,6 +442,13 @@ async fn parts<B: MapBackend>(
 const MORE_THAN_SAID: &str = "Not everything was removed, because more would have gone than \
      the question said. Look at the new line, then press Ingest again.";
 
+const CHANGED: &str = "Some of what the question counted stays, because it changed before it \
+     could be removed. Look at the new line, then press Ingest again.";
+
+const OLDER_BACKEND: &str = "The last step removed nothing. Your backend is older than this \
+     program, and cannot be held to the files that you confirmed. Update the backend, then \
+     press Ingest again.";
+
 /// What `home_forget` would take: by why, and by whether a link ends there. In the
 /// order not chosen, not chosen and linked, gone, gone and linked.
 fn groups(readings: &Forgotten) -> [u64; 4] {
@@ -504,64 +511,61 @@ async fn remove<B: MapBackend>(
     ];
     let may: [bool; 4] =
         std::array::from_fn(|at| found[at] == 0 || (agreed[at] && said[at] && known[at]));
-    // The arguments not_chosen and with_links, and the groups that each takes.
-    let forms = [
-        (true, true, [true, true, true, true]),
-        (true, false, [true, false, true, false]),
-        (false, true, [false, false, true, true]),
-        (false, false, [false, false, true, false]),
-    ];
-    let taken =
-        |takes: &[bool; 4]| -> u64 { (0..4).filter(|at| takes[*at]).map(|at| found[at]).sum() };
-    let form = forms
+    // The files of the groups that may go. The backend is held to this list: what
+    // turns up after the dry run is not in it.
+    let takes: [bool; 4] = std::array::from_fn(|at| found[at] > 0 && may[at]);
+    let confirmed: BTreeSet<&str> = dry
+        .readings
         .iter()
-        .filter(|(_, _, takes)| (0..4).all(|at| !takes[at] || may[at]))
-        .max_by_key(|(_, _, takes)| taken(takes))
-        .filter(|(_, _, takes)| taken(takes) > 0);
-
+        .filter(|reading| takes[group(reading)])
+        .map(|reading| reading.file.as_str())
+        .collect();
     let mut removed = [false; 4];
-    if let Some(&(not_chosen, with_links, takes)) = form {
+    let mut too_old = false;
+    if !confirmed.is_empty() {
         let mut told = Forgotten::default();
         let asked = forget::Asked {
             yes: true,
-            with_links,
-            not_chosen,
+            with_links: takes[1] || takes[3],
+            not_chosen: takes[0] || takes[1],
         };
-        // Directly before each write the same page is listed again, and only what
-        // was counted just now, and by the plan, is let go.
-        let confirmed: HashSet<&str> = dry
-            .readings
-            .iter()
-            .filter(|reading| takes[group(reading)])
-            .map(|reading| reading.file.as_str())
-            .collect();
         let ended = forget::forget_only(backend, asked, &confirmed, &mut told).await;
         totals.removed += told.removed;
-        totals.kept_for_links = if with_links {
-            told.kept_for_links
-        } else {
-            linked
-        };
+        // The linked ones that are left out, and those of the list that a link held.
+        let out = dry.readings.iter().filter(|reading| {
+            group(reading) % 2 == 1 && !confirmed.contains(reading.file.as_str())
+        });
+        totals.kept_for_links = out.count() as u64 + told.kept_for_links;
         let done = told.readings.iter().filter(|reading| reading.done);
         totals.links_cut += done.flat_map(|reading| reading.links.values()).sum::<u64>();
-        removed = takes;
         if told.names_left {
             note(slot, vec![map_run::NAMES_LEFT.to_owned()]);
         }
         match ended? {
-            Only::Done => {}
-            Only::Stopped => {
-                totals.stayed += taken(&takes).saturating_sub(told.removed);
-                note(slot, vec![MORE_THAN_SAID.to_owned()]);
+            Only::TooOld => {
+                too_old = true;
+                totals.kept_for_links = linked;
+                note(slot, vec![OLDER_BACKEND.to_owned()]);
             }
-            Only::More => note(
-                slot,
-                vec![
-                    "A file that the question did not count was removed with the others: the \
-                     marks changed while they were removed. The removal stopped there."
-                        .to_owned(),
-                ],
-            ),
+            Only::Done { others } => {
+                removed = takes;
+                // Chosen again, for example, between the question and the removal.
+                let left =
+                    (confirmed.len() as u64).saturating_sub(told.removed + told.kept_for_links);
+                if left > 0 {
+                    totals.stayed += left;
+                    note(slot, vec![CHANGED.to_owned()]);
+                }
+                // What the dry run saw and left out is no news.
+                let seen = dry.readings.iter().filter(|reading| {
+                    !confirmed.contains(reading.file.as_str())
+                        && (asked.not_chosen || reading.why == "gone")
+                        && (asked.with_links || group(reading).is_multiple_of(2))
+                });
+                if others > seen.count() as u64 {
+                    note(slot, vec![MORE_THAN_SAID.to_owned()]);
+                }
+            }
         }
     }
     totals.new_links = totals.kept_for_links.saturating_sub(planned.linked);
@@ -571,15 +575,8 @@ async fn remove<B: MapBackend>(
         .filter(|at| agreed[*at] && !removed[*at])
         .map(|at| found[at])
         .sum::<u64>();
-    if (0..4).any(|at| found[at] > 0 && agreed[at] && !removed[at]) {
-        let why = if gone + gone_linked > 0 && !yes.remove_gone {
-            "Not everything was removed: the backend removes what is not embedded only together \
-             with the files that are gone from your disk. Press Ingest again and tick the box for \
-             those files."
-        } else {
-            MORE_THAN_SAID
-        };
-        note(slot, vec![why.to_owned()]);
+    if !too_old && (0..4).any(|at| found[at] > 0 && agreed[at] && !removed[at]) {
+        note(slot, vec![MORE_THAN_SAID.to_owned()]);
     }
     Ok(())
 }

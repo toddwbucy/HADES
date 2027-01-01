@@ -169,7 +169,7 @@ pub struct IngestParams {
     pub user_files: Option<UserFiles>,
 }
 
-/// The arguments of one `home_forget` call (g13 step 3). It names no file.
+/// The arguments of one `home_forget` call (g13 step 3).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForgetParams {
@@ -185,10 +185,15 @@ pub struct ForgetParams {
     pub gone_only: bool,
     /// The `next` of the call before.
     pub cursor: Option<String>,
+    /// 1 to [`MAX_BATCH_OPS`](super::MAX_BATCH_OPS) row keys of `home_files`: take
+    /// no other. It widens nothing: a named file goes only when it is gone or not
+    /// chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<String>>,
     /// The caller's folder of kept copies, set by the service from the transport,
-    /// never read from a request.
+    /// never read from a request. It has a name of its own, because `files` is taken.
     #[serde(skip)]
-    pub files: Option<UserFiles>,
+    pub user_files: Option<UserFiles>,
 }
 
 /// The arguments of one `home_list` call.

@@ -1634,7 +1634,7 @@ When a read is cut off, or a file changes meanwhile:
 Remove what was read from files that are gone from the home folder, or that no choice
 covers (g13 step 3). Nothing else does: a file that is deleted, or moved to where the
 map does not look, keeps its text in the graph until this call. A chosen file is never
-touched, and no param names a file.
+touched. A param can name files, and it only narrows what may go.
 
 | Param        | Type     | Default | Description |
 |--------------|----------|---------|-------------|
@@ -1642,6 +1642,7 @@ touched, and no param names a file.
 | `with_links` | `bool`   | false   | Also remove a reading that authored links end at |
 | `gone_only`  | `bool`   | false   | Only files that are gone, and not those that are only not chosen |
 | `cursor`     | `string` | null    | The `next` of the call before |
+| `files`      | `[string]` | null  | 1 to 2000 row keys of `home_files`: remove no other |
 
 ```json
 {
@@ -1669,6 +1670,25 @@ nothing, and that end loses the name of the file, as for a `gone` op with a reas
 that could not be done everywhere, the reply has `"names_left": true`, and the file is
 listed again by the next call. One call handles at most 50 readings and starts none after 30 seconds. `next` is
 set while more may follow, also after fewer than 50.
+
+**With `files`** the call removes no file that the list does not name, whatever became
+loose since the person was asked. A named file still goes only when it is gone or not
+chosen at the time of the removal, and, for `gone_only` and `with_links`, as without a
+list. The list is part of the selecting query, so a page of it is never empty while one
+of its files is left. A list that is empty, longer than 2000, that names a key twice or
+holds something that is no key is refused with `INVALID_PARAMS`, before any query. A
+longer set is sent in parts. Each part is followed to `next: null` with the same list
+and the `cursor`, and ends without touching the files of another part.
+
+The call that reaches the end of its list (`next` is null) also has `others`: how many
+files outside the list a call without it, with the same `gone_only` and `with_links`,
+would remove. They were left alone. `"others_partial": true` says that they could not
+all be counted, and then `others` is a lower bound or absent. With a long set in parts,
+the `others` of the last part is the one to read: what the earlier parts removed is no
+longer counted.
+
+A backend that is older than `files` refuses the request, as it refuses every param
+that it does not know, and removes nothing.
 
 With its reading, a gone file leaves the map, and so does each gone folder that then
 holds nothing. That raises the map's `revision`. A present file stays with the state

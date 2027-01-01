@@ -1996,6 +1996,10 @@ struct HomeForgetArgs {
     gone_only: Option<bool>,
     #[schemars(description = "The `next` value of the call before")]
     cursor: Option<String>,
+    #[schemars(
+        description = "1 to 2000 row keys of files in the home map. Nothing but these is removed, and each only while it is gone or not chosen."
+    )]
+    files: Option<Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2861,7 +2865,7 @@ impl HadesMcpServer {
     }
 
     #[tool(
-        description = "Remove what was read from files that are no longer chosen or are gone from the home folder. A chosen file is never touched. `dry_run: true` changes nothing and lists each reading with the authored links that end at it, counted by collection. A reading with such links is kept and named, unless `with_links` is true. The links themselves are never removed, and point at nothing once their reading is gone. `gone_only: true` limits the call to files that are gone. One call handles at most 50 readings, and `next` is the cursor for the rest. The removal is final: the text and vectors come back only when the file is chosen and read again. READ_REFUSED with the reason busy means that a read is running. Requires provisioning, and writes only into the client's own database."
+        description = "Remove what was read from files that are no longer chosen or are gone from the home folder. A chosen file is never touched. `dry_run: true` changes nothing and lists each reading with the authored links that end at it, counted by collection. A reading with such links is kept and named, unless `with_links` is true. The links themselves are never removed, and point at nothing once their reading is gone. `gone_only: true` limits the call to files that are gone. `files` names 1 to 2000 row keys, and the call removes no other file; a named one goes only while it is gone or not chosen. The call that reaches the end of a list says in `others` how many more files a call without it would remove, and sets `others_partial` when it could not count them all. A longer list is sent in parts, each followed to `next: null`. One call handles at most 50 readings, and `next` is the cursor for the rest. The removal is final: the text and vectors come back only when the file is chosen and read again. READ_REFUSED with the reason busy means that a read is running. Requires provisioning, and writes only into the client's own database."
     )]
     async fn home_forget(
         &self,
@@ -2877,8 +2881,9 @@ impl HadesMcpServer {
                 with_links: a.with_links.unwrap_or(false),
                 gone_only: a.gone_only.unwrap_or(false),
                 cursor: a.cursor,
+                files: a.files,
                 // The service sets it from the credential (g13).
-                files: None,
+                user_files: None,
             }),
         )
         .await

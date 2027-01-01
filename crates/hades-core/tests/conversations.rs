@@ -739,7 +739,7 @@ async fn home_forget_of_a_gone_file_takes_its_conversation_links() {
         };
         let files = UserFiles::for_database(dir.path(), talk.pool.database(), limits).unwrap();
         let params = home::model::ForgetParams {
-            files: Some(files),
+            user_files: Some(files),
             ..Default::default()
         };
         let told = home::forget(&talk.pool, params).await.unwrap();
@@ -824,7 +824,7 @@ async fn a_home_read_and_home_forget_leave_conversations_alone() {
         assert!(plan.unwrap().documents.is_empty());
         let params = home::model::ForgetParams {
             with_links: true,
-            files: Some(files),
+            user_files: Some(files),
             ..Default::default()
         };
         home::forget(&talk.pool, params).await.unwrap();

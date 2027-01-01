@@ -204,6 +204,13 @@ Press **Ingest**. When something would be removed, a question opens.
 
 The number of files in the question can be a little too high, never too low.
 
+The viewer removes only the files that the question counted, and your backend holds
+it to that list. A file that becomes removable while Ingest runs stays, and so does
+one that you or somebody else chose again. The line at the end says so. A backend that
+is older than this cannot be held to a list: nothing is removed then, and the line
+tells you to update it. `hades-viewer map forget` still removes what it lists on such a
+backend.
+
 - **No, go back** changes nothing.
 - **Yes, ingest and remove** does it. **It is permanent. Only a backup brings it back.**
   See [Deleting is permanent](#deleting-is-permanent).

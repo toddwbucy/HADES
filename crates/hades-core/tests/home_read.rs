@@ -1910,7 +1910,7 @@ async fn try_forget(
     params: Value,
 ) -> Result<Value, HandlerError> {
     let mut params: ForgetParams = serde_json::from_value(params).unwrap();
-    params.files = Some(files.clone());
+    params.user_files = Some(files.clone());
     home::forget(pool, params).await
 }
 
@@ -2171,6 +2171,126 @@ async fn a_running_read_makes_forget_busy() {
         let text = "busy: a read of this user's chosen files is running";
         assert_eq!(refused.to_string(), text);
         assert_eq!(dump(&pool).await, before);
+    })
+    .await;
+}
+
+// The list of the confirmed files (g13)
+
+/// Two documents of one folder with their readings.
+async fn two_read(pool: &ArangoPool) {
+    let mut ops = vec![add(3, "root", "Papers", folder(3, false))];
+    ops.extend([20, 21].map(|n| add(n, &key(3), &format!("{n}.md"), file(n))));
+    applied(pool, ops).await;
+    for n in [20, 21] {
+        read(pool, document(n, n)).await;
+        let aql = "UPDATE @key WITH {source: \"home_map\"} IN documents";
+        rows(pool, aql, json!({"key": key(n)})).await;
+    }
+}
+
+#[tokio::test]
+async fn nothing_outside_the_list_is_forgotten() {
+    with_home("forget_listed", |pool| async move {
+        two_read(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        applied(&pool, vec![went(20)]).await;
+        let list = json!({"files": [key(20)]});
+        // It went after the person was asked, so it is not in their list.
+        applied(&pool, vec![went(21)]).await;
+        let told = forget(&pool, &files, list).await;
+        assert_eq!(
+            (&told["removed"], &told["others"], &told["next"]),
+            (&json!(1), &json!(1), &Value::Null),
+            "{told}"
+        );
+        assert_eq!(get(&pool, "documents", &key(20)).await, Value::Null);
+        assert_ne!(get(&pool, "documents", &key(21)).await, Value::Null);
+        assert_ne!(get(&pool, READING, &key(21)).await, Value::Null);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_listed_file_that_was_chosen_again_keeps_its_reading() {
+    with_home("forget_listed_chosen", |pool| async move {
+        two_read(&pool).await;
+        choose(&pool, &[&key(3)]).await;
+        let (_dir, files) = user_files(&pool);
+        unchoose(&pool, &key(3)).await;
+        let asked = forget(&pool, &files, json!({"dry_run": true})).await;
+        assert_eq!(asked["readings"].as_array().unwrap().len(), 2, "{asked}");
+        choose(&pool, &[&key(3)]).await;
+        let before = dump(&pool).await;
+        let told = forget(&pool, &files, json!({"files": [key(20), key(21)]})).await;
+        assert_eq!(
+            (&told["removed"], &told["others"], &told["readings"]),
+            (&json!(0), &json!(0), &json!([])),
+            "{told}"
+        );
+        assert_eq!(dump(&pool).await, before);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_list_takes_pages_and_each_part_ends_by_itself() {
+    with_home("forget_listed_pages", |pool| async move {
+        let mut ops = vec![add(1, "root", "Papers", folder(1, false))];
+        ops.extend((10..71).map(|n| add(n, &key(1), &format!("{n}.md"), file(n))));
+        applied(&pool, ops).await;
+        for n in 10..71 {
+            read(&pool, document(n, n)).await;
+        }
+        applied(&pool, (10..71).map(went).collect()).await;
+        let (_dir, files) = user_files(&pool);
+        let first: Vec<String> = (10..61).map(key).collect();
+        let told = forget(&pool, &files, json!({"files": first})).await;
+        assert_eq!(
+            (&told["removed"], &told["next"]),
+            (&json!(50), &json!(key(59)))
+        );
+        assert!(told.get("others").is_none(), "{told}");
+        let told = forget(
+            &pool,
+            &files,
+            json!({"files": first, "cursor": told["next"]}),
+        )
+        .await;
+        assert_eq!(
+            (&told["removed"], &told["next"], &told["others"]),
+            (&json!(1), &Value::Null, &json!(10))
+        );
+        assert_eq!(all(&pool, FILES).await.len(), 10);
+        // A part far behind the start is reached by its first call.
+        let told = forget(&pool, &files, json!({"files": [key(70)]})).await;
+        assert_eq!(
+            (&told["removed"], &told["next"], &told["others"]),
+            (&json!(1), &Value::Null, &json!(9))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_listed_file_with_links_stays_and_is_not_counted_outside() {
+    with_home("forget_listed_links", |pool| async move {
+        two_read(&pool).await;
+        let (_dir, files) = user_files(&pool);
+        crud::create_collection(&pool, "cites", Some(3))
+            .await
+            .unwrap();
+        let link = json!({"_from": "documents/paper", "_to": format!("documents/{}", key(21))});
+        crud::insert_document(&pool, "cites", &link).await.unwrap();
+        applied(&pool, vec![went(20), went(21)]).await;
+        let told = forget(&pool, &files, json!({"files": [key(20)]})).await;
+        assert_eq!((&told["removed"], &told["others"]), (&json!(1), &json!(0)));
+        let told = forget(&pool, &files, json!({"files": [key(21)]})).await;
+        assert_eq!(
+            (&told["removed"], &told["kept_for_links"]),
+            (&json!(0), &json!(1))
+        );
+        assert_ne!(get(&pool, "documents", &key(21)).await, Value::Null);
     })
     .await;
 }

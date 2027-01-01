@@ -3,9 +3,10 @@
 //! What was read from a file stays when the file is deleted, moved to where the map
 //! does not look, or not chosen any more: the database is the truth, and a file is only
 //! a source. This is the one way out for those readings. It never touches a chosen
-//! file, and a request can name nothing: it can only ask for the next page.
+//! file. A request names files only to narrow what may go (`files`): it cannot ask for
+//! a reading that would not go without its list.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 #[cfg(feature = "test-support")]
 use std::future::Future;
 use std::time::{Duration, Instant};
@@ -22,8 +23,8 @@ use super::names::{Tried, names_left};
 use super::put::paired;
 use super::rules::valid_key;
 use super::{
-    CHOICES, CONTAINS, FILES, FOLDERS, MAX_NAME_BYTES, READING, ROOT_KEY, database_error,
-    in_transaction,
+    CHOICES, CONTAINS, FILES, FOLDERS, MAX_BATCH_OPS, MAX_NAME_BYTES, READING, ROOT_KEY,
+    database_error, in_transaction,
 };
 use crate::conversations;
 use crate::db::query::{self, FoldLimits};
@@ -55,6 +56,9 @@ struct Loose {
 
 /// Remove the readings of files that are gone, or that no choice covers, one page of
 /// them. With `dry_run`, say which they are and what hangs on them.
+///
+/// With `files`, take only those. The call that reaches the end of them also says in
+/// `others` how many more a call without the list would remove.
 pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, HandlerError> {
     // An empty one is the start: the time was over before the first file.
     if let Some(cursor) = &params.cursor
@@ -65,7 +69,11 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
             reason: "a cursor is the `next` of the call before".into(),
         });
     }
-    let files = params.files.ok_or_else(|| HandlerError::ReadRefused {
+    if let Some(files) = &params.files {
+        check_list(files)?;
+    }
+    let listed = params.files.as_deref();
+    let files = params.user_files.ok_or_else(|| HandlerError::ReadRefused {
         reason: "off",
         detail: "this endpoint keeps no copies of chosen files, so nothing was read from any"
             .into(),
@@ -87,7 +95,7 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
     };
 
     let after = params.cursor.unwrap_or_default();
-    let (loose, mut next) = page(pool, &after, params.gone_only).await?;
+    let (loose, mut next) = page(pool, &after, params.gone_only, listed, FORGET_PAGE).await?;
     let ids: Vec<String> = loose.iter().flat_map(|one| one.readings.clone()).collect();
     let mut links = HashMap::new();
     for group in ids.chunks(READINGS_AT_ONCE) {
@@ -155,7 +163,84 @@ pub async fn forget(pool: &ArangoPool, params: ForgetParams) -> Result<Value, Ha
     if some_names_left {
         reply["names_left"] = json!(true);
     }
+    if let Some(listed) = listed
+        && next.is_none()
+    {
+        // What is out is out: a count that fails must not take the reply with it.
+        match count_others(pool, params.gone_only, params.with_links, listed, start).await {
+            Ok((others, partial)) => {
+                reply["others"] = json!(others);
+                if partial {
+                    reply["others_partial"] = json!(true);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "what lies outside the list was not counted");
+                reply["others_partial"] = json!(true);
+            }
+        }
+    }
     Ok(reply)
+}
+
+/// The shape of a list. It comes before any query, and no text repeats a value.
+fn check_list(files: &[String]) -> Result<(), HandlerError> {
+    let invalid = |reason: String| HandlerError::InvalidParameter {
+        name: "files".into(),
+        reason,
+    };
+    if !(1..=MAX_BATCH_OPS).contains(&files.len()) {
+        return Err(invalid(format!(
+            "files names 1 to {MAX_BATCH_OPS} row keys of home_files. This call names {}",
+            files.len()
+        )));
+    }
+    let mut seen = HashMap::new();
+    for (i, key) in files.iter().enumerate() {
+        if !valid_key(key) {
+            return Err(invalid(format!(
+                "files[{i}] is not a row key of home_files. A key is 32 lowercase \
+                 hexadecimal characters"
+            )));
+        }
+        if let Some(first) = seen.insert(key, i) {
+            return Err(invalid(format!(
+                "files names the same row key twice, at {first} and at {i}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// How many files outside `listed` a call without the list would remove, and whether
+/// the time ran out before all were counted.
+async fn count_others(
+    pool: &ArangoPool,
+    gone_only: bool,
+    with_links: bool,
+    listed: &[String],
+    start: Instant,
+) -> Result<(u64, bool), HandlerError> {
+    let listed: HashSet<&str> = listed.iter().map(String::as_str).collect();
+    let (mut others, mut after) = (0_u64, String::new());
+    loop {
+        let (mut loose, next) = page(pool, &after, gone_only, None, usize::MAX).await?;
+        loose.retain(|one| !listed.contains(one.key.as_str()));
+        let mut links = HashMap::new();
+        if !with_links {
+            let ids: Vec<String> = loose.iter().flat_map(|one| one.readings.clone()).collect();
+            for group in ids.chunks(READINGS_AT_ONCE) {
+                links.extend(links_to(pool, group).await?);
+            }
+        }
+        let linked = |one: &Loose| one.readings.iter().any(|id| links.contains_key(id));
+        others += loose.iter().filter(|one| !linked(one)).count() as u64;
+        match next {
+            None => return Ok((others, false)),
+            Some(_) if start.elapsed() >= BUDGET => return Ok((others, true)),
+            Some(next) => after = next,
+        }
+    }
 }
 
 /// What [`purge_loose`] did with the readings of one file.
@@ -336,25 +421,47 @@ async fn rows_of(
         .map_err(read_error)
 }
 
-/// The first [`FORGET_PAGE`] files after the key `after`, and where to go on.
+/// The first `room` loose files after the key `after`, of `listed` when there is a
+/// list, and where to go on.
 async fn page(
     pool: &ArangoPool,
     after: &str,
     gone_only: bool,
+    listed: Option<&[String]>,
+    room: usize,
 ) -> Result<(Vec<Loose>, Option<String>), HandlerError> {
     let choices = choices(pool).await?;
     // A gone file without an edge has nothing left but its name, which goes too. An
     // edge that is `leaving` goes by itself (see `links::take_out`).
-    let aql = format!(
-        "LET read = (FOR e IN {READING} FILTER e._key > @after AND e.leaving != true \
-             SORT e._key LIMIT {LOOKED_AT} RETURN e._key) \
-         LET gone = (FOR d IN {FILES} FILTER d._key > @after AND d.present != true \
-             SORT d._key LIMIT {LOOKED_AT} RETURN d._key) \
-         FOR k IN UNION_DISTINCT(read, gone) SORT k LIMIT {LOOKED_AT} \
-           {}",
-        loose_aql()
-    );
-    let mut rows = rows_of(pool, &aql, json!({"after": after})).await?;
+    // The same files, with or without a list. The list is part of the query, so that
+    // no page of it comes back empty while one of its files is left.
+    let mut rows = match listed {
+        None => {
+            let aql = format!(
+                "LET read = (FOR e IN {READING} FILTER e._key > @after AND e.leaving != true \
+                     SORT e._key LIMIT {LOOKED_AT} RETURN e._key) \
+                 LET gone = (FOR d IN {FILES} FILTER d._key > @after AND d.present != true \
+                     SORT d._key LIMIT {LOOKED_AT} RETURN d._key) \
+                 FOR k IN UNION_DISTINCT(read, gone) SORT k LIMIT {LOOKED_AT} \
+                   {}",
+                loose_aql()
+            );
+            rows_of(pool, &aql, json!({"after": after})).await?
+        }
+        Some(files) => {
+            let aql = format!(
+                "FOR k IN @files FILTER k > @after \
+                   LET edge = DOCUMENT(CONCAT(\"{READING}/\", k)) \
+                   LET file = DOCUMENT(CONCAT(\"{FILES}/\", k)) \
+                   FILTER (edge != null AND edge.leaving != true) \
+                     OR (file != null AND file.present != true) \
+                   SORT k LIMIT {LOOKED_AT} \
+                   {}",
+                loose_aql()
+            );
+            rows_of(pool, &aql, json!({"after": after, "files": files})).await?
+        }
+    };
     let more = rows.len() == LOOKED_AT;
 
     let mut loose: Vec<Loose> = Vec::new();
@@ -363,7 +470,7 @@ async fn page(
         let folders = folders_of(&rows);
         let ways = above(pool, &folders, &choices).await?;
         while let Some(row) = rows.pop_front_if(|row| folders.contains(parent_of(row))) {
-            if loose.len() == FORGET_PAGE {
+            if loose.len() == room {
                 return Ok((loose, Some(last)));
             }
             last = row["_key"].as_str().unwrap_or_default().to_owned();
@@ -502,7 +609,7 @@ mod tests {
             assert!(!error.contains("../x"), "{error}");
         }
         assert!(mock.events.try_recv().is_err());
-        for refused in [json!({"file": "x"}), json!({"files": ["x"]})] {
+        for refused in [json!({"file": "x"}), json!({"user_files": {"dir": "/"}})] {
             assert!(serde_json::from_value::<ForgetParams>(refused).is_err());
         }
     }
@@ -611,7 +718,7 @@ mod tests {
         ])
         .await;
         let params = ForgetParams {
-            files: Some(UserFiles::for_database(dir.path(), "fixture", limits).unwrap()),
+            user_files: Some(UserFiles::for_database(dir.path(), "fixture", limits).unwrap()),
             ..ForgetParams::default()
         };
         let told = forget(&mock.pool, params).await.unwrap();
@@ -668,7 +775,7 @@ mod tests {
             reserve: 0,
         };
         ForgetParams {
-            files: Some(UserFiles::for_database(dir.path(), "fixture", limits).unwrap()),
+            user_files: Some(UserFiles::for_database(dir.path(), "fixture", limits).unwrap()),
             ..ForgetParams::default()
         }
     }
@@ -785,5 +892,108 @@ mod tests {
         mock.event("POST cursor").await;
         mock.event("PUT transaction/123").await;
         assert!(mock.events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_list_out_of_shape_is_refused_before_any_query() {
+        let mut mock = Mock::new(vec![]).await;
+        let good = "0a".repeat(16);
+        let long: Vec<String> = (0..2_001).map(|n| format!("{n:032x}")).collect();
+        let shape = "files[1] is not a row key of home_files. A key is 32 lowercase hexadecimal \
+                     characters";
+        for (files, text) in [
+            (
+                vec![],
+                "files names 1 to 2000 row keys of home_files. This call names 0",
+            ),
+            (
+                long,
+                "files names 1 to 2000 row keys of home_files. This call names 2001",
+            ),
+            (vec![good.clone(), "secret.md".into()], shape),
+            (
+                vec![good.clone(), good.clone()],
+                "files names the same row key twice, at 0 and at 1",
+            ),
+        ] {
+            let params: ForgetParams = serde_json::from_value(json!({"files": files})).unwrap();
+            let error = forget(&mock.pool, params).await.unwrap_err();
+            assert!(
+                matches!(&error, HandlerError::InvalidParameter { name, .. } if name == "files"),
+                "{error}"
+            );
+            assert!(error.to_string().contains(text), "{error}");
+            assert!(!error.to_string().contains("secret"), "{error}");
+        }
+        assert!(mock.events.try_recv().is_err());
+    }
+
+    fn gone_row(key: &str) -> Value {
+        json!({"_key": key, "there": true, "present": false, "name": "a.md",
+            "parent": ROOT_KEY, "ext": "md", "route": "document", "size": 5, "link": false,
+            "readings": []})
+    }
+
+    /// The list is part of the query, so that no page of a part comes back empty
+    /// while one of its files is left. What the call leaves alone is counted.
+    #[tokio::test]
+    async fn only_the_files_of_the_list_are_selected_and_the_others_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (named, other) = ("0a".repeat(16), "0b".repeat(16));
+        let mut mock = Mock::new(vec![
+            // The choices and the page of the list.
+            page_of(json!([])),
+            page_of(json!([gone_row(&named)])),
+            // The count: the choices, and every loose file.
+            page_of(json!([])),
+            page_of(json!([gone_row(&named), gone_row(&other)])),
+        ])
+        .await;
+        let mut params = fixture(&dir);
+        params.files = Some(vec![named.clone()]);
+        params.dry_run = true;
+        let told = forget(&mock.pool, params).await.unwrap();
+        assert_eq!(told["others"], 1, "{told}");
+        assert_eq!(told["next"], Value::Null);
+        assert_eq!(told["readings"].as_array().unwrap().len(), 1, "{told}");
+        assert_eq!(told["readings"][0]["file"], json!(named));
+        assert!(told.get("others_partial").is_none(), "{told}");
+        mock.event("POST cursor").await;
+        let selected = mock.event("POST cursor").await;
+        assert!(
+            selected["query"]
+                .as_str()
+                .unwrap()
+                .contains("FOR k IN @files"),
+            "{selected}"
+        );
+        assert_eq!(selected["bindVars"]["files"], json!([named]));
+    }
+
+    /// A file that was chosen again since the person was asked stays, named or not.
+    #[tokio::test]
+    async fn a_named_file_that_is_chosen_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "0a".repeat(16);
+        let row = json!({"_key": key, "there": true, "present": true, "name": "a.md",
+            "parent": ROOT_KEY, "ext": "md", "route": "document", "size": 5, "link": false,
+            "readings": [format!("documents/{key}")]});
+        let chosen = json!({"key": "root-include", "node": "root", "rule": "include",
+            "patterns": []});
+        let mock = Mock::new(vec![
+            page_of(json!([chosen])),
+            page_of(json!([row])),
+            page_of(json!([chosen])),
+            page_of(json!([row])),
+        ])
+        .await;
+        let mut params = fixture(&dir);
+        params.files = Some(vec![key]);
+        let told = forget(&mock.pool, params).await.unwrap();
+        assert_eq!(
+            (&told["removed"], &told["others"], &told["readings"]),
+            (&json!(0), &json!(0), &json!([])),
+            "{told}"
+        );
     }
 }
