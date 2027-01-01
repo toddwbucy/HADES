@@ -28,6 +28,16 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   through a link left at its temporary name. The `db aql` guard reads names in
   forward ticks. `db graph materialize` refuses a schema name that cannot be
   quoted. The smell scan reads each folder once, so links in a circle end.
+- The embedder, the trainer and the adapter are tighter (#331, #334). The legacy
+  embedder loads the model from this machine only, so a first install fetches it
+  once by hand ([installation](docs/installation.md#fetch-the-embedding-model-once)),
+  and it refuses a request body over 64 MiB with `PE_REQUEST_TOO_LARGE`. The
+  trainer unit has its own cache folder and can no longer write under
+  `/var/cache/hades`. The services need PyTorch 2.6 or later, and `make install`
+  applies the model constraints. The units write no core dumps. The WeaverTools
+  adapter ignores proxy settings. Graph files are written through a private temp
+  file. An installed host changes by the steps in
+  [deploy/systemd](deploy/systemd/README.md#upgrade-a-host-to-the-offline-embedder-and-the-confined-trainer).
 
 ### Added
 

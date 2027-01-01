@@ -58,6 +58,11 @@ variable still fails the start, because the shared parser reads it. The
 manager it implies a user namespace in which root-owned ancestors read as uid 65534,
 and the server refuses such a socket parent.
 
+The legacy HTTP server loads the model from this machine only, because the model
+ships Python that the server runs. Fetch it once first, see
+[installation](../docs/installation.md#fetch-the-embedding-model-once). It reads
+at most 64 MiB of request body (`HADES_EMBEDDER_MAX_BODY_BYTES`).
+
 For the Jina v4 snapshot `853c867b65b749f3c3c72a06868140d842e04f06`, apply the
 validated model constraints when installing from the repository root:
 

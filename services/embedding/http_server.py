@@ -29,6 +29,15 @@ import warnings
 from contextlib import asynccontextmanager
 from typing import Any, Optional, Union
 
+# Offline unless the operator says otherwise (#331). Jina's own code loads more
+# files by itself, which `local_files_only` on our calls does not reach, and
+# huggingface_hub reads these once, when it is first imported. Only when this
+# file is the program: verified_server imports from it and must keep refusing to
+# start when its operator has not set them.
+if __name__ == "__main__":
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
 import uvicorn
 from PIL import Image
 from fastapi import FastAPI, HTTPException
@@ -385,6 +394,42 @@ async def validation_error_handler(request, exc):
 async def unexpected_error_handler(request, exc):
     logger.error("Unhandled embedding API failure", exc_info=(type(exc), exc, exc.__traceback__))
     return error_response(500, "Embedding service failed", "PE_BACKEND_ERROR")
+
+
+class BodyCap:
+    """Refuse a request body over the configured size before anything parses it.
+
+    Counted as it arrives, because a chunked request declares no length (#331).
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        cap = scope["app"].state.app_state.config.max_body_bytes
+        body, more = bytearray(), True
+        while more:
+            message = await receive()
+            if message["type"] != "http.request":
+                return  # the client left before the body was complete
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+            if len(body) > cap:
+                response = error_response(
+                    413, f"Request body exceeds {cap} bytes", "PE_REQUEST_TOO_LARGE",
+                    headers={"connection": "close"})
+                return await response(scope, receive, send)
+        pending = [{"type": "http.request", "body": bytes(body), "more_body": False}]
+
+        async def replay():
+            return pending.pop() if pending else await receive()
+
+        await self.app(scope, replay, send)
+
+
+app.add_middleware(BodyCap)
 
 
 def _state(app: FastAPI) -> AppState:

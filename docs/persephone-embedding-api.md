@@ -261,6 +261,7 @@ PE-API-specific error codes:
 | `PE_INVALID_IMAGE` | 400 | An `images` entry is not valid base64 or does not decode as an image |
 | `PE_INPUT_IMAGES_LENGTH_MISMATCH` | 400 | `len(images) != input_count`, where `input_count = 1` if `input` is a string, else `len(input)` |
 | `PE_INPUT_TOO_LARGE` | 400 | An input exceeds `max_seq_length`. Backends MUST refuse rather than truncate, and SHOULD name the input's index, its token count and the ceiling, so a client can pre-chunk to a known target instead of probing |
+| `PE_REQUEST_TOO_LARGE` | 413 | The request body is larger than the backend reads. The reference backend reads 64 MiB (`HADES_EMBEDDER_MAX_BODY_BYTES`). Send fewer inputs in one request |
 | `PE_MODEL_NOT_LOADED` | 503 | Model is unloaded (e.g., idle-timeout); retry after warm-up |
 | `PE_BACKEND_OOM` | 503 | GPU OOM on this batch; retry with smaller batch or wait |
 
