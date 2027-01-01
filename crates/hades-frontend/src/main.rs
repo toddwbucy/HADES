@@ -5,7 +5,7 @@
 //! depends on no other HADES crate (g9 step 2). The credential is in the
 //! identity folder, stays in this process, and is never an argument.
 //!
-//! Three modes:
+//! Its modes:
 //!   * `hades-viewer serve --mcp-endpoint <url> --identity-dir <dir>` -> serve the page
 //!     on loopback, and print the link that opens it.
 //!   * `hades-viewer map --mcp-endpoint <url> --identity-dir <dir>` -> bring the map of the
@@ -13,16 +13,26 @@
 //!   * `hades-viewer conversations --mcp-endpoint <url> --identity-dir <dir>` -> send the
 //!     talk of the user's Claude Code sessions, without the secrets that it recognizes
 //!     (g16).
+//!   * `hades-viewer hook` -> what Claude Code runs on its events, to pair a session
+//!     with the front end (g9 step 3).
+//!   * `hades-viewer claude-setup` -> print what Claude Code needs, or with `--write`
+//!     put the hooks into its settings (g9 step 3).
 
 mod access;
 mod calls;
+mod channel;
+mod claude_setup;
 mod contract;
 mod conversations;
+mod hook;
 mod map;
 mod mcp_client;
+mod packet;
+mod pairing;
 mod passages;
 mod payload;
 mod server;
+mod settings_edit;
 mod shutdown;
 mod transport_limits;
 
@@ -64,6 +74,11 @@ enum Command {
     /// private paths and the secrets that it recognizes. Taking secrets out is a net
     /// and no promise: only a private folder of the settings file is one.
     Conversations(conversations::ConversationsArgs),
+    /// Used by Claude Code. Not for a person to run.
+    Hook,
+    /// Print the Claude Code settings for the pairing. With --write, put the
+    /// hooks into the settings file.
+    ClaudeSetup(claude_setup::SetupArgs),
 }
 
 /// How this machine reaches the endpoint, the same for each mode. None takes a token
@@ -148,14 +163,27 @@ where
         .with(tracing_subscriber::fmt::layer().with_writer(writer))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    // The hook comes before the log and before any runtime: it writes nothing
+    // but a packet, and a prompt waits while it runs (g9 step 3).
+    if matches!(cli.command, Command::Hook) {
+        hook::main();
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to start the runtime")?
+        .block_on(run(cli.command))
+}
+
+async fn run(command: Command) -> Result<()> {
     use tracing_subscriber::util::SubscriberInitExt;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "hades_viewer=info".into());
     log_to(filter, std::io::stderr).init();
 
-    match Cli::parse().command {
+    match command {
         Command::Serve(args) => {
             let (endpoint, identity_dir) = args.endpoint.named()?;
             shutdown::install_shutdown_signals()?;
@@ -167,6 +195,8 @@ async fn main() -> Result<()> {
         Command::Conversations(args) => {
             conversations::command(args, std::env::var_os("HOME").as_deref()).await
         }
+        Command::Hook => hook::main(),
+        Command::ClaudeSetup(args) => claude_setup::command(args),
     }
 }
 
@@ -292,6 +322,7 @@ mod tests {
                 Command::Serve(serve) => serve.endpoint,
                 Command::Map(map) => map.endpoint,
                 Command::Conversations(args) => args.endpoint,
+                _ => panic!("not asked for"),
             };
             assert_eq!(
                 endpoint.named().unwrap(),
@@ -354,6 +385,14 @@ mod tests {
                     assert!(!id.contains(word), "{} takes {id}", command.get_name());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_hook_command_takes_no_argument() {
+        assert!(Cli::try_parse_from(["hades-viewer", "hook"]).is_ok());
+        for more in ["x", "--mcp-endpoint"] {
+            assert!(Cli::try_parse_from(["hades-viewer", "hook", more]).is_err());
         }
     }
 

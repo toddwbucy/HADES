@@ -19,6 +19,16 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Added
 
+- `hades-viewer hook`, which Claude Code runs on its events to pair a session with the
+  front end (g9 step 3). It never blocks a prompt and always exits with 0.
+- `hades-viewer claude-setup` prints the settings that Claude Code needs (g9 step 3).
+  With `--write` it puts the hooks into Claude Code's user settings after you type yes,
+  keeps a backup, and `--undo` takes them out again.
+- `hades-viewer serve` listens for those hooks on a socket in the runtime directory, and
+  takes the open view and the person's picks from its page (g9 step 3).
+- The viewer's page lists the Claude Code sessions, lets you pick the ones that are told
+  what is open, and shows the last text each was sent (g9 step 3).
+
 - `hades-viewer conversations` (g16): the talk of the user's Claude Code sessions goes into
   the user's own database, as documents that a search finds, with links to the files of
   the home map and to pull requests. Private paths and recognized secrets are taken out

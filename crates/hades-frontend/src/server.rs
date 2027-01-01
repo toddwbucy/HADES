@@ -1,14 +1,17 @@
-//! The local HTTP server: the page's files, and seven read-only routes.
+//! The local HTTP server: the page's files, seven read-only routes to the
+//! library, and three routes of the pairing with Claude Code (g9 step 3).
 //!
-//! Each route is one method of [`Calls`], so what a page can ask of the endpoint
-//! is the list in `calls.rs`. Who may ask at all is decided in `access.rs`:
+//! Each route to the library is one method of [`Calls`], so what a page can ask
+//! of the endpoint is the list in `calls.rs`. The pairing's routes call nothing:
+//! they hold the open view and the person's picks in this process. Who may ask at all is decided in `access.rs`:
 //! [`router`] puts every route and every file behind its guard, and nothing is
-//! added after it. No route writes.
+//! added after it. No route writes to the library.
 //!
 //! The process connects to the endpoint before it opens its port. A wrong
 //! folder or address is then an error in the terminal, and not a page that
 //! shows nothing (g9 step 2).
 
+use std::ffi::OsStr;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,18 +19,23 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::Router;
-use axum::extract::rejection::QueryRejection;
-use axum::extract::{Query, Request, State};
+use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
+use chrono::Utc;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::access::{Access, guard};
 use crate::calls::{CallError, Calls, Endpoint, seen_text};
+use crate::channel::Channel;
 use crate::mcp_client::{McpClient, load_identity};
+use crate::pairing::{ChannelState, Pairing, ViewPost};
 use crate::payload::BoundedJson;
 use crate::shutdown::shutdown_requested;
 use crate::transport_limits::AdmittedListener;
@@ -39,6 +47,10 @@ const ROUTE_TIME: Duration = Duration::from_secs(75);
 /// How long answers that are under way may still take after a signal. They are
 /// reads, so nothing is lost with one that is cut.
 const STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// The largest body of a write. A view is two names and two ids.
+const MAX_BODY: usize = 16 * 1024;
+const MAX_TAB_CHARS: usize = 64;
 
 const HTML: &str = "text/html; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
@@ -53,6 +65,7 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     ("/", HTML, include_bytes!("../web/index.html")),
     ("/viewer.js", JS, include_bytes!("../web/viewer.js")),
     ("/workspace.js", JS, include_bytes!("../web/workspace.js")),
+    ("/pairing.js", JS, include_bytes!("../web/pairing.js")),
     (
         "/workspace-model.js",
         JS,
@@ -97,7 +110,11 @@ pub async fn serve(endpoint: &str, identity_dir: &Path, bind: &str) -> Result<()
         }
         () = shutdown_requested() => bail!("stopped before the viewer was ready"),
     };
-    run(Calls::new(client), requested, print_ready).await
+    // Read once, here. `hades-viewer hook` reads the same variable in its own
+    // process.
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    let runtime_dir = runtime_dir.as_deref();
+    run(Calls::new(client), requested, runtime_dir, print_ready).await
 }
 
 /// The part of [`serve`] after the connection. `announce` gets the one line that
@@ -105,6 +122,7 @@ pub async fn serve(endpoint: &str, identity_dir: &Path, bind: &str) -> Result<()
 async fn run<E: Endpoint>(
     calls: Calls<E>,
     requested: SocketAddr,
+    runtime_dir: Option<&OsStr>,
     announce: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(requested)
@@ -116,7 +134,11 @@ async fn run<E: Endpoint>(
         .local_addr()
         .context("failed to read the bound address")?;
     let access = Arc::new(Access::new(addr, calls.database().to_owned()));
-    let app = router(Arc::new(calls), access.clone());
+    let pairing = Arc::new(Pairing::new(calls.database().to_owned()));
+    let app = router(Arc::new(calls), access.clone(), pairing.clone());
+    // After the port is bound, and before the link is out. Dropping the future,
+    // as the end of this function does, takes the socket file away.
+    let hooks = listen_for_hooks(runtime_dir, pairing);
     tracing::info!(%addr, "hades-viewer serving");
     announce(&format!(
         "hades-viewer is ready. Open this link once: {}",
@@ -130,6 +152,35 @@ async fn run<E: Endpoint>(
             shutdown_requested().await;
             tokio::time::sleep(STOP_GRACE).await;
         } => Ok(()),
+        () = hooks => Ok(()),
+    }
+}
+
+/// Opens the hooks' socket and gives the future that answers on it, which never
+/// ends. A viewer without it still serves its page, and the page says why the
+/// pairing is off. Call it inside a tokio runtime.
+fn listen_for_hooks(
+    runtime_dir: Option<&OsStr>,
+    pairing: Arc<Pairing>,
+) -> impl Future<Output = ()> + use<> {
+    let channel = match Channel::open(runtime_dir) {
+        Ok(channel) => {
+            pairing.set_channel(ChannelState::On);
+            Some(channel)
+        }
+        Err(reason) => {
+            tracing::warn!("pairing with Claude Code is off: {reason}");
+            pairing.set_channel(ChannelState::Off {
+                reason: reason.to_string(),
+            });
+            None
+        }
+    };
+    async move {
+        match channel {
+            Some(channel) => channel.run(pairing).await,
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -146,7 +197,17 @@ fn print_ready(line: &str) -> Result<()> {
 }
 
 /// Every route and every file, behind the guard.
-pub fn router<E: Endpoint>(calls: Arc<Calls<E>>, access: Arc<Access>) -> Router {
+pub fn router<E: Endpoint>(
+    calls: Arc<Calls<E>>,
+    access: Arc<Access>,
+    pairing: Arc<Pairing>,
+) -> Router {
+    let pairing = Router::new()
+        .route("/api/pairing", get(pairing_list))
+        .route("/api/view", post(view))
+        .route("/api/pair", post(pair))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .with_state(pairing);
     let mut routes = Router::new()
         .route("/api/start", get(start::<E>))
         .route("/api/list", get(list::<E>))
@@ -155,8 +216,9 @@ pub fn router<E: Endpoint>(calls: Arc<Calls<E>>, access: Arc<Access>) -> Router 
         .route("/api/node", get(node::<E>))
         .route("/api/neighbors", get(neighbors::<E>))
         .route("/api/text", get(text::<E>))
-        .route_layer(middleware::from_fn(route_deadline))
-        .with_state(calls);
+        .with_state(calls)
+        .merge(pairing)
+        .route_layer(middleware::from_fn(route_deadline));
     for &(path, kind, body) in ASSETS {
         routes = routes.route(
             path,
@@ -246,6 +308,63 @@ async fn passage<E: Endpoint>(State(calls): Held<E>, asked: Asked<PassageQuery>)
     answer(work.await)
 }
 
+async fn pairing_list(State(pairing): State<Arc<Pairing>>) -> Response {
+    BoundedJson(pairing.list(Utc::now())).into_response()
+}
+
+type Sent = Result<Bytes, BytesRejection>;
+
+/// The body of a write. A body that does not parse is not repeated: it holds
+/// names of what is open.
+fn body_of<T: DeserializeOwned>(sent: Sent) -> Result<T, CallError> {
+    sent.ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(|| CallError::invalid("the request's body is not the one of this route".into()))
+}
+
+fn done(result: Result<(), CallError>) -> Response {
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => refused(error.status, &error.code, &error.message),
+    }
+}
+
+async fn view(State(pairing): State<Arc<Pairing>>, sent: Sent) -> Response {
+    done(body_of::<ViewPost>(sent).and_then(|posted| {
+        let plain = (1..=MAX_TAB_CHARS).contains(&posted.tab.len())
+            && posted
+                .tab
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+        if !plain {
+            return Err(CallError::invalid(
+                "a tab is 1 to 64 letters, digits, _ and -".into(),
+            ));
+        }
+        pairing.show(posted, Utc::now());
+        Ok(())
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairBody {
+    session: String,
+    picked: bool,
+}
+
+async fn pair(State(pairing): State<Arc<Pairing>>, sent: Sent) -> Response {
+    done(body_of::<PairBody>(sent).and_then(|body| {
+        pairing
+            .pick(&body.session, body.picked)
+            .map_err(|_| CallError {
+                status: StatusCode::NOT_FOUND,
+                code: "NOT_FOUND".into(),
+                message: "This session is no longer in the list.".into(),
+            })
+    }))
+}
+
 #[derive(Deserialize)]
 struct NodeQuery {
     id: String,
@@ -291,11 +410,13 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::Method;
     use serde_json::Value;
+    use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
 
     use super::*;
     use crate::calls::tests::{Fake, fails, fake, healthy};
+    use crate::pairing::HookMessage;
 
     /// One request for each route, as the page sends it.
     const ROUTES: [&str; 7] = [
@@ -320,8 +441,18 @@ mod tests {
         })
     }
 
+    /// The routes that take a write, each with a body that changes something.
+    const WRITES: [(&str, &str); 2] = [
+        (
+            "/api/view",
+            r#"{"tab":"t1","view":{"graph":"papers","node":{"id":"documents/paper_a","name":"Paper A"},"edge":null}}"#,
+        ),
+        ("/api/pair", r#"{"session":"s1","picked":true}"#),
+    ];
+
     struct Viewer {
         app: Router,
+        pairing: Arc<Pairing>,
         calls: Arc<Calls<Fake>>,
         cookie: String,
         page_key: String,
@@ -355,7 +486,8 @@ mod tests {
     async fn viewer(calls: Arc<Calls<Fake>>) -> Viewer {
         let access = Access::new(HOST.parse().unwrap(), calls.database().to_owned());
         let link = access.link();
-        let app = router(calls.clone(), Arc::new(access));
+        let pairing = Arc::new(Pairing::new(calls.database().to_owned()));
+        let app = router(calls.clone(), Arc::new(access), pairing.clone());
         let opened = ask(
             &app,
             Method::GET,
@@ -369,6 +501,7 @@ mod tests {
         let page_key = between(&body(opened).await, "page-key\" content=\"", "\"").to_owned();
         Viewer {
             app,
+            pairing,
             calls,
             cookie,
             page_key,
@@ -387,6 +520,39 @@ mod tests {
             let status = response.status();
             let text = body(response).await;
             (status, serde_json::from_str(&text).unwrap_or(json!(text)))
+        }
+
+        /// A write as the page makes it, with `without` left out.
+        async fn write(&self, uri: &str, sent: &str, without: &str) -> (StatusCode, Value) {
+            let headers = [
+                ("cookie", self.cookie.as_str()),
+                ("x-hades-page-key", &self.page_key),
+                ("x-hades-database", "laptop_kb"),
+                ("origin", "http://127.0.0.1:4321"),
+                ("x-hades-workspace", "1"),
+                ("content-type", "application/json"),
+            ];
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::HOST, HOST);
+            for (name, value) in headers.into_iter().filter(|(name, _)| *name != without) {
+                request = request.header(name, value);
+            }
+            let request = request.body(Body::from(sent.to_owned())).unwrap();
+            let response = self.app.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let text = body(response).await;
+            (status, serde_json::from_str(&text).unwrap_or(json!(text)))
+        }
+
+        fn prompt(&self, session: &str) -> Option<String> {
+            let message = HookMessage::UserPromptSubmit {
+                session: session.to_owned(),
+                folder: None,
+                title: None,
+            };
+            self.pairing.hear(message, Utc::now()).packet
         }
     }
 
@@ -407,6 +573,16 @@ mod tests {
             let mut found: Vec<_> = value.as_object().unwrap().keys().collect();
             found.sort();
             assert_eq!(found, keys, "{uri}");
+        }
+        let (status, value) = viewer.get("/api/pairing").await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let mut found: Vec<_> = value.as_object().unwrap().keys().collect();
+        found.sort();
+        assert_eq!(found, ["reason", "refresh", "sessions", "state"]);
+        viewer.prompt("s1");
+        for (uri, sent) in WRITES {
+            let (status, value) = viewer.write(uri, sent, "").await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{uri}: {value}");
         }
         for uri in [
             "/api/databases",
@@ -451,6 +627,18 @@ mod tests {
                 assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
             }
         }
+        viewer.prompt("s1");
+        let before = serde_json::to_value(viewer.pairing.list(Utc::now())).unwrap();
+        for uri in ["/api/pairing", "/api/view", "/api/pair"] {
+            let status = ask(&viewer.app, Method::GET, uri, &cookie).await.status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri} by cookie alone");
+        }
+        for (uri, sent) in WRITES {
+            let (status, _) = viewer.write(uri, sent, "cookie").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        let after = serde_json::to_value(viewer.pairing.list(Utc::now())).unwrap();
+        assert_eq!(after, before);
         assert!(viewer.calls.seen().is_empty());
         for (path, kind, bytes) in ASSETS {
             let response = ask(&viewer.app, Method::GET, path, &cookie).await;
@@ -530,6 +718,121 @@ mod tests {
         assert_eq!(before.elapsed().as_secs(), 5 * 75);
     }
 
+    // --- the pairing ---
+
+    #[tokio::test]
+    async fn a_view_from_another_site_is_refused() {
+        let viewer = viewer(answers_all()).await;
+        viewer.prompt("s1");
+        viewer.pairing.pick("s1", true).ok().unwrap();
+        for (uri, sent) in WRITES {
+            for missing in ["origin", "x-hades-workspace"] {
+                let (status, _) = viewer.write(uri, sent, missing).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{uri} without {missing}");
+            }
+            let (status, _) = viewer.write(uri, sent, "x-hades-database").await;
+            assert_eq!(status, StatusCode::CONFLICT, "{uri}");
+        }
+        assert_eq!(viewer.prompt("s1"), None);
+    }
+
+    #[tokio::test]
+    async fn a_posted_view_reaches_a_picked_session() {
+        let viewer = viewer(answers_all()).await;
+        viewer.prompt("s1");
+        for (uri, sent) in WRITES {
+            let (status, value) = viewer.write(uri, sent, "").await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{uri}: {value}");
+        }
+        let packet = viewer.prompt("s1").expect("a packet");
+        assert!(
+            packet.ends_with("node documents/paper_a \"Paper A\"\n"),
+            "{packet}"
+        );
+        let (_, list) = viewer.get("/api/pairing").await;
+        assert_eq!(list["sessions"][0]["last_packet"]["text"], packet);
+    }
+
+    #[tokio::test]
+    async fn a_pick_of_an_unknown_session_is_404() {
+        let viewer = viewer(answers_all()).await;
+        let (status, value) = viewer.write(WRITES[1].0, WRITES[1].1, "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            value,
+            json!({"code": "NOT_FOUND", "error": "This session is no longer in the list."})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_field_is_refused() {
+        let viewer = viewer(answers_all()).await;
+        viewer.prompt("s1");
+        viewer.pairing.pick("s1", true).ok().unwrap();
+        viewer.write(WRITES[0].0, WRITES[0].1, "").await;
+        let held = viewer.prompt("s1").expect("a packet");
+        let long = format!(r#"{{"tab":"{}","view":null}}"#, "t".repeat(65));
+        let huge = format!(r#"{{"tab":"t1","view":null}}{}"#, " ".repeat(MAX_BODY));
+        for sent in [
+            r#"{"tab":"t1","view":{"graph":"g","node":null,"edge":null,"path":"/marker"}}"#,
+            r#"{"tab":"t1","view":{"graph":"g","selection_text":"marker"}}"#,
+            r#"{"tab":"t1","view":{"node":{"id":"documents/a","name":"a","text":"marker"}}}"#,
+            r#"{"tab":"t1","view":null,"marker":1}"#,
+            // No `view` at all would read as a closed tab.
+            r#"{"tab":"t1"}"#,
+            r#"{"tab":"a marker","view":null}"#,
+            r#"{"tab":"","view":null}"#,
+            "marker",
+            &long,
+            &huge,
+        ] {
+            let (status, value) = viewer.write("/api/view", sent, "").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{sent:.80}");
+            assert_eq!(value["code"], "INVALID_PARAMS");
+            assert!(!value.to_string().contains("marker"), "{value}");
+        }
+        let (status, _) = viewer
+            .write("/api/pair", r#"{"session":"s1","picked":false,"x":1}"#, "")
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Neither the view nor the pick changed, so nothing new goes out.
+        assert_eq!(viewer.prompt("s1"), None);
+        let (_, list) = viewer.get("/api/pairing").await;
+        assert_eq!(list["sessions"][0]["picked"], true);
+        assert_eq!(list["sessions"][0]["last_packet"]["text"], held);
+    }
+
+    #[tokio::test]
+    async fn the_pairing_routes_make_no_tool_call() {
+        let viewer = viewer(answers_all()).await;
+        viewer.prompt("s1");
+        viewer.get("/api/pairing").await;
+        for (uri, sent) in WRITES {
+            viewer.write(uri, sent, "").await;
+        }
+        assert!(viewer.calls.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_channel_that_is_off_says_why() {
+        let viewer = viewer(answers_all()).await;
+        let _hooks = listen_for_hooks(None, viewer.pairing.clone());
+        let (_, list) = viewer.get("/api/pairing").await;
+        assert_eq!(list["state"], "off");
+        assert!(list["reason"].as_str().unwrap().contains("XDG_RUNTIME_DIR"));
+        assert_eq!(viewer.get("/api/start").await.0, StatusCode::OK);
+
+        let runtime = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let hooks = listen_for_hooks(Some(runtime.path().as_os_str()), viewer.pairing.clone());
+        assert_eq!(viewer.get("/api/pairing").await.1["state"], "on");
+        // The end of the server takes the socket file with it.
+        let socket = runtime.path().join("hades-viewer/hook.sock");
+        assert!(socket.exists());
+        drop(hooks);
+        assert!(!socket.exists());
+    }
+
     // --- over real connections ---
 
     async fn raw(addr: SocketAddr, host: &str, target: &str, headers: &str) -> String {
@@ -553,7 +856,7 @@ mod tests {
         let _admission = crate::transport_limits::ADMISSION_FIXTURE.lock().await;
         let (send, printed) = tokio::sync::oneshot::channel::<String>();
         let calls = Arc::into_inner(healthy()).unwrap();
-        let server = run(calls, "127.0.0.1:0".parse().unwrap(), |line| {
+        let server = run(calls, "127.0.0.1:0".parse().unwrap(), None, |line| {
             send.send(line.to_owned()).unwrap();
             Ok(())
         });
@@ -609,7 +912,7 @@ mod tests {
     async fn a_link_that_cannot_be_printed_ends_the_start_and_is_not_repeated() {
         let link = Mutex::new(String::new());
         let calls = Arc::into_inner(healthy()).unwrap();
-        let ended = run(calls, "127.0.0.1:0".parse().unwrap(), |line| {
+        let ended = run(calls, "127.0.0.1:0".parse().unwrap(), None, |line| {
             *link.lock().unwrap() = line.rsplit_once("key=").unwrap().1.to_owned();
             Err(anyhow!("stdout is closed"))
         })

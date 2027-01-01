@@ -133,6 +133,82 @@ the selected node or edge, subject to current access and existence. It works in 
 browser that has opened the viewer, until the viewer restarts on another port. A link
 that names another database is not followed.
 
+## Pair with Claude Code
+
+A Claude Code session that you pick in the front end is told, with your next prompt,
+what is open there. Claude Code runs `hades-viewer hook` on four events, and that
+program talks to the running viewer over a Unix socket in your runtime directory
+(`XDG_RUNTIME_DIR`). Nothing of it goes to the backend.
+
+### Set it up
+
+`hades-viewer` has to be on the `PATH` that Claude Code has.
+
+```bash
+hades-viewer claude-setup --mcp-endpoint https://<backend-host>:10443/mcp \
+  --agent-identity-dir <agent-identity-folder> --identity-dir <your-identity-folder>
+```
+
+It prints two blocks and changes nothing:
+
+- For Claude Code's `settings.json`: the four hooks, the certificate variables with the
+  agent's folder, and a rule that denies Claude Code your own identity folder.
+- For the MCP servers in `.claude.json`: the endpoint with the headers helper
+  [`deploy/client/hades-mcp-headers`](../deploy/client/hades-mcp-headers). Put your
+  checkout in place of `<checkout>`. No token is printed.
+
+The deny rule is made from where your folder leads, so the folder has to exist. A
+path with `*`, `?`, `[`, `]`, `{`, `}`, `!`, `(`, `)` or a backslash is refused,
+because a permission rule would read it as a pattern. A flag that you leave out leaves
+a placeholder in angle brackets. The rule stops Claude Code's reading tool. It is not a
+wall: see [the limit](#the-limit).
+
+`hades-viewer claude-setup --write` puts the four hooks, and nothing else, into your
+user settings (`~/.claude/settings.json`, or `settings.json` in `CLAUDE_CONFIG_DIR`).
+It shows the change, waits for a typed `yes` at a terminal, and keeps a backup beside
+the file. `--undo` takes the hooks out again. A link, a file that is not valid JSON, or
+a form that it does not know is left alone. Give `--server-name` when the HADES server
+has another name than `hades` in Claude Code. The hooks alone are also in
+[`config/examples/claude-code-hooks.json`](../config/examples/claude-code-hooks.json).
+
+### Pick a session and see what it gets
+
+The page lists every session that has reported since the viewer started. None is
+picked. Tick **Send what is open here** on one. With its next prompt it gets a packet
+like this, and the page shows the same text:
+
+```
+HADES front end, view at 2026-12-24T18:03:11Z
+database: laptop_kb
+graph: papers, node documents/paper_a "Lost in the Middle"
+```
+
+The packet holds ids and one name for each thing. It never holds a path or text from a
+document, and it is at most 4,000 characters. A name with a `/` in it is cut to its
+last part. A thing of the home map is named by its id alone. A conversation, and a
+part of one, is named by the word `conversation`, never by its title. It is sent again
+only when what is open has changed. An id can still say something: a document that
+`hades ingest` read from a folder has a key made of its relative path.
+
+The packet goes to the model's provider with your prompt. A packet that was sent stays
+in that session and its transcript after you take the pick back. A prompt that Claude
+Code sends by itself, for a scheduled task or a subagent's report, can carry one too.
+
+### When nothing is sent
+
+- The front end is closed. The hooks then do nothing, and no prompt waits for them
+  longer than a moment.
+- The runtime directory is not named or is open to other users, or a second
+  `hades-viewer` runs. The page says which, and still serves.
+- A session was cleared, was resumed after it ended, or the viewer was restarted. Pick
+  it again.
+
+### The limit
+
+A program that runs as your own user can read your identity folder, and can reach the
+socket. The pairing and the two identity folders stop an accident and a confused agent.
+They do not stop a hostile program that runs as you.
+
 ## Guided document reading
 
 The viewer serves no reading page now. It comes back with g10. Every saved reading is
@@ -141,7 +217,8 @@ in the database and stays, and the daemon and the two MCP tools work as before. 
 
 ## Current graph-workspace boundaries
 
-The page reads and never writes. Editing, embedding submission, job progress, durable
+The page writes nothing to the library. It tells the viewer what is open and which
+sessions are picked. Editing, embedding submission, job progress, durable
 conversation sessions, automatic agent notifications, and live change subscriptions
 remain future work. Copying a reference does not trigger agent execution. Reload the
 page to see changes made elsewhere; the map then starts from the address bar's object.

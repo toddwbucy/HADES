@@ -91,7 +91,7 @@ class FA2Layout { start() { this.running = true; } stop() { this.running = false
 
 /// `answer(path, query)` gives a value, or `{status, body}` for a refusal, or a
 /// promise of either.
-async function load({search = '', key = 'k'.repeat(64), answer}) {
+async function load({search = '', key = 'k'.repeat(64), answer, globals = {}}) {
   const root = new Element('html'), requests = [], ready = [];
   parse(read('index.html'), root);
   const document = {
@@ -110,9 +110,10 @@ async function load({search = '', key = 'k'.repeat(64), answer}) {
     localStorage:{getItem:name => stored.get(name) ?? null, setItem:(name, value) => stored.set(name, value)},
     getSelection:() => null, requestAnimationFrame() {}, setTimeout:() => 0, clearTimeout() {},
     HadesFA2:{forceAtlas2:{inferSettings:() => ({})}, FA2Layout},
-    fetch:async (url, {headers = {}, method = 'GET'} = {}) => {
+    fetch:async (url, {headers = {}, method = 'GET', body:sent, keepalive} = {}) => {
       const {pathname, searchParams} = new URL(url, location.origin);
-      requests.push({path:pathname, query:Object.fromEntries(searchParams), headers, method});
+      requests.push({path:pathname, query:Object.fromEntries(searchParams), headers, method,
+        body:sent && JSON.parse(sent), keepalive});
       const reply = await answer(pathname, Object.fromEntries(searchParams));
       const refusal = reply && reply.status;
       const body = refusal ? reply.body : reply;
@@ -122,6 +123,7 @@ async function load({search = '', key = 'k'.repeat(64), answer}) {
       }};
     },
   });
+  Object.assign(context, globals);
   context.window = context; context.innerWidth = context.innerHeight = 1000;
   for (const script of root.querySelectorAll('script')) {
     const file = script.attributes.src.slice(1);
