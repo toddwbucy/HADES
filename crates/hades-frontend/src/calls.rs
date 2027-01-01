@@ -183,6 +183,14 @@ pub struct Start {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GraphInfo {
     pub name: String,
+    /// What the graph links by. The page does not get it.
+    #[serde(default, skip_serializing)]
+    edge_definitions: Vec<EdgeDefinition>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EdgeDefinition {
+    collection: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -551,10 +559,20 @@ impl<E: Endpoint> Calls<E> {
         let _slot = self.slot()?;
         let graphs: GraphsReply = self.ask("graph_list", json!({})).await?;
         let collections: CollectionsReply = self.ask("db_collections", json!({})).await?;
+        let collections = collections.collections;
+        let mut graphs = graphs.graphs;
+        // The page opens the first one, so a graph that links nothing yet goes last.
+        graphs.sort_by_key(|graph| {
+            !graph.edge_definitions.iter().any(|links| {
+                collections
+                    .iter()
+                    .any(|held| held.name == links.collection && held.count > 0)
+            })
+        });
         Ok(Start {
             database: self.database().into(),
-            graphs: graphs.graphs,
-            collections: collections.collections,
+            graphs,
+            collections,
         })
     }
 
@@ -1052,6 +1070,20 @@ pub(crate) mod tests {
     // --- what comes back ---
 
     #[tokio::test]
+    async fn a_graph_that_links_nothing_yet_is_not_the_first() {
+        let graph = |name: &str, links: &str| json!({"name": name, "edge_definitions": [{"collection": links}]});
+        let held = |name: &str, count: u64| json!({"name": name, "type": "edge", "count": count});
+        let calls = answers(json!({
+            "graphs": [graph("code", "calls"), {"name": "bare"}, graph("papers", "parts"), graph("home", "holds")],
+            "collections": [held("calls", 0), held("parts", 3), held("holds", 9)],
+        }));
+        let start = serde_json::to_value(calls.start().await.unwrap()).unwrap();
+        // The page gets the names alone, and two of a kind stay in order.
+        let names = ["papers", "home", "code", "bare"].map(|name| json!({ "name": name }));
+        assert_eq!(start["graphs"], json!(names));
+    }
+
+    #[tokio::test]
     async fn every_reply_file_is_read() {
         // The folder is listed when the test runs, so a file that is added and
         // not read here fails the test.
@@ -1075,7 +1107,8 @@ pub(crate) mod tests {
                     let start = calls.start().await.unwrap();
                     assert_eq!(start.database, "laptop_kb");
                     let names: Vec<_> = start.graphs.iter().map(|g| &g.name).collect();
-                    assert_eq!(names, ["codebase_graph", "papers"]);
+                    // The code graph of the files links nothing, so it is not first.
+                    assert_eq!(names, ["papers", "codebase_graph"]);
                 }
                 "db_collections.json" => {
                     let start = calls.start().await.unwrap();

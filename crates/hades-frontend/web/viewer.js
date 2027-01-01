@@ -12,17 +12,28 @@
 const Graph = window.graphology.MultiDirectedGraph;
 const { forceAtlas2, FA2Layout } = window.HadesFA2;
 
-// Categorical palette (colour-blind-aware-ish, high separation on dark bg).
-const PALETTE = [
-  "#58a6ff", "#f78166", "#3fb950", "#d2a8ff", "#e3b341", "#ff7b72",
-  "#79c0ff", "#56d364", "#ffa657", "#bc8cff", "#7ee787", "#ffab70",
-  "#a5d6ff", "#f0883e", "#d29922", "#db61a2", "#39c5cf", "#8ddb8c",
-];
-// What steps back behind a selection or an emphasis. Each has a contrast of 3 or more
-// on the lightest part of the map's background, so it is still seen.
-const DIM = "#7d929e";
-const DIM_EDGE = "#5f7683";
-const HILITE = "#f2cc60";
+// What the map is drawn with, for each theme: the colors of the kinds, what steps back
+// behind a selection or an emphasis, the ring of the picked node, and the names. Every
+// color of a dot or a line has a contrast of 3 or more on the map, and of a name 7.
+const COLORS = {
+  dark: {
+    map: "#0f0f0f", dim: "#8b8b8b", dimEdge: "#707070", ring: "#ffd75e", name: "#ececec", box: "#262626",
+    kinds: [
+      "#7cc4ff", "#f5a66b", "#6fd7a8", "#d2a8ff", "#e3b341", "#ff7b72",
+      "#39c5cf", "#a5d65b", "#f48fc0", "#bc8cff", "#7ee787", "#ffab70",
+      "#a5d6ff", "#f0883e", "#d29922", "#db61a2", "#56b6c2", "#8ddb8c",
+    ],
+  },
+  light: {
+    map: "#ffffff", dim: "#757575", dimEdge: "#8a8a8a", ring: "#161616", name: "#161616", box: "#ffffff",
+    kinds: [
+      "#1f5fd6", "#b55a10", "#1a8a5b", "#8b3fc7", "#8a6a00", "#c9302c",
+      "#0b7285", "#4a7d12", "#b0306a", "#5b4bd1", "#2e7d32", "#9c4a1a",
+      "#3a6ea5", "#7a5c00", "#a8457f", "#00796b", "#6d4c9f", "#546e7a",
+    ],
+  },
+};
+let colors = COLORS[window.HadesTheme.name()];
 
 // ---- Live UI/render state read by the sigma reducers. ----
 const state = {
@@ -235,7 +246,7 @@ function recomputeColors() {
   const values = new Set();
   graph.forEachNode((id) => values.add(nodeCategory(id)));
   state.colorMap = new Map(
-    [...values].sort().map((v, i) => [v, PALETTE[i % PALETTE.length]])
+    [...values].sort().map((v, i) => [v, colors.kinds[i % colors.kinds.length]])
   );
   buildLegend();
 }
@@ -245,14 +256,14 @@ function recomputeEdgeColors() {
   graph.forEachEdge((edge) => values.add(edgeColorCategory(edge)));
   // Offset into the palette so edge colours don't collide with node colours at a glance.
   state.edgeColorMap = new Map(
-    [...values].sort().map((v, i) => [v, PALETTE[(i + 7) % PALETTE.length]])
+    [...values].sort().map((v, i) => [v, colors.kinds[(i + 7) % colors.kinds.length]])
   );
   buildEdgeLegend();
 }
 
 function recomputeSizes() {
   if (state.sizeBy === "degree") {
-    graph.forEachNode((id, a) => graph.setNodeAttribute(id, "size", 5 + Math.sqrt(a.degree) * 1.6));
+    graph.forEachNode((id, a) => graph.setNodeAttribute(id, "size", 7 + Math.sqrt(a.degree) * 1.6));
     return;
   }
   // Numeric attribute: min-max normalise across nodes that carry a number.
@@ -265,25 +276,22 @@ function recomputeSizes() {
   graph.forEachNode((id, a) => {
     const v = Number((a.attrs || {})[state.sizeBy]);
     const t = Number.isFinite(v) ? (v - min) / span : 0;
-    graph.setNodeAttribute(id, "size", 5 + t * 12);
+    graph.setNodeAttribute(id, "size", 7 + t * 12);
   });
 }
 
 // ---------- rendering ----------
 
-const NAME = "#eaf1f5";
-const NAME_BOX = "#0e1116";
-
 // Longer names run over the dots and names beside them.
 const NAME_LENGTH = 28;
 const shortName = (name) => name.length > NAME_LENGTH ? `${name.slice(0, NAME_LENGTH - 1)}…` : name;
 
-/// Draws the picked node, or the one under the pointer: a ring, and its name on a dark
-/// box. The one of sigma is white, and the light names cannot be read on it.
+/// Draws the picked node, or the one under the pointer: a ring, and its name on a box
+/// in the colors of the theme. The box of sigma is white in both.
 function drawNamed(context, data, settings) {
   context.beginPath();
   context.arc(data.x, data.y, data.size + 3, 0, Math.PI * 2);
-  context.strokeStyle = HILITE;
+  context.strokeStyle = colors.ring;
   context.lineWidth = 2;
   context.stroke();
   if (!data.label) return;
@@ -291,11 +299,11 @@ function drawNamed(context, data, settings) {
   context.font = `${settings.labelWeight} ${size}px ${settings.labelFont}`;
   const x = data.x + data.size + 3, top = data.y - size / 2 - pad;
   const width = context.measureText(data.label).width + 2 * pad;
-  context.fillStyle = NAME_BOX;
+  context.fillStyle = colors.box;
   context.fillRect(x, top, width, size + 2 * pad);
   context.lineWidth = 1;
   context.strokeRect(x, top, width, size + 2 * pad);
-  context.fillStyle = NAME;
+  context.fillStyle = colors.name;
   context.fillText(data.label, x + pad, data.y + size / 3);
 }
 
@@ -303,10 +311,11 @@ function render() {
   if (renderer) renderer.kill();
   renderer = new Sigma(graph, document.getElementById("graph"), {
     allowInvalidContainer: true,
-    defaultEdgeColor: DIM_EDGE,
+    defaultEdgeColor: colors.dimEdge,
     renderEdgeLabels: false,
-    labelColor: { color: NAME },
-    labelSize: 15,
+    labelColor: { color: colors.name },
+    labelSize: 16,
+    labelFont: '"Atkinson Hyperlegible Next", system-ui, sans-serif',
     labelDensity: 1,
     labelRenderedSizeThreshold: 4,
     defaultDrawNodeHover: drawNamed,
@@ -317,15 +326,27 @@ function render() {
   wireInteraction();
 }
 
+/// Draw the map, its legend and its filters in the colors of the theme.
+window.HadesTheme.onChange(() => {
+  colors = COLORS[window.HadesTheme.name()];
+  if (!renderer) return;
+  renderer.setSetting("labelColor", { color: colors.name });
+  renderer.setSetting("defaultEdgeColor", colors.dimEdge);
+  recomputeColors();
+  recomputeEdgeColors();
+  buildControls();
+  renderer.refresh();
+});
+
 function nodeReducer(id, data) {
   const res = { ...data };
   if (state.hidden.has(data.collection)) { res.hidden = true; return res; }
-  res.color = state.colorMap.get(nodeCategory(id)) || "#888";
+  res.color = state.colorMap.get(nodeCategory(id)) || colors.dim;
   if (id !== state.selected) res.label = shortName(String(data.label ?? ""));
   if (state.selected) {
     if (id === state.selected) { res.zIndex = 2; res.highlighted = true; }
     else if (state.neighbors.has(id)) { res.zIndex = 1; }
-    else { res.color = DIM; res.label = ""; res.zIndex = 0; }
+    else { res.color = colors.dim; res.label = ""; res.zIndex = 0; }
   }
   return res;
 }
@@ -342,13 +363,13 @@ function edgeReducer(edge, data) {
     res.hidden = true; return res;
   }
   // Persistent colour by edge category (collection = relation type by default).
-  res.color = state.edgeColorMap.get(edgeColorCategory(edge)) || DIM_EDGE;
+  res.color = state.edgeColorMap.get(edgeColorCategory(edge)) || colors.dimEdge;
   // Emphasis overlay: matching edges pop, non-matching step back.
   if (state.edgeVal) {
     if (edgeCategory(edge) === state.edgeVal) {
-      res.size = 2.5; res.zIndex = 1;
+      res.size = 4; res.zIndex = 1;
     } else {
-      res.color = DIM_EDGE; res.size = 1;
+      res.color = colors.dimEdge; res.size = 1;
     }
   }
   return res;
@@ -415,7 +436,7 @@ function mergeDelta(delta, anchor) {
     graph.addNode(n.id, {
       x: anchor.x + (Math.random() - 0.5) * 40,
       y: anchor.y + (Math.random() - 0.5) * 40,
-      size: 5,
+      size: 7,
       label: n.label,
       collection: n.collection,
       degree: 0,
@@ -425,7 +446,7 @@ function mergeDelta(delta, anchor) {
   }
   for (const e of delta.edges) {
     if (graph.hasNode(e.source) && graph.hasNode(e.target) && !graph.hasEdge(e.id)) {
-      graph.addEdgeWithKey(e.id, e.source, e.target, { collection: e.collection, attrs: e.attrs, size: 1.5 });
+      graph.addEdgeWithKey(e.id, e.source, e.target, { collection: e.collection, attrs: e.attrs, size: 2.5 });
     }
   }
   if (added || delta.edges.length) changed();
@@ -814,7 +835,7 @@ function buildControls() {
   const all = [...m.node_collections];
   filters.innerHTML = all.map((c) =>
     `<label><input type="checkbox" data-col="${esc(c)}"${state.hidden.has(c) ? "" : " checked"}>
-       <span class="swatch" style="background:${state.colorMap.get(c) || "#888"}"></span>${esc(c)}</label>`
+       <span class="swatch" style="background:${state.colorMap.get(c) || colors.dim}"></span>${esc(c)}</label>`
   ).join("");
   filters.querySelectorAll("input").forEach((cb) =>
     cb.addEventListener("change", () => {
@@ -877,7 +898,7 @@ function buildEdgeLegend() {
 function syncFilterSwatches() {
   document.querySelectorAll("#filters .swatch").forEach((s) => {
     const col = s.parentElement.querySelector("input").dataset.col;
-    s.style.background = state.colorMap.get(col) || "#888";
+    s.style.background = state.colorMap.get(col) || colors.dim;
   });
 }
 

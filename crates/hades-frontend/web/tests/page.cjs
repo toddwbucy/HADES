@@ -85,6 +85,7 @@ class Sigma {
   getCamera() { return {animate() {}, enable() {}, disable() {}}; }
   getContainer() { return this.container; }
   getNodeDisplayData(id) { return this.graph.hasNode(id) ? {x:0, y:0} : undefined; }
+  setSetting(name, value) { (this.set ||= {})[name] = value; }
   refresh() {} resize() {} kill() {}
 }
 class FA2Layout { start() { this.running = true; } stop() { this.running = false; } kill() {} isRunning() { return !!this.running; } }
@@ -95,7 +96,7 @@ async function load({search = '', key = 'k'.repeat(64), answer}) {
   const root = new Element('html'), requests = [], ready = [];
   parse(read('index.html'), root);
   const document = {
-    body:root.querySelector('body'), title:'',
+    body:root.querySelector('body'), documentElement:root, title:'',
     getElementById:id => root.querySelector(`#${id}`),
     createElement:tag => new Element(tag),
     querySelectorAll:selector => root.querySelectorAll(selector),

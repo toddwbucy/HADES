@@ -153,7 +153,7 @@ async function load(server = {}, {key = 'k'.repeat(64)} = {}) {
   let now = 0, ids = 0;
   const document = {
     title:'', activeElement:null,
-    body:root.querySelector('body'),
+    body:root.querySelector('body'), documentElement:root,
     getElementById:id => root.querySelector(`#${id}`),
     createElement:tag => Object.assign(new PageElement(tag), {doc:document}),
   };

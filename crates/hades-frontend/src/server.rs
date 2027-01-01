@@ -56,6 +56,13 @@ const CSS: &str = "text/css; charset=utf-8";
 /// The reading page's files stay in `web/` for g10, and are not in this list.
 const ASSETS: &[(&str, &str, &[u8])] = &[
     ("/", HTML, include_bytes!("../web/index.html")),
+    ("/theme.css", CSS, include_bytes!("../web/theme.css")),
+    ("/theme.js", JS, include_bytes!("../web/theme.js")),
+    (
+        "/fonts/atkinson-hyperlegible-next.woff2",
+        "font/woff2",
+        include_bytes!("../web/vendor/fonts/atkinson-hyperlegible-next-latin-wght-normal.woff2"),
+    ),
     ("/viewer.js", JS, include_bytes!("../web/viewer.js")),
     ("/workspace.js", JS, include_bytes!("../web/workspace.js")),
     (

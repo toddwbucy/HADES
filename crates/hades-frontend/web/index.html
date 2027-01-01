@@ -5,24 +5,20 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="/hades-logo.png">
 <title>HADES · Human Augmented Data Exploration System</title>
+<link rel="stylesheet" href="/theme.css">
 <style>
-  :root {
-    --bg: #0e1116; --panel: #161b22; --edge: #30363d; --fg: #c9d1d9;
-    --muted: #8b949e; --accent: #58a6ff; --accent-dim: #1f6feb33;
-  }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
-    font: 13px/1.5 system-ui, -apple-system, sans-serif; }
+    font: 16px/1.5 var(--font); }
   #app { display: grid; grid-template-columns: 260px 1fr 320px; height: 100vh; }
   aside { background: var(--panel); border-right: 1px solid var(--edge);
     overflow-y: auto; padding: 12px; }
   #inspector { border-right: none; border-left: 1px solid var(--edge); }
   #stage { position: relative; }
   #graph { position: absolute; inset: 0; }
-  h1 { font-size: 14px; margin: 0 0 4px; letter-spacing: .3px; }
-  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .6px;
-    color: var(--muted); margin: 18px 0 6px; }
-  label { display: block; margin: 6px 0 2px; color: var(--muted); font-size: 11px; }
+  h1 { font-size: 17px; margin: 0 0 4px; letter-spacing: .3px; }
+  h2 { font-size: 15px; color: var(--fg); margin: 18px 0 6px; }
+  label { display: block; margin: 6px 0 2px; color: var(--muted); font-size: 15px; }
   select, button, input[type=number] { width: 100%; background: var(--bg); color: var(--fg);
     border: 1px solid var(--edge); border-radius: 6px; padding: 6px; font: inherit; }
   button { cursor: pointer; margin-top: 6px; }
@@ -32,19 +28,18 @@
     color: var(--fg); text-transform: none; }
   .filters input { width: auto; }
   .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; flex: none; }
-  #stats { color: var(--muted); font-size: 11px; }
+  #stats { color: var(--muted); font-size: 15px; }
   #stats b { color: var(--fg); }
-  .sublabel { color: var(--muted); font-size: 10px; text-transform: uppercase;
-    letter-spacing: .5px; margin: 8px 0 3px; }
+  .sublabel { color: var(--muted); font-size: 15px;  margin: 8px 0 3px; }
   #legend, #edge-legend { display: flex; flex-direction: column; gap: 3px; }
-  .legend-row { display: flex; align-items: center; gap: 6px; font-size: 11px; }
+  .legend-row { display: flex; align-items: center; gap: 6px; font-size: 15px; }
   #inspector .kv { border-top: 1px solid var(--edge); padding: 6px 0; }
-  #inspector .k { color: var(--accent); font-size: 11px; word-break: break-all; }
-  #inspector .v { white-space: pre-wrap; word-break: break-word; font-size: 12px; }
+  #inspector .k { color: var(--accent); font-size: 15px; word-break: break-all; }
+  #inspector .v { white-space: pre-wrap; word-break: break-word; font-size: 15px; }
   #inspector .empty { color: var(--muted); margin-top: 20px; }
-  #overlay { position: absolute; top: 10px; left: 10px; background: #000a;
-    padding: 4px 10px; border-radius: 6px; font-size: 11px; color: var(--muted); }
-  .hint { color: var(--muted); font-size: 10px; margin-top: 2px; }
+  #overlay { position: absolute; top: 10px; left: 10px; background: var(--panel);
+    padding: 4px 10px; border-radius: 6px; font-size: 15px; color: var(--muted); }
+  .hint { color: var(--muted); font-size: 15px; margin-top: 2px; }
   /* Right-click menu */
   .ctx { position: fixed; z-index: 50; background: var(--panel); border: 1px solid var(--edge);
     border-radius: 8px; padding: 4px; min-width: 210px; box-shadow: 0 8px 24px #000a; }
@@ -57,10 +52,10 @@
   #copy-modal[hidden] { display: none; }
   .modal-box { background: var(--panel); border: 1px solid var(--edge); border-radius: 10px;
     padding: 14px; width: min(760px, 92vw); }
-  #modal-title { color: var(--muted); font-size: 11px; margin-bottom: 8px; }
+  #modal-title { color: var(--muted); font-size: 15px; margin-bottom: 8px; }
   #modal-text { width: 100%; height: 46vh; background: var(--bg); color: var(--fg);
     border: 1px solid var(--edge); border-radius: 6px; padding: 8px;
-    font-family: ui-monospace, monospace; font-size: 11px; }
+    font-family: ui-monospace, monospace; font-size: 15px; }
   #modal-close { margin-top: 10px; }
   #share-view { margin-bottom: 10px; }
 </style>
@@ -69,8 +64,9 @@
 <body>
 <header id="workspace-header">
   <div class="brand"><img class="brand-logo" src="/hades-logo.png" alt="HADES — Human Augmented Data Exploration System"><span class="header-divider">/</span><span class="brand-caption">Knowledge workspace</span></div>
-  <div class="header-actions"><a id="folders-link" href="/folders" hidden>Choose folders</a><label for="workspace-layout">Layout</label><select id="workspace-layout"><option value="auto">Auto</option><option value="wide">Wide</option><option value="compact">Compact</option></select></div>
+  <div class="header-actions"><button id="theme" type="button">Light</button><a id="folders-link" href="/folders" hidden>Choose folders</a><label for="workspace-layout">Layout</label><select id="workspace-layout"><option value="auto">Auto</option><option value="wide">Wide</option><option value="compact">Compact</option></select></div>
 </header>
+<script src="/theme.js"></script>
 <div id="app">
   <aside id="controls">
     <div class="eyebrow">Workspace</div>
