@@ -4,7 +4,7 @@
 //! only stand for a file that this run's walk recorded, and [`Gate`] decides at each
 //! step whether that file may leave.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::path::Path;
@@ -211,6 +211,18 @@ async fn read_chosen<B: MapBackend>(backend: &B) -> anyhow::Result<(Vec<Chosen>,
         anyhow::ensure!(page.next != cursor, "home_list gave the same page twice");
         cursor = page.next;
     }
+}
+
+/// The chosen files that the endpoint never takes, by their keys, and the largest
+/// file that it takes.
+pub(crate) async fn never_taken<B: MapBackend>(
+    backend: &B,
+) -> anyhow::Result<(HashSet<String>, u64)> {
+    let (chosen, max_file) = read_chosen(backend).await?;
+    let never = chosen
+        .into_iter()
+        .filter(|row| row.upload == State::NotTaken);
+    Ok((never.map(|row| row.key).collect(), max_file))
 }
 
 /// Sends the chosen files whose copy the endpoint does not hold, one at a time.

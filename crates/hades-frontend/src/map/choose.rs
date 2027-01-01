@@ -12,6 +12,7 @@ use super::report::plain;
 use super::run::{MapBackend, read_whole_map};
 use super::settings::{Place, Settings};
 use super::wire::key_at;
+use super::wire::{ROOT_KEY, RowKind};
 
 /// What the person asked for, on the folders and files that they named.
 #[derive(Debug, Default)]
@@ -68,6 +69,23 @@ pub(crate) async fn choose<B: MapBackend>(
             // A folder that is only the way holds nothing that could be read, and a
             // choice on the home folder would cover every mark.
             let unmarked = settings.place(&names.join("/")) != Place::On;
+            // Known by identity, so also under another name.
+            let mut at = ROOT_KEY;
+            let way = names.iter().map_while(|name| {
+                let row = stored
+                    .rows
+                    .iter()
+                    .find(|row| row.present && row.parent == at && row.name == *name)?;
+                at = &row.key;
+                let identity = row.dev.parse().ok().zip(row.ino.parse().ok());
+                Some((row.kind, name.as_str(), identity))
+            });
+            let folders = way.filter(|(kind, ..)| *kind == RowKind::Folder);
+            let held = settings.key_place(folders.map(|(_, name, known)| (name, known)));
+            anyhow::ensure!(
+                asked.remove || held != Place::Off,
+                "path {number} holds keys, so it cannot be chosen"
+            );
             // One that was chosen before it became private, or lost its mark, can
             // still be taken back.
             anyhow::ensure!(
@@ -346,5 +364,30 @@ mod tests {
         let asked = Choosing::default();
         let paths = [names("Papers/deep")];
         choose(&backend, &settings, &paths, &asked).await.unwrap();
+    }
+
+    /// Mapped before it turned out to hold keys.
+    #[tokio::test]
+    async fn a_folder_with_the_identity_of_a_key_folder_cannot_be_chosen() {
+        let (dir, backend) = mapped().await;
+        std::os::unix::fs::symlink("Papers/deep", dir.path().join(".ssh")).unwrap();
+        let settings = Settings {
+            mapped: Some(vec!["Papers".into()]),
+            ..Settings::default()
+        };
+        let marked = settings.check_folders(dir.path()).unwrap();
+        let settings = settings.with_marked(&marked);
+        for path in ["Papers/deep", "Papers/deep/a.pdf"] {
+            let paths = [names(path)];
+            let error = choose(&backend, &settings, &paths, &Choosing::default()).await;
+            let error = format!("{:#}", error.unwrap_err());
+            assert!(error.contains("path 1 holds keys"), "{error}");
+            assert!(!error.contains("deep"), "{error}");
+        }
+        assert!(backend.chooses.borrow().is_empty());
+        let paths = [names("Papers/a.pdf")];
+        choose(&backend, &settings, &paths, &Choosing::default())
+            .await
+            .unwrap();
     }
 }

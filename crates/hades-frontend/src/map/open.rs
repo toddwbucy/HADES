@@ -13,7 +13,7 @@ use anyhow::Context;
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use rustix::io::Errno;
 
-use super::settings::{Marked, Place, Settings, identity};
+use super::settings::{KeyWay, Marked, Place, Settings, identity};
 use super::walk::{Kind, Verdict, Walk, goes_only_on, join, stamp, verdict};
 
 /// Why a file was not opened.
@@ -107,12 +107,13 @@ pub(crate) fn open_entry(root: &OwnedFd, walk: &Walk, entry: usize) -> Result<Fi
 /// Whether these settings let the walk's entry leave the machine: the rules by
 /// which a walk would record it, but for the ignore files, which promise nothing.
 fn may_leave(walk: &Walk, entry: usize, settings: &Settings, marked: &Marked) -> bool {
-    let settings = &*settings.with_apart(&marked.apart);
+    let settings = &*settings.with_marked(marked);
     let mut above_dev = walk.entries[0].dev;
     let mut rel = String::new();
     let mut only_the_way = false;
     // What the marks say of the folder that holds the file.
     let mut inside = settings.place("");
+    let mut keys = KeyWay::default();
     for index in way_to(walk, entry) {
         let seen = &walk.entries[index];
         rel = join(&rel, &seen.name);
@@ -130,9 +131,17 @@ fn may_leave(walk: &Walk, entry: usize, settings: &Settings, marked: &Marked) ->
         {
             return false;
         }
+        let allowed;
+        (keys, allowed) = keys.enter(&marked.keys, &marked.claude, Some(known), &seen.name);
+        if allowed == Place::Off {
+            return false;
+        }
         above_dev = seen.dev;
         only_the_way = goes_only_on(only_the_way, &seen.name, &rel, settings);
-        inside = settings.place(&rel);
+        inside = match allowed {
+            Place::On => settings.place(&rel),
+            other => other,
+        };
     }
     !only_the_way && inside == Place::On
 }
@@ -203,7 +212,7 @@ impl<'a> Gate<'a> {
 mod tests {
     use std::fs;
     use std::io::Read;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{MetadataExt as _, symlink};
 
     use super::super::testing::{Locked, in_time, is_superuser, make_pipe, put};
     use super::super::walk::walk_for_tests;
@@ -551,5 +560,57 @@ mod tests {
         std::os::unix::fs::symlink("c", dir.path().join("a/b")).unwrap();
         let error = format!("{:#}", gate.open(entry(&walk, "a/y.md")).unwrap_err());
         assert!(error.contains("is a link"), "{error}");
+    }
+
+    /// A key folder can get its second name while the run goes on: by a link, and by
+    /// a bind mount, which only its identity tells.
+    #[test]
+    fn a_folder_that_became_a_key_folder_is_withheld() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["d/ssh/id", "d/claude/todos/x", "d/claude/plans/p"] {
+            put(dir.path(), path, "text");
+        }
+        let walk = walked(dir.path());
+        let of = |path: &str| {
+            let meta = fs::metadata(dir.path().join(path)).unwrap();
+            (meta.dev(), meta.ino())
+        };
+        let settings = Settings {
+            mapped: Some(vec!["d".into()]),
+            ..Settings::default()
+        };
+        let marked = Marked {
+            keys: vec![of("d/ssh")],
+            claude: vec![of("d/claude")],
+            ..Marked::default()
+        };
+        let may = |path: &str| may_leave(&walk, entry(&walk, path), &settings, &marked);
+        assert!(!may("d/ssh/id"));
+        assert!(!may("d/claude/todos/x"));
+        assert!(may("d/claude/plans/p"));
+
+        let now = || Ok(settings.clone());
+        let gate = Gate::new(dir.path(), &walk, &now).unwrap();
+        symlink("d/ssh", dir.path().join(".ssh")).unwrap();
+        let told = gate.open(entry(&walk, "d/ssh/id")).unwrap();
+        assert_eq!(told.err(), Some(NotOpened::Withheld));
+    }
+
+    #[test]
+    fn a_folder_that_the_identity_of_not_mapped_knows_stays_here() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a/b/x.md", "text");
+        let walk = walked(dir.path());
+        let meta = fs::metadata(dir.path().join("a/b")).unwrap();
+        let settings = Settings {
+            mapped: Some(vec!["a".into()]),
+            ..Settings::default()
+        };
+        let may = |marked: &Marked| may_leave(&walk, entry(&walk, "a/b/x.md"), &settings, marked);
+        assert!(may(&Marked::default()));
+        assert!(!may(&Marked {
+            not_mapped: vec![(meta.dev(), meta.ino())],
+            ..Marked::default()
+        }));
     }
 }

@@ -78,6 +78,12 @@ pub struct Settings {
     /// them here.
     #[serde(skip)]
     pub(crate) apart: Vec<String>,
+    /// Not of the file: [`Marked::keys`] and [`Marked::claude`], for
+    /// [`Settings::key_place`].
+    #[serde(skip)]
+    pub(crate) keys: Vec<Identity>,
+    #[serde(skip)]
+    pub(crate) claude: Vec<Identity>,
 }
 
 /// Reads the settings file, or gives the empty settings when none is named.
@@ -302,6 +308,67 @@ pub(crate) fn holds_keys(place: &str) -> bool {
     })
 }
 
+/// The identities of the [`KEY_FOLDERS`] of `root`, with the folder's name in the
+/// list: of each the folder at its place, and the one that its links lead to.
+///
+/// Only "not there" and "not a folder" say that there is none. A link that leads
+/// nowhere is not there.
+pub(crate) fn key_identities(root: &Path) -> anyhow::Result<Vec<(Identity, &'static str)>> {
+    let mut found = Vec::new();
+    for (folder, number) in KEY_FOLDERS.iter().zip(1..) {
+        let refused =
+            || format!("number {number} of the folders that hold keys cannot be looked at");
+        if let Some((identity, _)) = folder_if_there(root, folder).with_context(refused)? {
+            found.push((identity, *folder));
+        }
+        match std::fs::metadata(root.join(folder)) {
+            Ok(meta) if meta.is_dir() => found.push((identity(&meta), *folder)),
+            Ok(_) => {}
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(error) => return Err(error).with_context(refused),
+        }
+    }
+    Ok(found)
+}
+
+/// Where a way down stands as to the key folders, known by identity.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct KeyWay(
+    /// The names below a folder with the identity of `.claude`.
+    Option<Vec<String>>,
+);
+
+impl KeyWay {
+    /// Goes into the folder `name`, and says what of it may go: all, only its name
+    /// as on a way, or nothing.
+    pub(crate) fn enter(
+        &self,
+        keys: &[Identity],
+        claude: &[Identity],
+        identity: Option<Identity>,
+        name: &str,
+    ) -> (Self, Place) {
+        if identity.is_some_and(|identity| keys.contains(&identity)) {
+            return (Self::default(), Place::Off);
+        }
+        if identity.is_some_and(|identity| claude.contains(&identity)) {
+            return (Self(Some(Vec::new())), Place::Way);
+        }
+        let Some(mut below) = self.0.clone() else {
+            return (Self::default(), Place::On);
+        };
+        below.push(name.to_owned());
+        let names: Vec<&str> = below.iter().map(String::as_str).collect();
+        let place = match names[..] {
+            ["plans", ..] | ["projects", _, "memory", ..] => Place::On,
+            ["projects"] | ["projects", _] => Place::Way,
+            _ => Place::Off,
+        };
+        (Self(Some(below)), place)
+    }
+}
+
 /// What the lists `mapped` and `not_mapped` say of a folder. Without `mapped` every
 /// folder is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -476,16 +543,37 @@ impl Settings {
         found
     }
 
-    /// The settings with the places that [`Settings::disks_on_the_way`] found, which
-    /// [`Settings::place`] then asks about.
-    pub(crate) fn with_apart<'a>(&'a self, apart: &[String]) -> Cow<'a, Settings> {
-        if self.apart == apart {
+    /// The settings with what the check of the folders found, which
+    /// [`Settings::place`] and [`Settings::key_place`] then ask about.
+    pub(crate) fn with_marked<'a>(&'a self, marked: &Marked) -> Cow<'a, Settings> {
+        let same =
+            self.apart == marked.apart && self.keys == marked.keys && self.claude == marked.claude;
+        if same {
             return Cow::Borrowed(self);
         }
         Cow::Owned(Settings {
-            apart: apart.to_vec(),
+            apart: marked.apart.clone(),
+            keys: marked.keys.clone(),
+            claude: marked.claude.clone(),
             ..self.clone()
         })
+    }
+
+    /// What the identities of the key folders leave of a way down from the root, by
+    /// the names and identities of the folders on it.
+    pub(crate) fn key_place<'a>(
+        &self,
+        way: impl IntoIterator<Item = (&'a str, Option<Identity>)>,
+    ) -> Place {
+        let mut at = KeyWay::default();
+        let mut place = Place::On;
+        for (name, identity) in way {
+            (at, place) = at.enter(&self.keys, &self.claude, identity, name);
+            if place == Place::Off {
+                break;
+            }
+        }
+        place
     }
 
     /// [`Settings::check_folders`] without the marks of the map, which the reader of
@@ -519,17 +607,23 @@ impl Settings {
         };
         let root_dev = root.symlink_metadata();
         let root_dev = root_dev.context("the folder to map cannot be read")?.dev();
-        // By identity too, for a key folder that has another name somewhere.
-        let mut keys = Vec::new();
-        let folders = self.mapped.iter().flat_map(|_| KEY_FOLDERS);
-        for folder in folders {
-            let found = folder_if_there(root, folder);
-            keys.extend(found.context("a folder that holds keys cannot be looked at")?);
+        let (mut keys, mut claude) = (Vec::new(), Vec::new());
+        if self.mapped.is_some() {
+            for (identity, folder) in key_identities(root)? {
+                let list = if folder == ".claude" {
+                    &mut claude
+                } else {
+                    &mut keys
+                };
+                list.push(identity);
+            }
         }
         Ok(Marked {
             closed,
             private,
-            not_mapped: keys.iter().map(|(identity, _)| *identity).collect(),
+            not_mapped: Vec::new(),
+            keys,
+            claude,
             apart: self.disks_on_the_way(root_dev, &dev_of),
             born,
         })
@@ -550,6 +644,11 @@ pub(crate) struct Marked {
     pub(super) not_mapped: Vec<Identity>,
     /// See [`Settings::disks_on_the_way`].
     pub(super) apart: Vec<String>,
+    /// Of the key folders, with `mapped`: nothing of one goes, whatever else says
+    /// so. A key folder can have a second name, by a link or a bind mount.
+    pub(crate) keys: Vec<Identity>,
+    /// Of `.claude`, of which the plans and the memory of a project may go.
+    pub(crate) claude: Vec<Identity>,
     /// When these folders were made, where the file system says so. A disk gives the
     /// number of a deleted folder to a new one, and what the map holds of the old one
     /// must not be taken for what the new one hides (g13 step 3).
@@ -1448,10 +1547,10 @@ mod tests {
         });
         let marked = marks(&["a"], &[]).check_folders(dir.path()).unwrap();
         for identity in identities {
-            assert!(marked.not_mapped.contains(&identity));
+            assert!(marked.keys.contains(&identity));
         }
         let marked = Settings::default().check_folders(dir.path()).unwrap();
-        assert!(marked.not_mapped.is_empty());
+        assert!(marked.keys.is_empty() && marked.claude.is_empty());
     }
 
     /// A disk that a mark goes through takes no mark from above, so only the way goes.
@@ -1476,6 +1575,59 @@ mod tests {
         assert_eq!(
             found(&["a/disk/sub"], &["a/disk/sub"]),
             Vec::<String>::new()
+        );
+    }
+
+    /// Only "not there" and "not a folder" say that there is no key folder.
+    #[test]
+    fn a_key_folder_that_cannot_be_looked_at_stops_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().join(path);
+        std::fs::create_dir(at("a")).unwrap();
+        std::fs::write(at("file"), "x").unwrap();
+        std::os::unix::fs::symlink("nowhere", at(".ssh")).unwrap();
+        std::os::unix::fs::symlink("file", at(".gnupg")).unwrap();
+        std::os::unix::fs::symlink("file/below", at(".kube")).unwrap();
+        marks(&["a"], &[]).check_folders(dir.path()).unwrap();
+        std::os::unix::fs::symlink(".aws", at(".aws")).unwrap();
+        let error = marks(&["a"], &[]).check_folders(dir.path()).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("number 3 of the folders that hold keys"),
+            "{error}"
+        );
+        assert!(!error.contains("aws"), "{error}");
+    }
+
+    #[test]
+    fn a_key_folder_in_other_letters_is_off_too() {
+        let lists = marks(&[".Config", "a"], &[]);
+        for place in [".Config/HADES", "a/.SSH", "a/.Claude"] {
+            assert_eq!(lists.place(place), Place::Off, "{place}");
+        }
+    }
+
+    /// Nothing of a folder that may not be looked into can be sent, so it leaves no
+    /// doubt. One that holds a key folder does: its identity is not known.
+    #[test]
+    fn an_unreadable_folder_and_the_two_lists_that_hide() {
+        if is_superuser() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/shut/x")).unwrap();
+        {
+            let _locked = Locked::new(dir.path().join("a/shut"));
+            marks(&["a"], &["a/shut/x"])
+                .check_folders(dir.path())
+                .unwrap();
+        }
+        std::fs::create_dir(dir.path().join(".config")).unwrap();
+        let _locked = Locked::new(dir.path().join(".config"));
+        let error = marks(&["a"], &[]).check_folders(dir.path()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("number 8 of the folders"),
+            "{error:#}"
         );
     }
 }

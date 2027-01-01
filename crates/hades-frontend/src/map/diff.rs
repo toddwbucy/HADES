@@ -8,7 +8,7 @@ use std::fmt;
 
 use serde_json::Value;
 
-use super::settings::{Place, Settings};
+use super::settings::{KeyWay, Place, Settings, holds_keys};
 use super::walk::{Entry, Kind, Verdict, Walk, goes_only_on, join, on_the_way, verdict};
 use super::wire::{
     ROOT_KEY, RowKind, Stored, StoredRow, add_op, back_op, change_op, gone_op, move_op,
@@ -333,7 +333,7 @@ pub fn diff(
     new_key: &mut dyn FnMut() -> String,
 ) -> Result<Plan, WalkChanged> {
     // Where another disk starts on the way to a mark, as the walk had it.
-    let settings = &*settings.with_apart(&walk.marked.apart);
+    let settings = &*settings.with_marked(&walk.marked);
     let entries = &walk.entries;
     let mut identities: HashMap<Identity<'_>, usize> = HashMap::with_capacity(entries.len());
     let mut folders = HashSet::new();
@@ -545,8 +545,37 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
             by_settings |= hidden;
             unmarked |= !hidden;
         }
+        // The folders that the walk met on the way down, and then those of the rows.
+        let mut walked_way = Vec::new();
+        let mut at_entry = Some(start);
+        while let Some((index, parent)) = at_entry.and_then(|at| {
+            let entry = &walk.entries[at];
+            Some((at, entry.parent?))
+        }) {
+            walked_way.push(index);
+            at_entry = Some(parent);
+        }
+        let mut keys = KeyWay::default();
+        let mut allowed = Place::On;
+        let mut enter = |name: &str, identity| {
+            if allowed != Place::Off {
+                let marked = &walk.marked;
+                (keys, allowed) = keys.enter(&marked.keys, &marked.claude, identity, name);
+            }
+            allowed
+        };
+        let mut held = Place::On;
+        for &index in walked_way.iter().rev() {
+            let entry = &walk.entries[index];
+            held = enter(&entry.name, Some((entry.dev, entry.ino)));
+        }
         for &step in way.iter().rev() {
             let row = &rows.rows[step];
+            let inside = held;
+            if row.kind == RowKind::Folder {
+                let known = stored_identity(row).map(|(dev, ino, _)| (dev, ino));
+                held = enter(&row.name, known);
+            }
             // A file goes only from a folder that has its mark: one that has become
             // the way to a mark keeps its name and none of its files.
             let only_way_file = row.kind == RowKind::File && settings.place(&place) != Place::On;
@@ -557,7 +586,17 @@ fn judge(walk: &Walk, settings: &Settings, rows: &Rows<'_>, matches: &[Match]) -
             };
             let off = settings.place(&place) == Place::Off;
             let not_mapped = is_in(&walk.marked.not_mapped) && settings.place(&place) != Place::Way;
-            let private = is_in(&walk.marked.private) || settings.private.contains(&place);
+            // A folder that holds keys, by its name or its identity, goes as a
+            // private one, and so does a file that only its way holds.
+            let holds = settings.mapped.is_some()
+                && holds_keys(&place)
+                && settings.place(&place) != Place::Way;
+            let keyed = match row.kind {
+                RowKind::Folder => held == Place::Off,
+                RowKind::File => inside != Place::On,
+            };
+            let private =
+                is_in(&walk.marked.private) || settings.private.contains(&place) || holds || keyed;
             let lost = only_way_file || not_mapped || off;
             let closed = step != at && is_in(&walk.marked.closed);
             // Not on another file system, as far as anyone knows.
@@ -625,7 +664,8 @@ fn was_in_hidden(
         if let Some((dev, ino, btime)) = stored_identity(row) {
             let marked = &walk.marked;
             let is_in = |list| marked.holds(list, (dev, ino), btime);
-            if is_in(&marked.private) || is_in(&marked.closed) {
+            if is_in(&marked.private) || is_in(&marked.closed) || marked.keys.contains(&(dev, ino))
+            {
                 return Some(true);
             }
             // The walk met this very folder, so it is in nothing that is hidden.

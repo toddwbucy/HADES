@@ -36,6 +36,40 @@ impl Model {
         }
     }
 
+    /// One page of `home_list`, from the cursor that the arguments name.
+    pub fn page(&self, arguments: &Value, page_rows: usize) -> Value {
+        let from = arguments["cursor"].as_str().map_or(0, |cursor| {
+            cursor.strip_prefix("row:").unwrap().parse().unwrap()
+        });
+        let stored = self.stored();
+        let rows: Vec<Value> = stored
+            .rows
+            .iter()
+            .skip(from)
+            .take(page_rows)
+            .map(|row| {
+                json!({
+                    "_key": row.key, "kind": match row.kind {
+                        RowKind::Folder => "folder",
+                        RowKind::File => "file",
+                    },
+                    "parent": row.parent, "name": row.name, "present": row.present,
+                    "dev": row.dev, "ino": row.ino, "btime": row.btime,
+                    "closed": row.closed, "repo": row.repo, "size": row.size,
+                    "mtime": row.mtime, "link": row.link, "state": row.state,
+                    "content_hash": row.content_hash,
+                    "first_seen": "2026-12-24T10:11:12.000000000Z",
+                })
+            })
+            .collect();
+        let after = from + rows.len();
+        let next = (after < stored.rows.len()).then(|| format!("row:{after}"));
+        json!({
+            "revision": stored.revision, "rows": rows, "next": next,
+            "limits": {"batch_ops": BATCH_OPS, "list_limit": 2000},
+        })
+    }
+
     pub fn present(&self) -> usize {
         self.rows.values().filter(|held| held.row.present).count()
     }

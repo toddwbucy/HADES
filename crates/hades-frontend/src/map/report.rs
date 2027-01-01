@@ -79,6 +79,13 @@ pub fn before_sending(source: &Source, settings: &Settings, walk: &Walk) -> Vec<
         }
     }
 
+    lines.extend(notices(walk));
+    lines
+}
+
+/// What the person must know about their rule files.
+pub fn notices(walk: &Walk) -> Vec<String> {
+    let mut lines = Vec::new();
     if !walk.notices.is_empty() {
         lines.push("Rule files that do not do what they may be meant to do:".into());
         lines.extend(walk.notices.iter().map(notice));

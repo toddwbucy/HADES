@@ -485,7 +485,7 @@ async fn passes<B: MapBackend>(
 ///
 /// One that cannot be opened, or that is not what the walk recorded any more, gets no
 /// hash. It is a new file then.
-fn hash_all(
+pub(crate) fn hash_all(
     walk: &Walk,
     candidates: &[usize],
     hashes: &mut HashMap<usize, String>,
@@ -609,7 +609,7 @@ pub fn new_key() -> String {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::path::Path;
@@ -778,39 +778,10 @@ pub(super) mod tests {
                 });
             }
             let mut model = self.model.borrow_mut();
-            let from = arguments["cursor"].as_str().map_or(0, |cursor| {
-                cursor.strip_prefix("row:").unwrap().parse().unwrap()
-            });
-            if self.restless && from > 0 {
+            if self.restless && arguments["cursor"].is_string() {
                 model.revision += 1;
             }
-            let stored = model.stored();
-            let rows: Vec<Value> = stored
-                .rows
-                .iter()
-                .skip(from)
-                .take(self.page_rows)
-                .map(|row| {
-                    json!({
-                        "_key": row.key, "kind": match row.kind {
-                            super::super::wire::RowKind::Folder => "folder",
-                            super::super::wire::RowKind::File => "file",
-                        },
-                        "parent": row.parent, "name": row.name, "present": row.present,
-                        "dev": row.dev, "ino": row.ino, "btime": row.btime,
-                        "closed": row.closed, "repo": row.repo, "size": row.size,
-                        "mtime": row.mtime, "link": row.link, "state": row.state,
-                        "content_hash": row.content_hash,
-                        "first_seen": "2026-12-24T10:11:12.000000000Z",
-                    })
-                })
-                .collect();
-            let after = from + rows.len();
-            let next = (after < stored.rows.len()).then(|| format!("row:{after}"));
-            Ok(json!({
-                "revision": stored.revision, "rows": rows, "next": next,
-                "limits": {"batch_ops": BATCH_OPS, "list_limit": 2000},
-            }))
+            Ok(model.page(&arguments, self.page_rows))
         }
 
         async fn apply(&self, arguments: Value) -> Result<Value, ToolError> {
@@ -2075,5 +2046,61 @@ pub(super) mod tests {
             ..REAL
         };
         run(&backend, &seen, &settings, asked).await.unwrap();
+    }
+
+    /// What was mapped before a folder turned out to hold keys goes with what was
+    /// read of it, and stops no run.
+    #[tokio::test]
+    async fn rows_of_a_folder_that_holds_keys_go_as_private_ones_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for number in 0..9 {
+            put(root, &format!("d/ssh/f{number}"), "text");
+        }
+        put(root, "d/a", "text");
+        let backend = InMemory::new();
+        let settings = marked(&["d"], &[]);
+        map_with(&backend, root, &settings).await;
+        backend.model.borrow_mut().set_read("d/ssh/f0");
+        std::os::unix::fs::symlink("d/ssh", root.join(".ssh")).unwrap();
+        backend.applies.borrow_mut().clear();
+        let summary = map_with(&backend, root, &settings).await;
+        assert_eq!(summary.stored, 2);
+        let ops: Vec<Value> = backend
+            .applies
+            .borrow()
+            .iter()
+            .flat_map(|batch| batch["ops"].as_array().unwrap().clone())
+            .collect();
+        assert!(ops.iter().all(|op| op["reason"] == "private"), "{ops:?}");
+    }
+
+    /// Of `.claude` under a second name only the plans and the memory stay.
+    #[tokio::test]
+    async fn rows_of_claude_under_a_second_name_go_but_for_plans_and_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for file in [
+            "todos/t",
+            "plans/p",
+            "projects/n/memory/m",
+            "projects/n/t",
+            "s",
+        ] {
+            put(root, &format!("d/claude/{file}"), "text");
+        }
+        let backend = InMemory::new();
+        let settings = marked(&["d"], &[]);
+        map_with(&backend, root, &settings).await;
+        std::os::unix::fs::symlink("d/claude", root.join(".claude")).unwrap();
+        map_with(&backend, root, &settings).await;
+        let stored = backend.model.borrow().stored();
+        let present = stored.rows.iter().filter(|row| row.present);
+        let mut names: Vec<&str> = present.map(|row| row.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["claude", "d", "m", "memory", "n", "p", "plans", "projects"]
+        );
     }
 }

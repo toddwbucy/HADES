@@ -22,7 +22,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use ignore::gitignore::Gitignore;
 
 use super::rules::{Dialect, Global, Level, global_rules, ignored, in_repo, parse_rules};
-use super::settings::{GIT_FOLDER, Identity, Marked, Place, Settings, identity, may_be_there};
+use super::settings::{
+    GIT_FOLDER, Identity, KeyWay, Marked, Place, Settings, identity, may_be_there,
+};
 use super::{SKIP_DIRS, read_capped};
 
 /// The longest name the map takes, in bytes.
@@ -195,11 +197,36 @@ impl Told {
 /// - an error of the system on a folder, such as a dead mount. A map without
 ///   that folder would report as gone what is still there.
 pub fn walk(root: &Path, settings: &Settings) -> anyhow::Result<Walk> {
-    // The only reads outside the root: the user's git config and global ignore
-    // file, found through these variables. No test runs these lines, because
-    // no test may read the real HOME. The reviewer reads them instead.
-    let [home, xdg, config] = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"].map(env::var_os);
-    let global = global_rules(home.as_deref(), xdg.as_deref(), config.as_deref())?;
+    walk_under(root, settings, Git::Machine)
+}
+
+/// Whose global ignore file a walk follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Git {
+    /// The one of the user who runs the program.
+    Machine,
+    /// None, so that a test reads no file of the machine it runs on.
+    #[cfg(test)]
+    Nothing,
+}
+
+impl Git {
+    fn global(self) -> anyhow::Result<Global> {
+        #[cfg(test)]
+        if self == Self::Nothing {
+            return Ok(Global::none());
+        }
+        // The only reads outside the root: the user's git config and global ignore
+        // file, found through these variables. No test runs these lines, because
+        // no test may read the real HOME. The reviewer reads them instead.
+        let [home, xdg, config] = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"].map(env::var_os);
+        global_rules(home.as_deref(), xdg.as_deref(), config.as_deref())
+    }
+}
+
+/// [`walk()`] with the git configuration that the caller names.
+pub(crate) fn walk_under(root: &Path, settings: &Settings, git: Git) -> anyhow::Result<Walk> {
+    let global = git.global()?;
     let mark = &mut |root: &Path| settings.check_folders(root);
     walk_with(root, settings, global, &mut open_ignore_file, mark)
 }
@@ -254,7 +281,7 @@ fn walk_through(
         .context("the folder to map cannot be read")?;
     anyhow::ensure!(meta.is_dir(), "the folder to map is not a folder");
     let marked = mark(&root)?;
-    let settings = &*settings.with_apart(&marked.apart);
+    let settings = &*settings.with_marked(&marked);
 
     let mut told = Told::default();
     for config in &global.includes {
@@ -267,15 +294,7 @@ fn walk_through(
         told.add_lines(&place, &global.left_out);
     }
 
-    // As it was named and as it is, because a rule can hold either. The root
-    // of the file system would be the start of every anchored rule.
-    let roots = [named, &root]
-        .into_iter()
-        .filter_map(|path| path.to_str())
-        .map(|path| path.trim_end_matches('/'))
-        .filter(|path| path.starts_with('/'))
-        .map(str::to_owned)
-        .collect();
+    let roots = rule_roots(named, &root);
     let mut walker = Walker {
         root,
         roots,
@@ -295,6 +314,8 @@ fn walk_through(
             rel: String::new(),
             rules: None,
             way: false,
+            keys: KeyWay::default(),
+            only_names: false,
         }),
     }];
     while let Some(Pending { mut entry, enter }) = stack.pop() {
@@ -383,6 +404,119 @@ fn walk_through(
     })
 }
 
+/// The paths of a root for [`parse_rules`]: as it was named and as it is, because a
+/// rule can hold either. The root of the file system would be the start of every
+/// anchored rule.
+fn rule_roots(named: &Path, root: &Path) -> Vec<String> {
+    [named, root]
+        .into_iter()
+        .filter_map(|path| path.to_str())
+        .map(|path| path.trim_end_matches('/'))
+        .filter(|path| path.starts_with('/'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What one folder holds, for a screen that shows it. Nothing in it goes anywhere.
+#[derive(Debug, Default)]
+pub(crate) struct Looked {
+    /// The folders in it, in the order of their names' bytes.
+    pub folders: Vec<Child>,
+    /// The loose files that a walk would record: not hidden and not ignored.
+    pub files: u64,
+    /// Folders whose names the map cannot take.
+    pub left_out: u64,
+    /// The device of the folder itself.
+    pub dev: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct Child {
+    pub name: String,
+    pub dev: u64,
+    pub ino: u64,
+    /// An ignore rule matches it.
+    pub ignored: bool,
+}
+
+/// Lists the folder `rel` below `root` with the rules that a walk would have there.
+/// It asks nothing of the lists of marks, because a person looks here to set them.
+pub(crate) fn look_into(
+    root: &Path,
+    settings: &Settings,
+    git: Git,
+    rel: &str,
+) -> anyhow::Result<Looked> {
+    let global = git.global()?;
+    let named = root;
+    let root = root
+        .canonicalize()
+        .context("the home folder cannot be read")?;
+    let mut walker = Walker {
+        roots: rule_roots(named, &root),
+        marked: settings.check_private_and_closed(&root)?,
+        root,
+        settings,
+        global: global.matcher,
+        open: &mut open_ignore_file,
+        look: &mut |path: &Path| path.symlink_metadata(),
+    };
+    let mut folder = Folder {
+        rel: String::new(),
+        rules: None,
+        way: false,
+        keys: KeyWay::default(),
+        only_names: false,
+    };
+    let mut parts = rel.split('/').filter(|part| !part.is_empty());
+    let unread = "the folder cannot be read";
+    let (path, rules) = loop {
+        let path = walker.root.join(&folder.rel);
+        let listed = walker.rules_of(&path, &folder, &mut LeftOut::new());
+        let (rules, _) = listed.map_err(|_| anyhow::anyhow!(unread))?;
+        let Some(name) = parts.next() else {
+            break (path, rules);
+        };
+        folder = Folder {
+            rel: join(&folder.rel, name),
+            rules,
+            way: false,
+            keys: KeyWay::default(),
+            only_names: false,
+        };
+    };
+    let mut looked = Looked {
+        dev: path.symlink_metadata().context(unread)?.dev(),
+        ..Looked::default()
+    };
+    for item in std::fs::read_dir(&path).context(unread)? {
+        let name = item.context(unread)?.file_name();
+        // One that went away meanwhile, or may not be looked at.
+        let Ok(meta) = path.join(&name).symlink_metadata() else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        let Some(name) = name.to_str().filter(|name| name.len() <= MAX_NAME) else {
+            looked.left_out += u64::from(is_dir);
+            continue;
+        };
+        let rel = join(&folder.rel, name);
+        let ignored = ignored(&walker.global, rules.as_deref(), &rel, is_dir);
+        if is_dir {
+            looked.folders.push(Child {
+                name: name.to_owned(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ignored,
+            });
+        } else if !ignored && !name.starts_with('.') && (meta.is_file() || meta.is_symlink()) {
+            looked.files += 1;
+        }
+    }
+    looked.folders.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(looked)
+}
+
 /// How a notice names a file of git's that can lie anywhere: by its path, but
 /// without one when it is inside a private folder, or a folder of the home folder
 /// `root` that has no mark.
@@ -403,7 +537,8 @@ fn outside_place(
     let private = |path: &Path| {
         path.ancestors()
             .filter_map(|above| above.metadata().ok())
-            .any(|meta| marked.private.contains(&identity(&meta)))
+            .map(|meta| identity(&meta))
+            .any(|found| marked.private.contains(&found) || marked.keys.contains(&found))
     };
     // The path as it is written, and where its links lead.
     if private(path) || path.canonicalize().is_ok_and(|path| private(&path)) {
@@ -433,6 +568,9 @@ struct Folder {
     rules: Option<Rc<Level>>,
     /// Whether it is open only as the way down to an opened hidden folder.
     way: bool,
+    /// Where it stands as to the key folders, and whether only names go here.
+    keys: KeyWay,
+    only_names: bool,
 }
 
 /// What one open folder holds.
@@ -520,7 +658,7 @@ impl Walker<'_> {
         recheck(&path, entry.dev, entry.ino)?;
         // Whether the files in it go. In a folder that is only the way to a marked
         // one, and in the home folder, they do not once `mapped` is written.
-        let marked_here = self.settings.place(&folder.rel) == Place::On;
+        let marked_here = self.settings.place(&folder.rel) == Place::On && !folder.only_names;
         let mut left_out = LeftOut::new();
         let (rules, repo) = self.rules_of(&path, folder, &mut left_out)?;
 
@@ -588,6 +726,19 @@ impl Walker<'_> {
             if !is_dir && !marked_here {
                 continue;
             }
+            // Nothing of a folder that holds keys goes, under whatever name.
+            let (keys, allowed) = match (is_dir, name.to_str()) {
+                (true, Some(name)) => folder.keys.enter(
+                    &self.marked.keys,
+                    &self.marked.claude,
+                    Some(identity(&meta)),
+                    name,
+                ),
+                _ => (KeyWay::default(), Place::On),
+            };
+            if allowed == Place::Off {
+                continue;
+            }
             // The same for one that is not mapped, but for the way to a mark below it.
             if is_dir
                 && is_marked(&self.marked.not_mapped, &meta)
@@ -651,7 +802,15 @@ impl Walker<'_> {
                 Verdict::Open => {
                     let way = goes_only_on(folder.way, name, &rel, self.settings);
                     let rules = rules.clone();
-                    (OPEN_FOLDER, Some(Folder { rel, rules, way }))
+                    let only_names = allowed == Place::Way;
+                    let folder = Folder {
+                        rel,
+                        rules,
+                        way,
+                        keys,
+                        only_names,
+                    };
+                    (OPEN_FOLDER, Some(folder))
                 }
             };
             children.push(Pending {
@@ -2882,5 +3041,86 @@ mod tests {
         assert!(!found.iter().any(|path| path.starts_with(".config/hades/")));
         assert!(!found.contains(&".config/hades".to_owned()), "{found:?}");
         assert!(found.contains(&".config/fish/a".to_owned()), "{found:?}");
+    }
+
+    /// A key folder that is a link is hidden where it really is.
+    #[test]
+    fn a_key_folder_behind_a_link_does_not_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().join(path);
+        for file in ["d/ssh/id", "d/config/hades/map.yaml", "d/config/fish/a"] {
+            put(dir.path(), file, "x");
+        }
+        std::os::unix::fs::symlink("d/ssh", at(".ssh")).unwrap();
+        std::os::unix::fs::symlink("d/config", at(".config")).unwrap();
+        let walk = try_map(dir.path(), &marks(&["d"], &[])).unwrap();
+        assert_eq!(
+            paths(&walk),
+            ["d", "d/config", "d/config/fish", "d/config/fish/a"]
+        );
+        // The way to a mark does not open it either.
+        let walk = try_map(dir.path(), &marks(&["d/ssh/sub", "d/config"], &[])).unwrap();
+        assert!(!paths(&walk).iter().any(|path| path.starts_with("d/ssh")));
+    }
+
+    #[test]
+    fn behind_a_link_claude_gives_only_its_plans_and_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [
+            "d/claude/settings",
+            "d/claude/todos/x",
+            "d/claude/plans/p.md",
+            "d/claude/projects/n/memory/m.md",
+            "d/claude/projects/n/t",
+        ] {
+            put(dir.path(), file, "x");
+        }
+        std::os::unix::fs::symlink("d/claude", dir.path().join(".claude")).unwrap();
+        let walk = try_map(dir.path(), &marks(&["d"], &[])).unwrap();
+        assert_eq!(
+            paths(&walk),
+            [
+                "d",
+                "d/claude",
+                "d/claude/plans",
+                "d/claude/plans/p.md",
+                "d/claude/projects",
+                "d/claude/projects/n",
+                "d/claude/projects/n/memory",
+                "d/claude/projects/n/memory/m.md"
+            ]
+        );
+    }
+
+    /// A second name of a key folder, as a bind mount gives it: only the identity
+    /// tells it, and it counts also where the folder is the way to a mark.
+    #[test]
+    fn a_key_folder_under_a_second_name_does_not_go() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [
+            "d/keys/sub/x",
+            "d/claude/todos/t",
+            "d/claude/plans/p",
+            "d/a",
+        ] {
+            put(dir.path(), file, "x");
+        }
+        let of = |path: &str| {
+            let meta = fs::metadata(dir.path().join(path)).unwrap();
+            identity(&meta)
+        };
+        let marked = Marked {
+            keys: vec![of("d/keys")],
+            claude: vec![of("d/claude")],
+            ..Marked::default()
+        };
+        let mark = &mut |_: &Path| Ok(marked.clone());
+        let settings = marks(&["d", "d/keys/sub"], &[]);
+        let open = &mut open_ignore_file;
+        let walk = walk_with(dir.path(), &settings, Global::none(), open, mark).unwrap();
+        assert_eq!(
+            paths(&walk),
+            ["d", "d/a", "d/claude", "d/claude/plans", "d/claude/plans/p"]
+        );
     }
 }

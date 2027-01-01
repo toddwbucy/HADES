@@ -8,18 +8,18 @@
 //! read and is missing, to compare their hashes here (g13 step 3). Only `upload.rs` sends what is in a file, and only through the gate of `open.rs`.
 
 mod choose;
-mod diff;
-mod forget;
-mod ingest;
+pub(crate) mod diff;
+pub(crate) mod forget;
+pub(crate) mod ingest;
 #[cfg(test)]
-mod model;
+pub(crate) mod model;
 mod open;
 pub(crate) mod report;
 mod rules;
-mod run;
+pub(crate) mod run;
 pub(crate) mod settings;
-mod upload;
-mod walk;
+pub(crate) mod upload;
+pub(crate) mod walk;
 pub(crate) mod wire;
 
 use std::cell::Cell;
@@ -208,7 +208,7 @@ async fn chosen(
         .canonicalize()
         .context("the mapped folder cannot be read")?;
     let marked = settings.check_folders(&real)?;
-    let settings = &*settings.with_apart(&marked.apart);
+    let settings = &*settings.with_marked(&marked);
     let cwd = std::env::current_dir().context("the current folder cannot be read")?;
     let paths = asked.paths.iter().zip(1..).map(|(path, number)| {
         // The current folder is known by its real path, and a path can be typed
