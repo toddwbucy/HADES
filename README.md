@@ -28,9 +28,9 @@ for the workflows you use.
 
 | Workflow | Current capability |
 | --- | --- |
-| Explore a knowledge graph | Choose databases and graphs, browse outlines and glossary terms, inspect nodes and edges, search indexed content, and copy exact references for an agent. |
-| Read a source with an agent | Upload a supported document, bound the reading, highlight passages, share focus, review proposals, accept notes and connections, and arrange an outline. |
-| Compare and correct extraction | View the converted text beside the original PDF, correct transcription errors, inspect revision history, and reveal the wording used by an earlier note. |
+| Explore a knowledge graph | Open your own database, choose a graph, browse outlines and glossary terms, inspect nodes and edges, search indexed content, and copy exact references for an agent. |
+| Read a source with an agent | The reading desk has no page until g10. Saved readings, the `hades reading` commands and the MCP tools `reading_context` and `reading_propose` still work. |
+| Compare and correct extraction | Part of the reading desk, which has no page until g10. |
 | Import a graphable document | Mechanically map declared headings, glossary terms, keywords, illustrations, and references from Markdown, preserving source versions and repeat-import identities. |
 | Create and extend graphs through MCP | Provision an authorized database, create an authored graph, and add nodes or edges through scoped tools. Guided-reading endpoints deliberately restrict agents to proposals. |
 | Index documents and code | Extract, chunk, embed, and retrieve source content. Code analysis records symbols and relationships with analyzer provenance. |
@@ -67,7 +67,9 @@ installations, before increasing document limits.
 
 ## Build and configure
 
-From a checkout, install the two Rust binaries into Cargo's binary directory:
+From a checkout, install the command line tool and the viewer into
+Cargo's binary directory. The extractor is installed separately
+([installation](docs/installation.md#extraction-service-hades-extractor)).
 
 ```bash
 cargo install --locked --path crates/hades-cli
@@ -303,15 +305,18 @@ workspace: ownership rebinding is not yet supported.
 
 ## Connect an agent through MCP
 
-`hades daemon --mcp-bind` provides streamable HTTP at `/mcp`, authenticated with a
-bearer-token file. The endpoint offers database orientation, semantic search,
-object lookup, traversal, ingestion job status, and task operations. Optional
-provisioning adds `create_database`, schema initialization, ingestion, and
-`kg_create`, `kg_add_node`, and `kg_add_edge`.
+`hades daemon --mcp-bind` serves `/mcp` over HTTPS. Each client has its own token
+from a clients file, and can have its own certificate. The tools search and read,
+walk graphs and manage tasks. A client with its own database account also writes
+workspaces there. With provisioning on, a `provision` client can also build a graph.
+On the shared login it can create a database and ingest a folder. With its own
+database account it can instead map its home folder, upload and read chosen files,
+and store its Claude conversations.
 
 Provisioning is opt-in and constrained by database prefixes, allowed source roots,
 and ArangoDB permissions. Host-side paths passed to ingestion refer to the HADES
-server's filesystem. A general provisioning endpoint can write directly; a
+server's filesystem. A client with its own database account is held to that
+database instead. A general provisioning endpoint can write directly; a
 `--mcp-guided-reading` endpoint denies those direct writes and allows proposals
 for human acceptance instead.
 
@@ -339,7 +344,7 @@ restart the relevant services, and verify their advertised operations.
 | `crates/hades-extractor` | Document extraction service: docling.rs behind the extraction gRPC contract. |
 | `services/` | Python embedding, training, and adapters. |
 | `config/`, `seeds/` | Configuration templates and runtime schema seeds. |
-| `docs/`, `Bastion/` | User/developer documentation, architecture, research methodology, and audit evidence. |
+| `docs/` | User and developer documentation, designs, and audit evidence. |
 | `scripts/`, `deploy/`, `services/systemd/` | Validation, packaging, and deployment templates. |
 
 ArangoDB stores persistent graph data and reading records. Extraction and
@@ -371,9 +376,10 @@ python3 scripts/test_isolated_database.py --arangod /path/to/arangod
 
 See [Test environments](docs/specs/workstation-specific-tests.md) for Python CPU
 contracts, analyzers, resource limits, and optional hardware checks. The
-[guided-reading validation](docs/guided-reading.md#focused-validation) runs real PDF/DOCX
-extraction, browser actions, MCP proposals, human acceptance, recovery, and export
-against private services. Automated write tests must not use research corpora.
+[guided-reading validation](docs/guided-reading.md#focused-validation) checks
+proposals, human acceptance, recovery and export against a private database. A
+fixture or a stand-in takes the place of the extractor, and no browser runs.
+Automated write tests must not use research corpora.
 
 Issues and pull requests are welcome. Explain the behavior changed and the
 validation performed, and add a categorized entry under `[Unreleased]` in
@@ -387,9 +393,7 @@ and owns the resulting codebase, with implementation assistance from AI coding
 agents. The current workspace makes that division explicit: the agent can offer
 analysis, while the human determines what enters accepted knowledge.
 
-For the underlying method, see [Graph methodology](Bastion/graph-methodology.md),
-[The Bastion](Bastion/foundation/the-bastion.md), and
-[Bastion of Context](Bastion/foundation/bastion-of-context.md).
+The method drafts are not part of this repository.
 
 ## License
 

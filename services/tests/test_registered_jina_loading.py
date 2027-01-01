@@ -305,14 +305,14 @@ def test_registered_constructor_refuses_online_runtime_and_wrong_model(backend, 
 
 
 def test_unregistered_loader_keeps_existing_configuration_and_no_verified_claim(backend):
-    """The inert opt-in boundary leaves today's HTTP-created backend behavior intact."""
+    """No registration: no verified claim, and no safetensors rule either."""
     embedder = backend[0].JinaV4Embedder(device="cpu", model_name="legacy/fixture")
     try:
         assert embedder.embed_texts(["synthetic"]).shape == (1, 2048)
         assert embedder.loaded_artifact is None
         for _, path, options in backend[1].loads:
             assert path == "legacy/fixture"
-            assert "local_files_only" not in options
+            assert options["local_files_only"] is True and "use_safetensors" not in options
     finally:
         embedder.unload()
 
@@ -475,3 +475,30 @@ def test_last_hidden_state_override_resolves_super_from_jinas_class(backend):
     backend[0].keep_only_last_hidden_state(model)
     got = model.get_last_hidden_states("retrieval", ids, mask)
     assert got.shape == (1, 2, 4) and calls[-1]["output_hidden_states"] is False
+
+
+@pytest.mark.parametrize("name", [MODEL_ID, "/models/jinaai--jina-embeddings-v4"])
+def test_unregistered_load_reads_this_machine_only(backend, name):
+    """Remote code is loaded from local files, with no registration as well (#331)."""
+    embedder = backend[0].JinaV4Embedder(model_name=name, device="cpu")
+    embedder.embed_texts(["synthetic"])
+    assert [kind for kind, _, _ in backend[1].loads] == ["tokenizer", "model"]
+    for _, path, options in backend[1].loads:
+        assert path == name
+        assert options["local_files_only"] is True
+
+
+@pytest.mark.parametrize("point", ["tokenizer", "model"])
+def test_missing_model_files_say_how_to_fetch_them(backend, point):
+    """The operator reads what to do, not only that a file was not found."""
+    def fail(kind, root):
+        if kind == point:
+            raise OSError("synthetic: not found in the cached files")
+    backend[1].load_hook = fail
+    embedder = backend[0].JinaV4Embedder(model_name=MODEL_ID, device="cpu")
+    with pytest.raises(RuntimeError) as failed:
+        embedder.embed_texts(["synthetic"])
+    message = str(failed.value)
+    assert "snapshot_download" in message and "docs/installation.md" in message
+    assert "HF_HUB_OFFLINE=0" in message and "synthetic: not found" in message
+    assert not embedder.is_loaded

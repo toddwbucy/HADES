@@ -17,7 +17,9 @@ dependencies = [
     "pydantic>=2.0",
 
     # ML - Embedding (Jina V4)
-    "torch>=2.0,<3.0",
+    # 2.6 is the floor: before it, `torch.load(weights_only=True)`, which the
+    # trainer relies on for checkpoints, was not safe (#331).
+    "torch>=2.6,<3.0",
     "transformers>=4.35,<5.0",
     "peft>=0.7",          # Required by Jina V4's custom modeling code (LoRA adapters)
     "accelerate>=0.20",   # transformers/peft helper; ensures device placement works on some configs
@@ -30,6 +32,7 @@ dependencies = [
 
     # Shared
     "numpy>=1.24",
+    "safetensors>=0.4",   # the trainer reads graph files with it
 ]
 
 [project.optional-dependencies]

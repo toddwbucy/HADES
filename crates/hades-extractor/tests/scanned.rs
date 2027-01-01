@@ -236,6 +236,27 @@ fn repeated_form_draws_share_the_page_budget() {
     assert_eq!((v.scanned_pages, v.unreadable_pages), (0, 1));
 }
 
+/// Saved graphics states are bounded, so a page of nothing but `q` cannot grow
+/// the detector's stack without end.
+#[test]
+fn deeply_nested_graphics_state_is_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = |n: usize| PageSpec::letter().with_raw_content("q\n".repeat(n).as_bytes());
+    let path = write_pdf(dir.path(), "ok.pdf", &[nested(1024)]);
+    assert_eq!(detect(&path).unwrap().unreadable_pages, 0);
+    let path = write_pdf(dir.path(), "deep.pdf", &[nested(1025)]);
+    assert_eq!(detect(&path).unwrap().unreadable_pages, 1);
+}
+
+/// One page's decompressed content is capped at 16 MiB.
+#[test]
+fn page_content_over_16_mib_is_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = PageSpec::letter().with_inflated_content(17 * 1024 * 1024);
+    let path = write_pdf(dir.path(), "heavy.pdf", &[page]);
+    assert_eq!(detect(&path).unwrap().unreadable_pages, 1);
+}
+
 /// `Document::load` inflates object streams eagerly, before any page cap
 /// applies. The load is capped too, and a stream over the cap fails detection
 /// (scanned "unknown") rather than inflating without bound.

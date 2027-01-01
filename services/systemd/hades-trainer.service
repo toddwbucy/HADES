@@ -17,15 +17,18 @@ Group=hades
 # No arangodb group, in any install: this service has no ArangoDB client (a
 # search of services/training finds none), so it never
 # opens the database socket, and the group would only route around the proxies.
-SupplementaryGroups=weaver-admin
 
 # /run/hades is created solely by tmpfiles.d/hades.conf. Deliberately NO
 # RuntimeDirectory= here: the three hades units shared RuntimeDirectory=hades,
 # and systemd removes a unit's RuntimeDirectory on stop — so any one service
 # stopping unlinked the OTHER services' live sockets (observed 2026-07-20:
 # starting the extractor clobbered hades.sock and training.sock).
-CacheDirectory=hades
+# Its own cache folder. The embedder's cache holds model code that the embedder
+# runs, so no other service writes there (#331).
+CacheDirectory=hades-trainer
 CacheDirectoryMode=0755
+Environment=XDG_CACHE_HOME=/var/cache/hades-trainer
+Environment=TRITON_CACHE_DIR=/var/cache/hades-trainer/triton
 
 # @SERVICES_DIR@ is substituted with the actual services/ path at install time
 # (`make install-trainer`), so this unit isn't pinned to any one workstation.
@@ -47,7 +50,14 @@ LimitMEMLOCK=infinity
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/run/hades /var/cache/hades /tmp
+ReadWritePaths=/run/hades /tmp
+# Settings that cannot keep a GPU from starting (#331). This account needs no
+# capability, and a core dump of this process would hold the data it works on.
+CapabilityBoundingSet=
+AmbientCapabilities=
+LimitCORE=0
+LockPersonality=true
+RestrictSUIDSGID=true
 
 StandardOutput=journal
 StandardError=journal

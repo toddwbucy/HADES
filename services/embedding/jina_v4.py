@@ -262,6 +262,21 @@ def keep_only_last_hidden_state(model) -> None:
     base.get_last_hidden_states = types.MethodType(_last_hidden_state_only, base)
 
 
+def _model_not_local(model: str, cause: Exception) -> str:
+    """What to do when the files are not here, for the operator who reads the log."""
+    return (
+        f"cannot load {model!r} from this machine. The embedder never downloads "
+        "while it serves. Fetch the model once on purpose, as the account that "
+        "runs the embedder:\n"
+        "  HF_HUB_OFFLINE=0 python -c 'from huggingface_hub import snapshot_download; "
+        'snapshot_download("jinaai/jina-embeddings-v4", '
+        'revision="853c867b65b749f3c3c72a06868140d842e04f06", '
+        'local_dir="MODELS/jinaai--jina-embeddings-v4")\'\n'
+        "then set HADES_EMBEDDER_MODEL to that folder. See docs/installation.md, "
+        f"'Fetch the embedding model once'. Cause: {cause}"
+    )
+
+
 class InputTooLargeError(ValueError):
     """An input does not fit the load profile's sequence ceiling.
 
@@ -454,17 +469,24 @@ class JinaV4Embedder:
         loaded_artifact = None
         try:
             path = self._model_name
-            local = {}
+            # trust_remote_code runs Python from the model files, so the files
+            # come from this machine only. Fetching one is an operator's step,
+            # never a side effect of a load (#331).
+            local = {"local_files_only": True}
             if self._registration is not None:
                 snapshot = self._registration.prepare()
                 snapshot.check()
                 path = str(snapshot.root)
-                local = {"local_files_only": True}
-            tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True, **local)
-            model = AutoModel.from_pretrained(
-                path, trust_remote_code=True, torch_dtype=self._dtype,
-                **local, **({"use_safetensors": True} if snapshot is not None else {}),
-            )
+            try:
+                tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True, **local)
+                model = AutoModel.from_pretrained(
+                    path, trust_remote_code=True, torch_dtype=self._dtype,
+                    **local, **({"use_safetensors": True} if snapshot is not None else {}),
+                )
+            except OSError as exc:
+                if snapshot is not None:
+                    raise
+                raise RuntimeError(_model_not_local(path, exc)) from exc
             drop_vocabulary_projection(model)
             keep_only_last_hidden_state(model)
             if self._device != "cpu":

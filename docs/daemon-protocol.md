@@ -1,7 +1,7 @@
 # HADES Daemon Protocol Specification
 
 **Version:** 2.0  
-**Updated:** 2026-04-08  
+**Updated:** 2026-12-31  
 **Socket:** `/run/hades/hades.sock` (Unix domain socket, configurable)
 
 ## Overview
@@ -10,9 +10,11 @@ The HADES daemon exposes the CLI's query, CRUD, and management surface over a
 persistent Unix domain socket. Local agents (weaver-tools, Persephone sessions)
 connect once and issue commands without fork-per-call overhead.
 
-**77 commands**, gated by a six-tier access model. The ten `reading.*` commands,
-`db.create_database`, `ingest.start` and `ingest.status` have no section of their
-own below.
+**83 commands**, gated by a six-tier access model. Eleven have no section of their
+own below. They are the eight reading commands (`reading.read`,
+`reading.capabilities`, `reading.open`, `reading.open_or_resume`, `reading.upload`,
+`reading.extract`, `reading.mutate`, `reading.propose`), `db.create_database`,
+`ingest.start` and `ingest.status`.
 
 ## Wire Format
 
@@ -104,7 +106,7 @@ tier any request on that connection may run at:
 | Transport                 | Policy ceiling | Default when `session` omitted |
 |---------------------------|----------------|--------------------------------|
 | Unix socket (local)       | `admin`        | `admin`                        |
-| MCP LAN endpoint (`--mcp-bind`) | `agent`  | `agent`                        |
+| MCP LAN endpoint (`--mcp-bind`) | `agent`, plus what the client's entry grants | `agent`  |
 
 The MCP endpoint is stateless, so it has no session to pin a ceiling to. Its
 bearer middleware attaches the policy to each request after it accepts the token,
@@ -672,7 +674,7 @@ has no figure counts.
 
 ## Commands — Database Infrastructure
 
-### `db.collections` (Internal)
+### `db.collections` (Agent)
 
 List all collections in the database.
 
@@ -782,7 +784,7 @@ Direct neighbors of a vertex.
 | `limit`     | `int`    | null    | Max neighbors (max 1000)        |
 | `graph`     | `string` | null    | Named graph                     |
 
-### `db.graph.list` (Internal)
+### `db.graph.list` (Agent)
 
 List named graphs.
 
@@ -1885,7 +1887,7 @@ Show schema metadata: version, checksum, relation count, feature dimension.
 
 ### `embed.text` (Agent)
 
-Generate embedding for a text string via the Jina V4 gRPC service.
+Generate embedding for a text string with the Jina V4 embedder (HTTP).
 
 | Param  | Type     | Default  | Description   |
 |--------|----------|----------|---------------|
@@ -2117,22 +2119,21 @@ Codebase ingestion statistics.
 
 ## Commands Not Exposed via Daemon
 
-These commands are CLI-only. They are long-running batch operations,
+The daemon has no command of its own for these CLI commands. They are long-running batch operations,
 service lifecycle management, or hardware queries that don't suit the
-request-response socket model.
+request-response socket model. `ingest`, `link` and `db create-database` are not
+in the table: `ingest.start` starts an ingest as a job, `link_code_smell` makes the
+edge and `db.create_database` creates a database.
 
 | Command                    | Reason                               |
 |----------------------------|--------------------------------------|
-| `ingest`                   | Batch pipeline, long-running         |
 | `codebase ingest`          | Batch AST parse, long-running        |
 | `codebase update`          | Batch update, long-running           |
 | `codebase validate`        | Batch validation                     |
 | `graph-embed train`        | GPU training, minutes to hours       |
 | `graph-embed update`       | Batch re-embed                       |
 | `extract`                  | File I/O, not a query                |
-| `link`                     | Interactive confirmation             |
 | `db export`                | Batch export to file                 |
-| `db create-database`       | Infrastructure DDL (rare)            |
 | `db setup`                 | Managed-database setup ledger (#225) |
 | `db databases`             | Multi-database query (rare)          |
 | `db index-status`          | Vector index per collection, and what `db create-index` would do next (rare) |

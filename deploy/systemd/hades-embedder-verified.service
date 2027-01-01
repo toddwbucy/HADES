@@ -26,6 +26,8 @@ RestartSec=10
 UMask=0077
 LimitNOFILE=65536
 LimitMEMLOCK=infinity
+# A core dump would hold the text being embedded (#331).
+LimitCORE=0
 NoNewPrivileges=true
 # No PrivateTmp: in a user manager it implies a user namespace in which root-owned
 # ancestors read as uid 65534, and the server refuses a socket parent whose ancestors

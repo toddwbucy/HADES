@@ -15,7 +15,9 @@
 //! point of #167. Resolution order everywhere: config/env pin → managed
 //! dir → PATH.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -140,6 +142,69 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Release assets and the binaries inside them are tens of MiB. Both are held
+/// in memory, so both are bounded.
+const MAX_ASSET_BYTES: usize = 256 * 1024 * 1024;
+const MAX_BINARY_BYTES: usize = 512 * 1024 * 1024;
+/// The whole of one request, body included, so a stalled server ends the
+/// install with an error. Generous for a slow link and an asset of this size.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// `--version` goes into the release URL and the `go install` argument, so it
+/// is held to what a release tag, a module version, a branch or a commit hash
+/// is made of.
+fn check_version(version: &str) -> Result<()> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+');
+    anyhow::ensure!(
+        !version.is_empty()
+            && version.len() <= 128
+            && version.chars().all(plain)
+            && version.starts_with(|c: char| c.is_ascii_alphanumeric()),
+        "invalid --version '{version}': expected a release tag or module version \
+         (letters, digits, '.', '-', '_', '+')"
+    );
+    Ok(())
+}
+
+fn http_client(timeout: Duration) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent("hades-tools-install")
+        .timeout(timeout)
+        .build()?)
+}
+
+/// The response body, refused as soon as it passes `cap`. The length a server
+/// states is checked first, but it may state none.
+async fn body_within(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        resp.content_length().is_none_or(|len| len <= cap as u64),
+        "download is over the {cap} byte cap"
+    );
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        anyhow::ensure!(
+            chunk.len() <= cap - body.len(),
+            "download is over the {cap} byte cap"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Decompress `bytes`, refused when the result passes `cap`: a small archive
+/// can expand without limit.
+fn gunzip_within(bytes: &[u8], cap: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(bytes)
+        .take(cap as u64 + 1)
+        .read_to_end(&mut out)?;
+    anyhow::ensure!(
+        out.len() <= cap,
+        "decompressed size is over the {cap} byte cap"
+    );
+    Ok(out)
+}
+
 /// Atomically place `bytes` as an executable at `dest`.
 fn install_executable(dest: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = dest.with_extension("tmp");
@@ -200,9 +265,7 @@ async fn install_rust_analyzer(
         }
         None => "https://api.github.com/repos/rust-lang/rust-analyzer/releases/latest".to_string(),
     };
-    let client = reqwest::Client::builder()
-        .user_agent("hades-tools-install")
-        .build()?;
+    let client = http_client(REQUEST_TIMEOUT)?;
     let release: serde_json::Value = client
         .get(&release_url)
         .send()
@@ -229,21 +292,9 @@ async fn install_rust_analyzer(
 
     tracing::info!(%tag, %url, "downloading rust-analyzer");
     let resp = client.get(url).send().await?.error_for_status()?;
-    // Sanity-cap the download: release assets are tens of MiB, and
-    // `bytes()` buffers the whole body in memory.
-    const MAX_ASSET_BYTES: u64 = 256 * 1024 * 1024;
-    if let Some(len) = resp.content_length() {
-        anyhow::ensure!(
-            len <= MAX_ASSET_BYTES,
-            "release asset {asset_name} reports {len} bytes, over the {MAX_ASSET_BYTES} byte cap"
-        );
-    }
-    let bytes = resp.bytes().await?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= MAX_ASSET_BYTES,
-        "release asset {asset_name} is {} bytes, over the {MAX_ASSET_BYTES} byte cap",
-        bytes.len()
-    );
+    let bytes = body_within(resp, MAX_ASSET_BYTES)
+        .await
+        .with_context(|| format!("downloading release asset {asset_name}"))?;
 
     // Verify against the API-reported digest. Absent digest fails
     // closed: an executable with no corruption check at all is exactly
@@ -271,9 +322,7 @@ async fn install_rust_analyzer(
         ),
     };
 
-    let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
-    let mut binary = Vec::new();
-    std::io::Read::read_to_end(&mut decoder, &mut binary)
+    let binary = gunzip_within(&bytes, MAX_BINARY_BYTES)
         .context("decompressing rust-analyzer release asset")?;
 
     let dest = dir.join("rust-analyzer");
@@ -337,6 +386,9 @@ pub fn run_install(tool: &str, version: Option<&str>, allow_unverified: bool) ->
         matches!(tool, "rust-analyzer" | "gopls"),
         "unknown tool '{tool}': supported tools are rust-analyzer, gopls"
     );
+    if let Some(version) = version {
+        check_version(version)?;
+    }
     let dir = hades_core::code::lsp::managed_tools_dir();
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("creating tools directory {}", dir.display()))?;
@@ -406,7 +458,7 @@ mod tests {
 
     #[test]
     fn gunzip_roundtrip() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(b"fake analyzer binary").unwrap();
         let gz = enc.finish().unwrap();
@@ -468,6 +520,56 @@ mod tests {
             !dir.path().join("manifest.json.tmp").exists(),
             "no tmp residue"
         );
+    }
+
+    #[test]
+    fn a_version_that_is_no_tag_is_refused_before_anything_happens() {
+        for ok in [
+            "2026-07-14",
+            "nightly",
+            "v0.21.0",
+            "v0.0.0-20240101000000-0123456789ab",
+            "v2.0.0+incompatible",
+        ] {
+            check_version(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for bad in ["", "../latest", "a/b", "v1?x=y", "v1#x", "-x", "v1 2"] {
+            for tool in ["rust-analyzer", "gopls"] {
+                let err = run_install(tool, Some(bad), false).unwrap_err();
+                assert!(
+                    err.to_string().contains("invalid --version"),
+                    "{bad}: {err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_over_the_cap_is_refused() {
+        let response = || reqwest::Response::from(axum::http::Response::new(vec![7u8; 100]));
+        assert_eq!(body_within(response(), 100).await.unwrap().len(), 100);
+        let err = body_within(response(), 99).await.unwrap_err();
+        assert!(err.to_string().contains("cap"), "{err}");
+    }
+
+    #[test]
+    fn an_archive_that_expands_past_the_cap_is_refused() {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&[0u8; 100_000]).unwrap();
+        let gz = enc.finish().unwrap();
+        assert_eq!(gunzip_within(&gz, 100_000).unwrap().len(), 100_000);
+        let err = gunzip_within(&gz, 99_999).unwrap_err();
+        assert!(err.to_string().contains("cap"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let client = http_client(Duration::from_millis(200)).unwrap();
+        let err = client.get(url).send().await.unwrap_err();
+        assert!(err.is_timeout(), "{err}");
     }
 
     #[test]
