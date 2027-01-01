@@ -186,13 +186,14 @@ Each folder has two boxes.
 
 A mark counts for all that is inside the folder. You can take one folder out again:
 untick its box. A hidden folder, and a folder on another disk, takes no mark from
-above. Tick it on its own.
+above. Tick it on its own. Without its own tick, not even its name goes in.
 
 Nothing happens while you tick. The line at the bottom, **To do**, says what would
 happen.
 
 Your first Ingest makes the map hold **only** what you marked. What was on the map
-before and has no mark comes off it. The page asks you first.
+before and has no mark comes off it. The page asks you first. A folder that your
+settings file lists as `closed` keeps its name there.
 
 **Ingest**
 
@@ -207,9 +208,23 @@ The question can have two more boxes. Both are off until you tick them.
 - **Remove the gone files too**: files that you deleted on your disk, and that the
   database still holds.
 - **Remove these documents too, with their links**: documents that stay because
-  somebody linked to them.
+  somebody linked to them. When the file of such a document is gone from your disk,
+  tick **both** boxes.
 
 You can close the page while Ingest runs. It goes on while the viewer runs.
+If the viewer is stopped in the middle, look at the **Embed** marks again before
+the next Ingest.
+
+**Marks that changed somewhere else**
+
+The page may say **The marks were changed somewhere else**. Another tab, a command or
+your settings file saved them after this page loaded. The page now shows what is saved.
+Your ticks that were not saved are gone. Tick again.
+
+**Too many choices**
+
+One database holds at most 500 **Embed** choices. Tick a folder higher up, and untick
+fewer folders inside it.
 
 **A mark on a folder that is not there**
 
@@ -373,7 +388,9 @@ copies of the files that you uploaded.
   `.config` is mapped too and shows nothing but `app`.
 - `__pycache__`, `node_modules`, `target`, `venv`, `dist` and `build` are closed.
 - A folder on another file system, such as a second disk, is closed, unless `open` names
-  that folder itself. A btrfs subvolume counts as one. Below such a folder the map stays
+  that folder itself. With the list `mapped`, as the [folder screen](#choose-your-folders-on-the-page)
+  writes it, such a folder needs its own entry there: without one, and with none below
+  it, not even its name goes. A btrfs subvolume counts as one. Below such a folder the map stays
   on its disk, so a disk that is mounted deeper down needs an entry of its own.
   **While an opened disk is not mounted, its folder is empty**, and a run takes what it
   held off the map, or stops when that is [more than half of the map](#when-a-run-stops).
