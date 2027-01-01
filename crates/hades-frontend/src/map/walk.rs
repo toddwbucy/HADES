@@ -2128,6 +2128,7 @@ mod tests {
             open: all.clone(),
             closed: all.clone(),
             private: all,
+            ..Settings::default()
         };
         let of = |name, dev, settings: &Settings| verdict(name, name, dev, 1, settings);
         assert_eq!(of("dist", 2, &settings), Verdict::Private);

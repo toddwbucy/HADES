@@ -1577,10 +1577,14 @@ mod tests {
         stored["entry"] = json!("root/a.md");
         let root = json!({"_key": "root", "name": "", "present": true, "revision": 1});
         vec![
+            // The collections: this database holds conversations.
+            page(vec![json!({"name": "conversation_file_edges", "type": 3})]),
             Reply::page(json!({"result": {"id": "1", "status": "running"}})),
-            // The folders of the batch and its files, then three writes.
+            // The folders of the batch and its files, then three writes and the links of
+            // conversations.
             page(vec![root]),
             page(vec![stored]),
+            page(vec![]),
             page(vec![]),
             page(vec![]),
             page(vec![]),
@@ -1616,8 +1620,9 @@ mod tests {
             assert!(tokio::time::Instant::now() < deadline);
             assert_eq!(names(&files), [key(1)]);
 
+            mock.event("GET collection").await;
             mock.event("POST transaction/begin").await;
-            for _ in 0..5 {
+            for _ in 0..6 {
                 mock.event("POST cursor").await;
             }
             mock.event("PUT transaction/1").await;
@@ -1649,6 +1654,7 @@ mod tests {
             let told = tokio::time::timeout(Duration::from_millis(300), call).await;
             assert_eq!(told.is_err(), sent);
             assert_eq!(will_be_tried_again(&files), again);
+            mock.event("GET collection").await;
             mock.event("POST transaction/begin").await;
         }
     }
@@ -1683,10 +1689,13 @@ mod tests {
                 vec![key(1), key(2)]
             };
             assert_eq!(names(&files), left);
+            mock.event("GET collection").await;
             mock.event("POST transaction/begin").await;
             for _ in 0..5 {
                 mock.event("POST cursor").await;
             }
+            let cut = mock.event("POST cursor").await;
+            assert_eq!(cut["bindVars"]["files"], json!([key(1)]));
             mock.event("PUT transaction/1").await;
             if usable {
                 for _ in 0..2 {

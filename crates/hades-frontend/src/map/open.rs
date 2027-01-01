@@ -338,6 +338,7 @@ mod tests {
             private: list(private),
             closed: list(closed),
             open: list(open),
+            ..Settings::default()
         };
         let walk = walk_for_tests(dir.path(), &with(&[], &[], &[".config/app"])).unwrap();
         let ask = |path: &str, now: Settings| {

@@ -567,6 +567,7 @@ mod tests {
             private: list(private),
             closed: list(closed),
             open: Vec::new(),
+            ..Settings::default()
         }
     }
 

@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::config::HadesConfig;
 #[cfg(test)]
 use crate::cursor_mock;
+use crate::db::search_filter::Filter;
 use crate::db::vector_rank::Ranking;
 use crate::db::{ArangoError, ArangoPool};
 pub(crate) use handlers::{db_graph_list, kg_create, kg_layout, kg_names};
@@ -885,6 +886,10 @@ pub enum DaemonCommand {
         /// one is ready (`auto`, the default), or by the scan (`exact`) (s32).
         #[serde(default)]
         ranking: Ranking,
+        /// Conditions on declared fields of the profile's metadata collection. All of
+        /// them must hold, and only the matching rows are ranked (g16).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<Filter>,
     },
 
     #[serde(rename = "db.aql")]
@@ -1104,6 +1109,15 @@ pub enum DaemonCommand {
     #[serde(rename = "home.forget")]
     HomeForget(crate::home::model::ForgetParams),
 
+    // ── Conversations (g16) ─────────────────────────────────────────
+    /// Store one part of a conversation, or say whether it is held. Provisioning
+    /// tier.
+    #[serde(rename = "conversation.put")]
+    ConversationPut(crate::conversations::model::PutParams),
+    /// Remove a conversation, or parts of it. Provisioning tier, a dry run too.
+    #[serde(rename = "conversation.forget")]
+    ConversationForget(crate::conversations::model::ForgetParams),
+
     // ── Codebase ────────────────────────────────────────────────────
     #[serde(rename = "codebase.stats")]
     CodebaseStats(CodebaseStatsParams),
@@ -1308,6 +1322,8 @@ impl DaemonCommand {
             // When the files are read, and what is forgotten, is the person's too. A
             // dry run names files and what hangs on them, for the same person only.
             Self::HomeIngest(_) | Self::HomeForget(_) => AccessTier::Provisioning,
+            // What was said is the person's to send and to take back (g16).
+            Self::ConversationPut(_) | Self::ConversationForget(_) => AccessTier::Provisioning,
 
             // ── Admin: raw AQL ────────────────────────────────────
             Self::DbAql(_) => AccessTier::Admin,
@@ -1400,7 +1416,9 @@ impl DaemonCommand {
             | Self::HomeChoose(_)
             | Self::HomePut(_)
             | Self::HomeIngest(_)
-            | Self::HomeForget(_) => WriteScope::Other,
+            | Self::HomeForget(_)
+            | Self::ConversationPut(_)
+            | Self::ConversationForget(_) => WriteScope::Other,
 
             // ── Task board ────────────────────────────────────────
             // `task.dep` only shows blockers when it names neither `add` nor
@@ -1557,6 +1575,14 @@ pub async fn dispatch(
             .await
             .map_err(Into::into),
         DaemonCommand::HomeForget(p) => crate::home::forget(pool, p).await.map_err(Into::into),
+
+        // ── Conversations (g16) ────────────────────────────────────────
+        DaemonCommand::ConversationPut(p) => crate::conversations::put(pool, config, p)
+            .await
+            .map_err(Into::into),
+        DaemonCommand::ConversationForget(p) => crate::conversations::forget(pool, p)
+            .await
+            .map_err(Into::into),
 
         DaemonCommand::GraphEmbedEmbed(params) => {
             handlers::graph_embed_embed(pool, &params.node_id)
@@ -1860,6 +1886,7 @@ pub async fn dispatch(
             structural,
             figure_limit,
             ranking,
+            filter,
         } => {
             let limit = validated_query_limit(limit).map_err(DispatchError::Handler)?;
             handlers::db_query(
@@ -1873,6 +1900,7 @@ pub async fn dispatch(
                 structural,
                 figure_limit.unwrap_or(DEFAULT_FIGURE_LIMIT),
                 ranking,
+                filter.as_ref(),
             )
             .await
             .map_err(DispatchError::Handler)
@@ -1975,6 +2003,7 @@ mod handlers {
     use crate::db::crud::{self, CollectionInfo, count_collection, list_collections};
     use crate::db::index;
     use crate::db::query::{self, ExecutionTarget};
+    use crate::db::search_filter::{self, Filter};
     use crate::db::vector_index::{self, VectorSource};
     use crate::db::vector_rank::{
         self, MAX_SCANNED_EMBEDDINGS, RankError, RankRequest, Ranked, Ranking,
@@ -2538,17 +2567,27 @@ mod handlers {
                 context: format!("cannot read indexes for collection '{}'", params.collection),
                 source,
             })?;
-        let mut available: Vec<_> = indexes
+        let mut available: Vec<String> = indexes
             .iter()
             .filter(|index| index.index_type == "persistent")
-            .filter_map(|index| index.fields.first().cloned())
+            .filter_map(|index| index.fields.first())
+            // A field that holds a list is declared as `tags[*]` and named without it (g16).
+            .map(|field| field.strip_suffix("[*]").unwrap_or(field).to_owned())
             .collect();
         available.sort();
         available.dedup();
+        let leads = |field: &str| {
+            let persistent = |index: &&index::IndexInfo| index.index_type == "persistent";
+            let mut indexes = indexes.iter().filter(persistent);
+            indexes.any(|index| index.fields.first().is_some_and(|first| first == field))
+        };
+        let of_list = format!("{}[*]", params.field);
+        let is_list = !leads(&params.field) && leads(&of_list);
+        let leading = if is_list { &of_list } else { &params.field };
         let hints: Vec<_> = indexes
             .iter()
             .filter(|index| {
-                index.index_type == "persistent" && index.fields.first() == Some(&params.field)
+                index.index_type == "persistent" && index.fields.first() == Some(leading)
             })
             .map(|index| index.name.clone())
             .filter(|name| !name.is_empty())
@@ -2564,22 +2603,36 @@ mod handlers {
         }
         // Force the checked index even if it vanishes or is unusable (e.g. sparse/null).
         // AQL must fail rather than substitute a collection scan (#173).
-        let aql = "FOR d IN @@col OPTIONS { indexHint: @indexes, forceIndexHint: true } \
-                   FILTER d.@path == @value LIMIT @limit \
-                   RETURN @keep == null ? UNSET(d, @drop) : KEEP(d, @keep)";
+        let holds = if is_list {
+            "@value IN d.@path[*]"
+        } else {
+            "d.@path == @value"
+        };
+        let aql = format!(
+            "FOR d IN @@col OPTIONS {{ indexHint: @indexes, forceIndexHint: true }} \
+                   FILTER {holds} LIMIT @limit \
+                   RETURN @keep == null ? UNSET(d, @drop) : KEEP(d, @keep)"
+        );
         let bind = json!({"@col": params.collection, "indexes": hints,
             "path": params.field.split('.').collect::<Vec<_>>(), "value": params.value,
             "limit": limit, "keep": params.fields, "drop": BULK_FIELDS});
-        let rows = query::query(pool, aql, Some(&bind), None, false, ExecutionTarget::Reader)
-            .await
-            .map_err(|source| HandlerError::Query {
-                context: format!(
-                    "indexed lookup failed for collection '{}' field '{}'",
-                    params.collection, params.field
-                ),
-                source,
-            })?
-            .results;
+        let rows = query::query(
+            pool,
+            &aql,
+            Some(&bind),
+            None,
+            false,
+            ExecutionTarget::Reader,
+        )
+        .await
+        .map_err(|source| HandlerError::Query {
+            context: format!(
+                "indexed lookup failed for collection '{}' field '{}'",
+                params.collection, params.field
+            ),
+            source,
+        })?
+        .results;
         Ok(json!({"collection": params.collection, "documents": rows, "count": rows.len()}))
     }
 
@@ -5070,6 +5123,9 @@ mod handlers {
                 }
             };
 
+            // What a search over this profile can be filtered by (g16).
+            let filter_fields = search_filter::declared_fields(pool, profile.metadata).await?;
+
             // Recent papers for this profile
             let recent = recent_docs(pool, profile.metadata, 5).await?;
 
@@ -5085,6 +5141,7 @@ mod handlers {
                 "documents": meta_count,
                 "chunks": chunk_count,
                 "embeddings": emb_count,
+                "filter_fields": filter_fields,
                 "recent": recent,
             }));
         }
@@ -6349,6 +6406,7 @@ mod handlers {
         structural: bool,
         figure_limit: u32,
         ranking: Ranking,
+        filter: Option<&Filter>,
     ) -> Result<Value, HandlerError> {
         use crate::persephone::embedding::EmbeddingClient;
 
@@ -6376,6 +6434,9 @@ mod handlers {
                 name: "text".into(),
                 reason: "search text exceeds 64 KiB".into(),
             });
+        }
+        if let Some(filter) = filter {
+            search_filter::check(filter)?;
         }
         let admission = std::sync::Arc::new(
             super::SEARCH_BYTES
@@ -6409,6 +6470,12 @@ mod handlers {
                 return Err(HandlerError::InvalidParameter {
                     name: "collection/hybrid/structural".into(),
                     reason: "model-bound search currently supports document passages and exact cosine ranking only; code, hybrid and structural search are unavailable".into(),
+                });
+            }
+            if filter.is_some() {
+                return Err(HandlerError::InvalidParameter {
+                    name: "filter".into(),
+                    reason: "model-bound search takes no filter".into(),
                 });
             }
             let catalog = config.registered_providers.as_ref()
@@ -6448,6 +6515,12 @@ mod handlers {
         // The legacy path supports the hybrid rerank, so an omitted `hybrid`
         // takes it (s20). The response says which ranking ran.
         let hybrid = hybrid.unwrap_or(true);
+
+        // Before the embedding, which a refused field would waste.
+        let matching = match filter {
+            Some(filter) => Some(search_filter::matching(pool, profile.metadata, filter).await?),
+            None => None,
+        };
 
         // 2. Embed the query text with the adapter this profile's corpus was
         //    embedded with. The adapters do not share a vector space, so a
@@ -6491,11 +6564,12 @@ mod handlers {
             limit,
             ranking,
         };
-        let ranked = vector_rank::rank(
+        let ranked = rank_vectors(
             pool,
             &config.vector_index,
             &VectorSource::text(profile),
             request,
+            matching.as_ref(),
             admission.clone(),
         )
         .await
@@ -6509,7 +6583,8 @@ mod handlers {
                 "FOR item IN @items \
                      LET chunk = DOCUMENT(CONCAT(@chunks_col, '/', item.chunk_key)) \
                      LET meta = DOCUMENT(CONCAT(@metadata_col, '/', item.parent_key)) \
-                     RETURN {{ \
+                     LET talk = meta.kind == @conversation ? KEEP(meta, @talk_fields) : {{}} \
+                     RETURN MERGE({{ \
                          parent_key: item.parent_key, \
                          {fk}: item.parent_key, \
                          text: chunk.text, \
@@ -6519,9 +6594,14 @@ mod handlers {
                          external_id: meta.external_id, \
                          home_file: meta.home_file, \
                          score: item.score \
-                     }}"
+                     }}, talk)"
             );
             let detail_bind = json!({
+                // What was said has a speaker and a date, and may be out of date (g16).
+                "conversation": crate::conversations::KIND,
+                "talk_fields": [
+                    "kind", "speaker", "project", "conversation", "part", "started_at", "ended_at",
+                ],
                 "chunks_col": profile.chunks,
                 "metadata_col": profile.metadata,
                 "items": items,
@@ -6616,6 +6696,7 @@ mod handlers {
                             ..request
                         },
                         index: &config.vector_index,
+                        matching: matching.as_ref(),
                     };
                     // The passages are finished. Bound the figures by what the
                     // transport's timeout leaves, so a slow scan costs the
@@ -6716,6 +6797,9 @@ mod handlers {
             response["figures_ranking"] = json!(ranking);
             response["figures_ranking_reason"] = json!(reason);
         }
+        if let Some(filter) = filter {
+            response["filter"] = json!(filter);
+        }
         if let Some(error) = figures_error {
             response["figures_error"] = json!(error);
         }
@@ -6804,6 +6888,24 @@ mod handlers {
         source: VectorSource,
         request: RankRequest<'a>,
         index: &'a crate::config::VectorIndexConfig,
+        matching: Option<&'a search_filter::Matching>,
+    }
+
+    /// Every vector of `source`, or the ones that a filter matches (g16).
+    async fn rank_vectors(
+        pool: &ArangoPool,
+        index: &crate::config::VectorIndexConfig,
+        source: &VectorSource,
+        request: RankRequest<'_>,
+        matching: Option<&search_filter::Matching>,
+        admission: std::sync::Arc<tokio::sync::SemaphorePermit<'static>>,
+    ) -> Result<Ranked, RankError> {
+        match matching {
+            Some(matching) => {
+                vector_rank::rank_matching(pool, source, request, matching, admission).await
+            }
+            None => vector_rank::rank(pool, index, source, request, admission).await,
+        }
     }
 
     /// Whether `name` exists, from the collection's own properties response.
@@ -6855,11 +6957,12 @@ mod handlers {
         {
             return Ok(None);
         }
-        let ranked = vector_rank::rank(
+        let ranked = rank_vectors(
             pool,
             scan.index,
             &scan.source,
             scan.request,
+            scan.matching,
             admission.clone(),
         )
         .await
@@ -9173,6 +9276,7 @@ mod tests {
             false,
             11,
             Ranking::Auto,
+            None,
         )
         .await
         .unwrap_err();
@@ -9192,6 +9296,7 @@ mod tests {
             false,
             10,
             Ranking::Auto,
+            None,
         )
         .await
         .unwrap_err();
