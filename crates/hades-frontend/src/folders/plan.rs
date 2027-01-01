@@ -36,13 +36,22 @@ pub struct Plan {
     /// Folders that go in by their names only, on the way to a mark.
     pub way: Vec<String>,
     pub notes: Vec<String>,
+    /// The run would change the two lists of a settings file that has them.
+    pub save: bool,
 }
 
-/// In folders.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct MapCounts {
+    /// Folders that come on the map.
     pub add: u64,
+    /// Folders that go off it.
     pub take_off: u64,
+    /// File names that come on it.
+    pub files: u64,
+    /// File names that go off it because the files are gone from the disk.
+    pub files_off: u64,
+    /// Everything else in which the map will differ: a change, a move.
+    pub other: u64,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -71,6 +80,7 @@ impl Plan {
 pub struct Computed {
     pub plan: Plan,
     pub marks: Marks,
+    pub seen: Vec<String>,
     /// What the disk, the settings file and the stored state said.
     pub print: [u8; 32],
     /// The settings file as it was, and as the run writes it.
@@ -245,17 +255,20 @@ pub fn taken(name: &str, size: u64, max_file: u64) -> bool {
 pub async fn compute<B: MapBackend>(
     folders: &Folders<B>,
     marks: &Marks,
+    seen: &[String],
 ) -> Result<Computed, Refused> {
     let home = folders.home.as_path();
     let old = marks::read_file(home)?;
     let saved = folders.settings()?;
     folders.check_marks(marks, &saved)?;
-    let (mapped, not_mapped) = folders.lists(marks, &saved)?;
+    let (mapped, not_mapped) = folders.lists(marks, seen, &saved)?;
 
     let text = std::str::from_utf8(old.as_deref().unwrap_or_default());
     let text = text.ok().context("the settings file is not UTF-8 text")?;
     // A file that says this already stays as the person wrote it.
     let unchanged = saved.mapped.as_ref() == Some(&mapped) && saved.not_mapped == not_mapped;
+    // Without `mapped` the page knows that its first Ingest writes it.
+    let listed = saved.mapped.is_some();
     let (new, settings) = if unchanged {
         (text.to_owned(), saved)
     } else {
@@ -284,6 +297,7 @@ pub async fn compute<B: MapBackend>(
         folders, marks, &settings, &walk, &stored, &compared, &choices,
     )
     .await?;
+    plan.save = listed && new != text;
 
     let before = applied(&stored, &[]);
     let mut gone: Vec<&str> = compared
@@ -320,6 +334,7 @@ pub async fn compute<B: MapBackend>(
         walk_places(&walk),
         gone,
         [plan.map.add, plan.map.take_off, plan.embed.files],
+        [plan.map.files, plan.map.files_off, plan.map.other],
         [plan.remove.unmapped, plan.remove.not_embedded],
         [plan.remove.gone, plan.remove.linked],
         plan.way,
@@ -332,6 +347,7 @@ pub async fn compute<B: MapBackend>(
     Ok(Computed {
         plan,
         marks: marks.clone(),
+        seen: seen.to_vec(),
         print: print.finalize().into(),
         old,
         text: new,
@@ -362,11 +378,16 @@ async fn count<B: MapBackend>(
             continue;
         };
         let folder = |rows: &HashMap<String, Row>| rows.get(key).is_some_and(|row| row.folder);
-        match op["op"].as_str() {
-            Some("add" | "back") if folder(&after) => plan.map.add += 1,
-            Some("gone") if folder(&before) && before[key].present => plan.map.take_off += 1,
-            _ => {}
-        }
+        let present = before.get(key).is_some_and(|row| row.present);
+        let count = match op["op"].as_str() {
+            Some("add" | "back") if folder(&after) => &mut plan.map.add,
+            Some("add" | "back") => &mut plan.map.files,
+            Some("gone") if present && folder(&before) => &mut plan.map.take_off,
+            // With a reason the settings take it off, and not the disk.
+            Some("gone") if present && op.get("reason").is_none() => &mut plan.map.files_off,
+            _ => &mut plan.map.other,
+        };
+        *count += 1;
     }
     plan.remove.unmapped = compared.taken_back;
 

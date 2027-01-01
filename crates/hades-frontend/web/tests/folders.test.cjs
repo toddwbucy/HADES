@@ -114,6 +114,14 @@ test('the line To do', () => {
     'To do: map 3 folders, embed up to 45 files (54 MB), remove nothing');
   assert.equal(M.todo(plan({map:{add:1, take_off:2}, remove:{unmapped:1, not_embedded:2, gone:0}}), true),
     'To do: map 1 folder, take 2 folders off the map, embed nothing, remove what was read of 3 files');
+  const map = more => plan({map:{add:0, take_off:0, files:0, files_off:0, other:0, ...more}});
+  assert.equal(M.todo(map({files:12}), false), 'To do: map 12 new files, embed nothing, remove nothing');
+  assert.equal(M.todo(map({files:1}), false), 'To do: map 1 new file, embed nothing, remove nothing');
+  assert.equal(M.todo(map({add:3, files:120}), false), 'To do: map 3 folders and 120 files, embed nothing, remove nothing');
+  assert.equal(M.todo(map({files_off:2}), false), 'To do: take 2 files off the map, embed nothing, remove nothing');
+  assert.equal(M.todo(map({take_off:1, files_off:5}), false), 'To do: take 1 folder and 5 files off the map, embed nothing, remove nothing');
+  assert.equal(M.todo(map({other:3}), false), 'To do: update the map, embed nothing, remove nothing');
+  assert.equal(M.todo(plan({save:true}), false), 'To do: save your marks, embed nothing, remove nothing');
   assert.equal(M.todo(plan(), false), 'Nothing to do.');
   assert.equal(M.todo(plan(), true), 'To do: save your marks. Nothing else changes.');
 });
@@ -364,6 +372,45 @@ test('Ingest is off when there is nothing to do', async () => {
   assert.equal(page.text('todo'), 'Nothing to do.');
   assert.equal(page.$('ingest').disabled, true);
 });
+
+test('new or gone names alone make Ingest available, with no question', async () => {
+  for (const more of [{files:2}, {files_off:1}, {other:1}]) {
+    const page = await load({plan:() => plan({map:{add:0, take_off:0, ...more}})});
+    assert.equal(page.$('ingest').disabled, false, JSON.stringify(more));
+    await page.press('ingest');
+    assert.equal(page.$('question').hidden, true);
+    assert.deepEqual(answered(page), {plan:'p1', confirmed:false, remove_gone:false, with_links:false});
+  }
+});
+
+for (const [at, refusing] of [['plan', 'plan'], ['ingest', 'ingest']]) {
+  test(`a folder that ${at} finds missing is listed, and the marks of the page stay`, async () => {
+    let gone = false, refuse = true;
+    const page = await load({
+      marks:() => ({marks:marks({mapped:['Documents'], not_mapped:gone ? ['Documents/gone'] : []}),
+        missing:gone ? ['Documents/gone'] : [], other_disks:[], by_type:[], run:null}),
+      [refusing]:() => {
+        if (!refuse) return refusing === 'plan' ? plan() : {run:run()};
+        gone = true;
+        return {status:409, body:{code:'MARK_MISSING', error:'A folder is not there.'}};
+      },
+      ...(refusing === 'ingest' ? {plan:() => plan({map:{add:1, take_off:0}})} : {}),
+    });
+    if (at === 'ingest') {
+      await page.tick('Map Pictures'); await page.wait(400);
+      await page.press('ingest');
+    }
+    assert.match(page.text('notice'), /A folder is not there\./);
+    assert.match(page.text('missing'), /Documents\/gone.*not there.*connect it first/s);
+    if (at === 'ingest') assert.equal(page.box('Map Pictures').checked, true);
+    refuse = false;
+    page.$('missing').all().find(n => n.tag === 'button').click(); await page.wait(400);
+    const sent = page.sent('plan').at(-1).body;
+    assert.deepEqual(sent.marks.not_mapped, []);
+    assert.deepEqual(sent.seen, ['Documents/gone']);
+    if (at === 'ingest') assert.ok(sent.marks.mapped.includes('Pictures'));
+  });
+}
 
 test('the names on the way and the notes of the plan are shown', async () => {
   const page = await load({plan:() => plan({map:{add:1, take_off:0}, way:['Documents'], notes:['A note from the walk.']})});
@@ -665,10 +712,11 @@ test('a mark on a folder that is gone is shown and can be taken off', async () =
   });
   assert.equal(page.$('missing').hidden, false);
   assert.match(page.text('missing'), /Old stuff.*not there/s);
+  assert.match(page.text('missing'), /If it is on a disk that is not connected, connect it first\. Taking the mark off removes what was read of it\./);
   const button = page.$('missing').all().find(n => n.tag === 'button');
   assert.equal(button.getAttribute('aria-label'), 'Take the mark off Old stuff');
   button.click(); await page.wait(400);
-  assert.deepEqual(page.sent('plan').at(-1).body, {marks:marks()});
+  assert.deepEqual(page.sent('plan').at(-1).body, {marks:marks(), seen:[]});
   assert.equal(page.$('missing').hidden, true);
   assert.match(page.text('todo'), /save your marks/);
   assert.equal(page.$('ingest').disabled, false);

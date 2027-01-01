@@ -950,8 +950,12 @@ async fn the_entry_of_a_key_folder_is_not_shown_and_a_renamed_one_stops_the_plan
     assert_eq!(code, "MARK_MISSING");
     assert!(!error.contains("keyrings"), "{error}");
     assert!(!screen.sent().contains("oldkeys"));
+    // A page that was not given the entry does not lose it.
+    let lacking = json!({"marks": wanted});
+    assert_eq!(screen.refused("plan", lacking).await.0, "MARK_MISSING");
     // The person takes the mark off.
-    screen.plan(&wanted).await;
+    let dropped = json!({"marks": wanted, "seen": answer["marks"]["not_mapped"]});
+    screen.ok("plan", dropped).await;
 }
 
 #[tokio::test]
@@ -977,5 +981,66 @@ async fn an_entry_that_the_page_was_not_given_stays_in_the_file() {
     screen.write_settings("mapped:\n- Docs\nnot_mapped:\n- Docs/out\n");
     screen.take(&marks(&["Docs"], &[])).await;
     assert!(screen.settings().contains("Docs/out"));
+    // Also after another page asked for the marks: this one was not given it.
+    screen.ok("marks", json!({})).await;
+    screen.take(&marks(&["Docs"], &[])).await;
+    assert!(screen.settings().contains("Docs/out"));
     assert!(!screen.sent().contains("secretname"));
+    // One that had it and sends it no more takes it off.
+    let body = json!({"marks": marks(&["Docs"], &[]), "seen": ["Docs/out"]});
+    let plan = screen.ok("plan", body).await;
+    screen.ingest(&plan, [false; 3]).await;
+    assert!(!screen.settings().contains("Docs/out"));
+}
+
+/// Ingest is never off while a run would do something.
+#[tokio::test]
+async fn the_plan_counts_all_that_makes_the_map_differ() {
+    let screen = screen(&["Docs/a.md", "Docs/b.md"]).await;
+    let wanted = marks(&["Docs"], &[]);
+    screen.take(&wanted).await;
+    let counted = |plan: &Value| {
+        let map = &plan["map"];
+        let number = |name: &str| map[name].as_u64().unwrap();
+        (
+            [
+                number("add"),
+                number("take_off"),
+                number("files"),
+                number("files_off"),
+            ],
+            number("other"),
+            plan["save"] == true,
+        )
+    };
+    assert_eq!(counted(&screen.plan(&wanted).await), ([0; 4], 0, false));
+
+    put(screen.home.path(), "Docs/new.md", "text");
+    let plan = screen.plan(&wanted).await;
+    assert_eq!(counted(&plan), ([0, 0, 1, 0], 0, false));
+    // A new name, and one that is gone, need no question.
+    std::fs::remove_file(screen.path("Docs/a.md")).unwrap();
+    let plan = screen.plan(&wanted).await;
+    assert_eq!(counted(&plan), ([0, 0, 1, 1], 0, false));
+    let run = screen.ingest(&plan, [false; 3]).await;
+    assert_eq!(run["error"], Value::Null, "{run}");
+    assert_eq!(
+        screen.backend.places(),
+        ["Docs", "Docs/b.md", "Docs/new.md"]
+    );
+
+    put(screen.home.path(), "Docs/b.md", "longer text");
+    assert_eq!(counted(&screen.plan(&wanted).await), ([0; 4], 1, false));
+    screen.take(&wanted).await;
+    std::fs::rename(screen.path("Docs/b.md"), screen.path("Docs/c.md")).unwrap();
+    let (files, other, _) = counted(&screen.plan(&wanted).await);
+    assert_eq!((files, other), ([0; 4], 1));
+    screen.take(&wanted).await;
+
+    // The settings file gets an entry, and nothing of the map changes.
+    std::fs::create_dir_all(screen.path("Docs/.local/share")).unwrap();
+    screen.take(&marks(&["Docs", "Docs/.local"], &[])).await;
+    std::fs::create_dir(screen.path("Docs/.local/share/keyrings")).unwrap();
+    let both = marks(&["Docs", "Docs/.local"], &[]);
+    assert_eq!(counted(&screen.plan(&both).await), ([0; 4], 0, true));
 }

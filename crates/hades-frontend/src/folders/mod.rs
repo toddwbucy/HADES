@@ -115,8 +115,6 @@ struct View {
     max_file: u64,
     /// The places of the files that the last run could not read.
     failed: Vec<String>,
-    /// The entries of `not_mapped` that the page was given.
-    shown: HashSet<String>,
 }
 
 /// The folder screen of one home folder.
@@ -132,6 +130,7 @@ pub struct Folders<B> {
 struct Planned {
     id: String,
     marks: Marks,
+    seen: Vec<String>,
     print: [u8; 32],
 }
 
@@ -182,6 +181,10 @@ struct ListBody {
 #[serde(deny_unknown_fields)]
 struct PlanBody {
     marks: Marks,
+    /// The entries of `not_mapped` that this page was given. Of what the file
+    /// holds, only one of these is taken off when the marks lack it.
+    #[serde(default)]
+    seen: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -328,7 +331,12 @@ impl<B: MapBackend> Folders<B> {
     }
 
     /// The two lists as the settings file is to hold them.
-    fn lists(&self, marks: &Marks, saved: &Settings) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    fn lists(
+        &self,
+        marks: &Marks,
+        seen: &[String],
+        saved: &Settings,
+    ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
         let keys = Keys::of(&self.home)?;
         let private = self.private(saved)?;
         let mut mapped = marks.mapped.clone();
@@ -339,12 +347,10 @@ impl<B: MapBackend> Folders<B> {
             }
         }
         let mut not_mapped = marks.not_mapped.clone();
-        {
-            let view = held(&self.view);
-            for entry in &saved.not_mapped {
-                if !view.shown.contains(entry) && !not_mapped.contains(entry) {
-                    not_mapped.push(entry.clone());
-                }
+        let seen: HashSet<&String> = seen.iter().collect();
+        for entry in &saved.not_mapped {
+            if !seen.contains(entry) && !not_mapped.contains(entry) {
+                not_mapped.push(entry.clone());
             }
         }
         for entry in marks::key_entries(&self.home, &mapped) {
@@ -443,7 +449,6 @@ impl<B: MapBackend> Folders<B> {
             .filter(|entry| !keys_entry(entry))
             .cloned()
             .collect();
-        held(&self.view).shown = not_mapped.iter().cloned().collect();
 
         let mut missing: Vec<String> = mapped.iter().filter(|e| !real(e)).cloned().collect();
         let stale = |entry: &&String| {
@@ -596,14 +601,15 @@ impl<B: MapBackend> Folders<B> {
         })
     }
 
-    async fn plan(&self, marks: &Marks) -> Result<plan::Plan, Refused> {
+    async fn plan(&self, marks: &Marks, seen: &[String]) -> Result<plan::Plan, Refused> {
         if self.slot.running() {
             return Err(Refused::running());
         }
-        let computed = plan::compute(self, marks).await?;
+        let computed = plan::compute(self, marks, seen).await?;
         *held(&self.planned) = Some(Planned {
             id: computed.plan.plan.clone(),
             marks: computed.marks,
+            seen: computed.seen,
             print: computed.print,
         });
         Ok(computed.plan)
@@ -613,12 +619,12 @@ impl<B: MapBackend> Folders<B> {
     /// settings file. Nothing else is changed before the file is written.
     async fn start(&self, body: &IngestBody) -> Result<(Computed, Yes), Refused> {
         let claim = self.slot.claim().ok_or_else(Refused::running)?;
-        let (marks, print) = held(&self.planned)
+        let (marks, seen, print) = held(&self.planned)
             .as_ref()
             .filter(|planned| planned.id == body.plan)
-            .map(|planned| (planned.marks.clone(), planned.print))
+            .map(|planned| (planned.marks.clone(), planned.seen.clone(), planned.print))
             .ok_or_else(Refused::plan_old)?;
-        let computed = plan::compute(self, &marks).await?;
+        let computed = plan::compute(self, &marks, &seen).await?;
         if computed.print != print {
             return Err(Refused::plan_old());
         }
@@ -718,7 +724,7 @@ where
     apart(folders, move |folders, handle| {
         let work = async {
             let body: PlanBody = read(&body)?;
-            folders.plan(&body.marks).await
+            folders.plan(&body.marks, &body.seen).await
         };
         folders.answer(handle.block_on(work))
     })

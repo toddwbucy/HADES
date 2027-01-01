@@ -213,7 +213,8 @@
   async function askPlan() {
     const asked = state.asked;
     try {
-      const plan = await post('plan', {marks:state.marks});
+      // The server takes an entry off its file only when this page had it.
+      const plan = await post('plan', {marks:state.marks, seen:state.saved.not_mapped});
       if (asked !== state.asked) return;
       state.plan = plan;
       if (noticeFrom === 'plan') notice('');
@@ -221,8 +222,18 @@
       if (asked !== state.asked) return;
       if (error.code === 'RUNNING') return running();
       notice(error.message, 'plan');
+      if (error.code === 'MARK_MISSING') return showMissing();
     }
     renderBar();
+  }
+
+  /// A folder went away after this page loaded: ask which, and keep what is
+  /// marked here. The button of its line takes the mark off.
+  async function showMissing() {
+    const text = $('notice').textContent;
+    try { await loadMarks(true); } catch (error) { notice(error.message); return; }
+    notice(text, 'plan');
+    render();
   }
 
   function renderMissing() {
@@ -234,7 +245,11 @@
       button.setAttribute('aria-label', `Take the mark off ${place}`);
       button.disabled = locked();
       button.onclick = () => { notice(''); change(M.dropMarks(state.marks, place)); };
-      line.append(name(place), el('span', '', ' has a mark, but it is not there. '), button);
+      // Taking a mark off removes something only where the mark maps.
+      const maps = [...state.marks.mapped, ...state.marks.embedded]
+        .some(at => at === place || at.startsWith(`${place}/`));
+      const lose = maps ? ' Taking the mark off removes what was read of it.' : '';
+      line.append(name(place), el('span', '', ` has a mark, but it is not there. If it is on a disk that is not connected, connect it first.${lose} `), button);
       return line;
     }));
   }
@@ -350,6 +365,7 @@
         await running();
       } else {
         notice(error.message);
+        if (error.code === 'MARK_MISSING') await showMissing();
         render();
         $('ingest').focus();
       }
@@ -434,6 +450,14 @@
 
   async function loadMarks(keep) {
     const answer = await post('marks');
+    if (keep) {
+      // An entry that this page did not have yet joins its marks, so that it
+      // has a line and a button. One that the person took off stays off.
+      const had = state.saved?.not_mapped || [];
+      const fresh = answer.marks.not_mapped.filter(place => answer.missing.includes(place)
+        && !had.includes(place) && !state.marks.not_mapped.includes(place));
+      if (fresh.length) state.marks = {...state.marks, not_mapped:[...state.marks.not_mapped, ...fresh]};
+    }
     state.saved = answer.marks;
     if (!keep) state.marks = answer.marks;
     state.missing = answer.missing;

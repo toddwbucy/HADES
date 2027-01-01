@@ -107,14 +107,23 @@
   }
 
   const removed = plan => plan.remove.unmapped + plan.remove.not_embedded;
-  const hasWork = plan => !!(plan.map.add || plan.map.take_off || plan.embed.files || removed(plan));
+  const hasWork = plan => {
+    const {add, take_off, files, files_off, other} = plan.map;
+    return !!(add || take_off || files || files_off || other || plan.save || plan.embed.files || removed(plan));
+  };
 
   /// `changed`: the marks of the page differ from the saved ones.
   function todo(plan, changed) {
     if (!hasWork(plan)) return changed ? 'To do: save your marks. Nothing else changes.' : 'Nothing to do.';
+    const {add, take_off, files, files_off, other} = plan.map;
+    const both = (folders, names) => [folders, names].filter(Boolean).join(' and ');
+    const on = both(add ? count(add, 'folder') : '', files ? count(files, add ? 'file' : 'new file') : '');
+    const off = both(take_off ? count(take_off, 'folder') : '', files_off ? count(files_off, 'file') : '');
     const parts = [
-      plan.map.add ? `map ${count(plan.map.add, 'folder')}` : '',
-      plan.map.take_off ? `take ${count(plan.map.take_off, 'folder')} off the map` : '',
+      on ? `map ${on}` : '',
+      off ? `take ${off} off the map` : '',
+      !on && !off && other ? 'update the map' : '',
+      !on && !off && !other && plan.save ? 'save your marks' : '',
       plan.embed.files ? `embed up to ${count(plan.embed.files, 'file')} (${size(plan.embed.bytes)})` : 'embed nothing',
       removed(plan) ? `remove what was read of ${count(removed(plan), 'file')}` : 'remove nothing',
     ];
