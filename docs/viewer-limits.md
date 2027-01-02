@@ -16,6 +16,7 @@ smaller one counts.
 | A search | 10 hits, and a text of at most 2,048 bytes |
 | The neighbors of a node | 100 connections, counted as the endpoint sends them |
 | The text of a document or file | 1,000 passages |
+| An original PDF | 256 MiB, and two are read at one time. Its SHA-256 must be the one of the file that Ingest read |
 | Embedding vectors | never sent to the page |
 | After SIGINT or SIGTERM | answers under way get 3 seconds, then the process ends with code 0. While an Ingest runs it first waits for the run to end, which it does before its next request to the endpoint |
 

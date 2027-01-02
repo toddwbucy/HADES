@@ -244,7 +244,7 @@ Errors follow OpenAI's error envelope:
     "message": "human-readable description",
     "type": "invalid_request_error" | "server_error",
     "param": "task" | "input" | null,
-    "code": "PE_INVALID_TASK" | "PE_DIMENSION_MISMATCH" | ...
+    "code": "PE_INVALID_TASK" | "PE_INVALID_INPUT" | ...
   }
 }
 ```
@@ -262,8 +262,18 @@ PE-API-specific error codes:
 | `PE_INPUT_IMAGES_LENGTH_MISMATCH` | 400 | `len(images) != input_count`, where `input_count = 1` if `input` is a string, else `len(input)` |
 | `PE_INPUT_TOO_LARGE` | 400 | An input exceeds `max_seq_length`. Backends MUST refuse rather than truncate, and SHOULD name the input's index, its token count and the ceiling, so a client can pre-chunk to a known target instead of probing |
 | `PE_REQUEST_TOO_LARGE` | 413 | The request body is larger than the backend reads. The reference backend reads 64 MiB (`HADES_EMBEDDER_MAX_BODY_BYTES`). Send fewer inputs in one request |
-| `PE_MODEL_NOT_LOADED` | 503 | Model is unloaded (e.g., idle-timeout); retry after warm-up |
+| `PE_INVALID_INPUT` | 400 | Empty input, too many images, `late_chunk` together with images, or chunk parameters that fit no text |
+| `PE_INVALID_BATCH_SIZE` | 400 | `batch_size` is negative |
+| `PE_INVALID_BOUNDARIES` | 400 | `late_chunk.boundaries` with more than one input |
+| `PE_INVALID_REQUEST` | 422 | The body does not match the schema of the request |
+| `PE_BACKEND_ERROR` | 500 | The backend failed for another reason |
+| `PE_SERVICE_CLOSING` | 503 | The service is shutting down |
+| `PE_MODEL_NOT_LOADED` | 503 | Model is unloaded, for a backend that refuses until it is warm. The reference backend loads the model and answers, and never sends this |
 | `PE_BACKEND_OOM` | 503 | GPU OOM on this batch; retry with smaller batch or wait |
+
+The verified service (`services/embedding/verified_http.py`) adds three: `PE_RECEIPT_MISMATCH`
+(409, the model's identity changed), `PE_PASSAGE_PLAN_LIMIT` (400) and
+`PE_UNSUPPORTED_CAPABILITY` (400, no late passages).
 
 ### Structured size refusals
 
@@ -275,26 +285,11 @@ Clients prefer the structured count and retain sentence parsing for older server
 These additive fields do not change HTTP status 400 or the refusal code.
 
 
-## Cohort identity (sketched, deferred to v1.1)
+## Cohort identity
 
-A `cohort` field on the response is reserved for v1.1+. Its purpose is to enable forensic and cross-corpus queries to verify that two vector sets are geometrically comparable before running similarity operations.
-
-```jsonc
-// v1.1 response (sketched, not implemented in v1.0):
-{
-  // ... v1.0 fields ...
-  "cohort": {
-    "model": "jinaai/jina-embeddings-v4",
-    "model_revision": "<HF model revision SHA>",
-    "lora_adapter": "retrieval",
-    "tokenizer_hash": "<hash>",
-    "fa2_kernel_version": "<candle-flash-attn build identifier>",
-    "precision": "bf16"
-  }
-}
-```
-
-Concrete shape lands once HADES's forensic / multi-cohort query work begins (see `project_weaver_embedder_cohort_pin.md`). v1.0 backends should record the equivalent metadata internally; surfacing it on the wire is v1.1.
+A `cohort` field on the response is reserved and not sent. A stored row names its model in
+`model` and `model_hash`. A managed database binds the exact model files by a receipt: see
+[Embedding identity](specs/embedding-identity-contract.md).
 
 ## Implementation requirements
 
@@ -335,14 +330,6 @@ Clients consuming the late-chunked shape are expected to use a PE-API-aware clie
 ## Reference implementation
 
 The FastAPI service at `services/embedding/http_server.py` is the v1.1 reference implementation. The Rust client at `crates/hades-core/src/persephone/embedding.rs` is the v1.1 reference consumer. Both are normative for behavior questions not resolved by this spec.
-
-## Future direction
-
-- **v1.1:** add `cohort` field to response (concrete shape).
-- **v1.2:** streaming responses for very-long-document embedding (reduces TTFB on >100k-token inputs).
-- **v2:** consider whether the token budget should move to the server. Clients currently pre-window long documents against a hardcoded character estimate of the token ceiling, because only the server knows its own `MAX_TOKENS` and owns the tokenizer. Exposing the budget, or doing the windowing server-side, removes a constant that has already been wrong once.
-
-The v1.0 roadmap asked whether the chunk-array shape should split onto a separate path so `/v1/embeddings` could stay strictly OpenAI-compatible. v1.1 settles it a different way: the two shapes share the path and the request selects between them, so an OpenAI client keeps working as long as it does not ask for late chunking.
 
 ## Known gaps in the reference implementation
 

@@ -1,7 +1,7 @@
 # Codebase Graph Ontology Specification
 
 **Status:** v2.0 — implemented
-**Date:** 2026-04-06
+**Date:** 2026-04-06, sections 2, 4, 5 and 6 checked against the code on 2027-01-02
 **Scope:** ArangoDB schema for `codebase ingest` — collections, document contracts, edge definitions, named graph, indices
 **Relates to:** task_149770 (Codebase schema ontology)
 
@@ -47,9 +47,11 @@ Edge collections:
 Orphan collections: [codebase_chunks, codebase_embeddings]
 ```
 
-**Why a named graph?** ArangoDB's graph traversal API (`FOR v, e IN 1..N OUTBOUND/INBOUND`) requires either a named graph or explicit edge collection lists. A named graph also enforces that `_from`/`_to` point only to declared vertex collections — preventing stale references to deleted documents or cross-ontology leaks (e.g., an edge accidentally pointing into an unrelated document collection in the same database).
+**Why a named graph?** ArangoDB's graph traversal (`FOR v, e IN 1..N OUTBOUND/INBOUND`) requires either a named graph or explicit edge collection lists.
 
-**Why separate edge collections?** Each collection carries its own `_from`/`_to` constraint. ArangoDB rejects a `codebase_defines_edges` document with `_from` pointing to `codebase_symbols` — the graph enforces directionality at insert time. Separate collections also align with the NL graph convention (22 edge collections, collection name = RGCN relation type) and enable collection-level skipping during random walks in `hades-prefetch`.
+**Why separate edge collections?** The collection name is the relation, so a traversal or a training run picks relations by naming collections, and `hades-prefetch` can skip a whole collection during random walks.
+
+**What ArangoDB enforces.** The `_from` and `_to` lists above are checked only for writes through ArangoDB's graph API. Ingest writes its edges through the document API, which checks only that an edge has both fields. `hades codebase validate` is what checks the lists (section 11).
 
 **Why orphan collections?** Chunks and embeddings are not vertices in the traversal graph. They are accessed by key lookup from file/symbol context, not by edge traversal. Including them as vertices would bloat traversal queries with irrelevant hops.
 
@@ -112,9 +114,9 @@ The `lang_kind` field on symbol documents preserves the original AST classificat
 | `lang_kind` | Primitive (`kind`) | Languages |
 |-------------|-------------------|-----------|
 | `function` | `callable` | Rust, Python, C/C++/CUDA |
-| `method` | `callable` | Python |
+| `method`, `constructor` | `callable` | language servers |
 | `macro` | `callable` | Rust |
-| `struct` | `type` | Rust |
+| `struct` | `type` | Rust, C/C++/CUDA, Go |
 | `enum` | `type` | Rust, C/C++/CUDA |
 | `trait` | `type` | Rust |
 | `class` | `type` | Python, C++/CUDA |
@@ -135,14 +137,20 @@ One document per ingested source file. Primitive kind: `file`. The primary verte
 
 | Field | Type | Required | Source | Description |
 |-------|------|----------|--------|-------------|
-| `_key` | string | yes | `keys::file_key(rel_path)` | Normalized path: `.` and `/` replaced with `_` |
+| `_key` | string | yes | `keys::scoped_file_key(root, rel_path)` | See *Key Generation* below |
+| `file_key_version` | integer | yes | ingest | `2`, the shape of the key |
+| `ingest_root` | string | yes | ingest | The root that the path is relative to. For a file read through a home map, a folder key (section 8.1) |
+| `home_file` | string | no | ingest | Key of the row in `home_files`, for a file read through a home map |
+| `source_git` | object | yes | ingest | The repository state seen at ingest, or `null` |
+| `content_hash` | string | yes | ingest | Hash of the whole source. An unchanged one is skipped on the next ingest |
+| `relationships_pending` | boolean | yes | ingest | `true` until the relationship stage is done for the file |
 | `path` | string | yes | ingest | Relative path from project root (e.g., `src/lib.rs`) |
 | `rel_path` | string | yes | ingest | Same relative path on every analysis tier (#172) |
-| `language` | string | yes | ingest | Language identifier: `"rust"`, `"python"`, `"go"`, `"typescript"`, `"javascript"`, `"java"`, `"c"`, `"cpp"` |
+| `language` | string | yes | ingest | Language identifier, such as `"rust"`, `"python"` or `"cpp"` |
 | `kind` | string | yes | ingest | Always `"file"` — the graph semantic primitive |
 | `status` | string | yes | ingest | Processing status: `"PROCESSED"` |
 | `ingested_at` | string | yes | ingest | ISO 8601 timestamp of last ingest |
-| `symbol_hash` | string | yes | ingest | SHA-256 hex digest of sorted symbol names — used for incremental skip |
+| `symbol_hash` | string | yes | ingest | Digest of the symbol names. The incremental skip uses `content_hash` |
 | `symbol_count` | integer | yes | ingest | Number of symbols extracted from this file |
 | `chunk_count` | integer | yes | ingest | Number of text chunks produced |
 | `embedding_count` | integer | yes | ingest | Number of embeddings stored (0 if embedder unavailable) |
@@ -178,12 +186,10 @@ complexity measurements. Existing unchanged rows require re-ingestion with
 #### Key Generation
 
 ```text
-file_key("src/lib.rs")           → "src_lib_rs"
-file_key("core/models.py")      → "core_models_py"
-file_key("tests/test_config.rs") → "tests_test_config_rs"
+scoped_file_key(root, "src/lib.rs")  → "f2_src_lib_rs__<64 hex digits>"
 ```
 
-Rule: replace all `.` and `/` characters with `_`. No version stripping. No hashing — keys are human-readable.
+`f2_`, then the first 32 characters of the path with everything but ASCII letters, digits, `_` and `-` replaced by `_`, then the SHA-256 of the root and the path. The digest is the identity and the readable part is for people. The same path under two roots gives two keys. Rows from before version 2 have the path alone as the key, such as `src_lib_rs`.
 
 ---
 
@@ -193,7 +199,7 @@ One document per code symbol. Only primitives get symbol documents: `module`, `t
 
 | Field | Type | Required | Source | Description |
 |-------|------|----------|--------|-------------|
-| `_key` | string | yes | `keys::symbol_key(file_key, qualified_name)` | Deterministic: `{file_key}__{readable}__{hash8}` |
+| `_key` | string | yes | `keys::symbol_key(file_key, qualified_name, start_line)` | Deterministic: `{file_key}__{readable}__{hash8}` |
 | `name` | string | yes | all | Bare symbol name (e.g., `new`, `Config`, `MyClass`) |
 | `qualified_name` | string | yes | all | Fully qualified name (e.g., `Config::new`, `MyModule.MyClass`) |
 | `kind` | string | yes | all | Graph semantic primitive: `"module"`, `"type"`, `"callable"`, `"value"` |
@@ -202,42 +208,34 @@ One document per code symbol. Only primitives get symbol documents: `module`, `t
 | `file_path` | string | yes | all | Relative path (denormalized for query convenience) |
 | `start_line` | integer | yes | all | 1-indexed start line |
 | `end_line` | integer | yes | all | 1-indexed end line (inclusive) |
-| `visibility` | string | no | LSP, syn | Language-specific exported/private visibility |
-| `signature` | string | no | LSP, libclang | Full type signature (e.g., `fn new(config: &Config) -> Self`) |
+| `visibility` | string | no | LSP | Language-specific exported/private visibility |
+| `signature` | string | no | LSP | Full type signature (e.g., `fn new(config: &Config) -> Self`) |
 | `parent_symbol` | string | no | LSP | Enclosing symbol or Go receiver name |
 | `impl_trait` | string | no | rust-analyzer | Trait being implemented (e.g., `Display` for `impl Display for Config`) |
 | `is_pyo3` | boolean | no | rust-analyzer | `true` if exposed to Python via `#[pyfunction]`/`#[pymethods]` |
 | `is_ffi` | boolean | no | rust-analyzer | `true` if exposed via `extern "C"` or `#[no_mangle]` |
 | `is_unsafe` | boolean | no | rust-analyzer | `true` if declared `unsafe` |
-| `is_async` | boolean | no | all | `true` if declared `async` |
 | `derives` | string[] | no | rust-analyzer | Derive macro names (e.g., `["Debug", "Clone", "Serialize"]`) |
 | `python_name` | string | no | rust-analyzer | PyO3 `#[pyo3(name = "...")]` override |
-| `decorators` | string[] | no | python | Python decorator names (e.g., `["staticmethod", "property"]`) |
-| `docstring` | string | no | python | First line of docstring |
-| `bases` | string[] | no | python | Base classes (e.g., `["BaseModel", "ABC"]`) |
-| `parameters` | string[] | no | python | Function parameter names |
-| `metadata` | object | no | all | Analyzer-specific data. libclang records `usr`, `signature`, template flags, qualified name, analyzer, and analysis tier here. |
+| `metadata` | object | no | syn, Python, libclang, Tree-sitter | What the first pass found, and where `is_async`, `decorators`, `docstring`, `bases` and `parameters` of a Python symbol are, and `visibility` of a Rust one that no language server read. libclang records `usr`, `signature`, template flags, qualified name, analyzer, and analysis tier here. |
 | `analysis_tier` | string | yes | analyzer dispatch | Fidelity tier; Tree-sitter symbols are always `"structural"` |
 | `analyzer` | string | yes | analyzer dispatch | Artifact producer |
-| `source` | string | no | all | Extraction provenance: `"syn"`, `"rust-analyzer"`, `"gopls"`, `"python-ast"`, `"libclang"` |
-| `analyzed_at` | string | no | all | ISO 8601 timestamp of extraction |
+| `analyzed_at` | string | no | LSP | ISO 8601 timestamp of the language server pass |
 
 #### Key Generation
 
 ```text
-symbol_key("src_lib_rs", "Config::new")
-  → readable: "Config__new"
-  → hash8:    SHA-256("Config::new")[:8]
-  → result:   "src_lib_rs__Config__new__a1b2c3d4"
+symbol_key(file_key, "Config::new", 12)
+  → "{file_key}__Config__new__{8 hex digits}"
 ```
 
-The hash suffix prevents collisions from lossy normalization (e.g., `Vec<T>` and `Vec_T_` would produce the same readable prefix but different hashes).
+The eight digits come from a hash of the qualified name and the start line. The name keeps `Vec<T>` apart from `Vec_T_`, and the line keeps apart two symbols with one qualified name in one file (#148). So the key changes when a symbol moves to another line. The readable part is cut where the key would pass ArangoDB's 254 bytes.
 
 #### Enrichment Protocol
 
 Symbols may be written twice during a single ingest run:
 
-1. **First pass (syn/AST):** Creates the document with `name`, `qualified_name`, `kind`, `lang_kind`, `file_key`, `file_path`, `start_line`, `end_line`, and language-specific metadata. Sets `source: "syn"` or `source: "python-ast"`. Syn produces qualified names from AST context — methods inside `impl Foo` get `qualified_name: "Foo::bar"`, not bare `"bar"`.
+1. **First pass (syn, Python, libclang or Tree-sitter):** Creates the document with its names, kinds, lines and `metadata`, and with `analysis_tier` and `analyzer`. Methods inside `impl Foo` get `qualified_name: "Foo::bar"`, not bare `"bar"`.
 
 2. **Second pass (language server):** Rust-analyzer or gopls overwrites matching fallback symbols with semantic signatures and parent/receiver metadata, then adds resolved call and implementation edges. Go interface satisfaction is resolved from interface methods to concrete receiver methods.
 
@@ -270,7 +268,9 @@ source identities remain resolver targets when their own semantic analysis fails
 
 The run fails on incomplete enrichment unless `codebase ingest
 --allow-analysis-downgrade` explicitly accepts it. Acceptance does not erase
-failure diagnostics. Unified `ingest` and MCP have no such override in this change.
+failure diagnostics. `hades ingest` has `--allow-degraded-enrichment` for it, and MCP
+`ingest_start` has `allow_degraded_enrichment`
+([details](daemon-protocol.md#explicit-degraded-enrichment-179-185)).
 
 Source macro definitions are identified before requesting call hierarchy. Only
 positive rust-analyzer evidence permits NoCalls with reason `cfg_inactive`: an
@@ -296,6 +296,7 @@ One document per text chunk. Chunks are contiguous spans of source code text, pr
 | `_key` | string | yes | `{file_key}_chunk_{index}` |
 | `file_key` | string | yes | References parent `codebase_files._key` |
 | `chunk_index` | integer | yes | 0-indexed position within the file |
+| `parent_chunk_index` | integer | yes | The chunk that this one was split from, where a chunk was too long for the embedder |
 | `total_chunks` | integer | yes | Total chunk count for this file |
 | `text` | string | yes | The chunk text content |
 | `start_char` | integer | yes | Byte offset from start of file |
@@ -308,14 +309,11 @@ The `symbols` field is populated during ingest via interval intersection in Rust
 
 Empty array `[]` is valid for module-level gap chunks (inter-definition code, trailing content) that contain no named symbol definitions.
 
-Rust-analyzer is a post-pass that enriches symbol documents only. Chunk documents reference syn-extracted symbol keys, which are deterministic and stable. The keys are identical across both passes because both derive from the same `qualified_name`.
+Rust-analyzer is a post-pass that enriches symbol documents only. The keys in `symbols` match in both passes, because both derive them from the same qualified name and start line.
 
 #### Key Generation
 
-```text
-chunk_key("src_lib_rs", 0)  → "src_lib_rs_chunk_0"
-chunk_key("src_lib_rs", 3)  → "src_lib_rs_chunk_3"
-```
+`{file_key}_chunk_{index}`, by `keys::chunk_key`.
 
 ---
 
@@ -329,15 +327,17 @@ One document per embedding vector. Each embedding corresponds to one chunk.
 | `chunk_key` | string | yes | References parent `codebase_chunks._key` |
 | `file_key` | string | yes | References grandparent `codebase_files._key` (denormalized) |
 | `embedding` | float[] | yes | Vector of dimension `dimension` |
-| `model` | string | yes | Model identifier (e.g., `"jina-embeddings-v3"`) |
-| `model_hash` | string | yes | Hash of model weights — used to detect stale embeddings after model changes |
+| `model` | string | yes | The model name that the embedder reported |
+| `model_hash` | string | yes | SHA-256 of the model name, not of its weights |
 | `dimension` | integer | yes | Vector dimension (e.g., `2048`) |
+| `chunk_index` | integer | yes | Position of the chunk in the file |
+| `parent_chunk_index` | integer | yes | As on the chunk |
+| `window_tokens` | integer | yes | Token window that the embedder had |
+| `embedding_window` | object | yes | Where the chunk lay in its window, or `null` |
 
 #### Key Generation
 
-```text
-embedding_key("src_lib_rs_chunk_0")  → "src_lib_rs_chunk_0_emb"
-```
+`{chunk_key}_emb`, by `keys::embedding_key`.
 
 ---
 
@@ -352,16 +352,12 @@ Four edge collections, one per relation type. The collection name IS the relatio
 | `_key` | string | yes | Deterministic: `keys::edge_key(from, kind, to)` |
 | `_from` | string | yes | Source vertex ID |
 | `_to` | string | yes | Target vertex ID |
+| `analysis_tier`, `analyzer` | string | no | Which analyzer found the relation. Import edges and Python call edges may lack them |
+| `resolution` | string | no | `"semantic"` or `"syntactic"`. Re-ingest keeps semantic edges by their own rules (section 8.1) |
 
 #### Edge Key Generation
 
-```text
-edge_key("src_lib_rs", "defines", "src_lib_rs__Config__new__e5f6a7b8")
-  → from_prefix: "src_lib_rs" (first 20 chars)
-  → to_prefix:   "src_lib_rs__Config__" (first 20 chars)
-  → hash8:       SHA-256("src_lib_rs|defines|src_lib_rs__Config__new__e5f6a7b8")[:8]
-  → result:      "src_lib_rs__________defines__src_lib_rs__Config____a1b2c3d4"
-```
+`{first 20 characters of from}__{kind}__{first 20 characters of to}__{8 hex digits}`, by `keys::edge_key`. The digits are from a SHA-256 of `from|kind|to`, whole.
 
 Deterministic keys enable idempotent re-runs — re-ingesting the same codebase produces the same edge keys, allowing `overwrite: true` without duplication. The `kind` parameter remains in `edge_key()` to ensure the same `(from, to)` pair in different collections produces different keys.
 
@@ -380,18 +376,7 @@ Deterministic keys enable idempotent re-runs — re-ingesting the same codebase 
 | Metadata Field | Type | Required | Description |
 |---------------|------|----------|-------------|
 | `file_path` | string | yes | Relative path (denormalized) |
-| `symbol_name` | string | yes | Bare symbol name |
-
-**Example:**
-```json
-{
-  "_key": "src_lib_rs__________defines__src_lib_rs__Config____a1b2c3d4",
-  "_from": "codebase_files/src_lib_rs",
-  "_to": "codebase_symbols/src_lib_rs__Config__new__e5f6a7b8",
-  "file_path": "src/lib.rs",
-  "symbol_name": "new"
-}
-```
+| `symbol_name` | string | yes | The symbol's `name` |
 
 ---
 
@@ -409,23 +394,25 @@ Deterministic keys enable idempotent re-runs — re-ingesting the same codebase 
 |---------------|------|----------|-------------|
 | `caller` | string | yes | Caller's qualified name |
 | `callee` | string | yes | Callee's qualified name |
+| `source_path`, `target_path` | string | no | The two files. On edges that a language server did not write |
 
 ---
 
 ### 5.3 `codebase_implements_edges`
 
-**Semantics:** A callable implements a trait method or interface.
+**Semantics:** A Rust method points to the trait it is implemented for, and a Go method to the interface it satisfies.
 
 | Constraint | Value |
 |-----------|-------|
-| `_from` | `codebase_symbols/{impl_method_key}` |
-| `_to` | `codebase_symbols/{trait_method_key}` |
+| `_from` | `codebase_symbols/{implementing symbol}` |
+| `_to` | `codebase_symbols/{trait or interface symbol}` |
 | Cardinality | N:M |
 
-| Metadata Field | Type | Required | Description |
+| Metadata Field | Type | Written for | Description |
 |---------------|------|----------|-------------|
-| `implementor` | string | yes | Implementing type's qualified name |
-| `trait_name` | string | yes | Trait's qualified name |
+| `implementor` | string | Rust | The method's qualified name |
+| `trait` | string | Rust | The trait's name |
+| `interface` | string | Go | The interface's qualified name |
 
 ---
 
@@ -441,7 +428,8 @@ Deterministic keys enable idempotent re-runs — re-ingesting the same codebase 
 
 The `_to` target depends on resolution success:
 - **Resolved:** Points to the specific symbol in `codebase_symbols`
-- **Unresolved:** Falls back to the file in `codebase_files` (module-level import)
+- **Only the file is known** (Python): points to the file in `codebase_files`, with `resolved: false`
+- **Neither is known,** such as an external package, or a Rust `use` that ends in `*`: no edge
 
 | Metadata Field | Type | Required | Description |
 |---------------|------|----------|-------------|
@@ -451,7 +439,7 @@ The `_to` target depends on resolution success:
 | `use_path` | string | no | Rust: full use path (e.g., `crate::config::Config`) |
 | `module_path` | string | no | Python: module path (e.g., `core.config`) |
 | `resolved` | boolean | yes | Whether the import resolved to a specific symbol |
-| `style` | string | no | Import style: `"use"`, `"from_import"`, `"import"`, `"wildcard"` |
+| `style` | string | no | Import style: `"use"`, `"from_import"`, `"import"` |
 
 ---
 
@@ -463,8 +451,6 @@ The following edge types from the initial implementation are **removed from the 
 |-----------------|-------------|-----------|
 | `pyo3_exposes` | `codebase_symbols.is_pyo3: true` | Self-referential edge (`_from == _to`) has zero traversal value. The information is a property of the symbol, not a relationship between symbols. |
 | `ffi_exposes` | `codebase_symbols.is_ffi: true` | Same rationale. |
-
-**Migration path:** If cross-language bridging is needed later (e.g., Rust symbol → Python symbol mapping), a new edge collection `codebase_bridges_edges` should be introduced with `_from` in the Rust symbol and `_to` in a Python-side symbol — a real relationship with traversal value.
 
 ---
 
@@ -495,22 +481,7 @@ These are created automatically and do not need explicit creation:
 | `codebase_implements_edges` | `[_from]`, `[_to]` | edge index | Automatic for edge collections |
 | `codebase_imports_edges` | `[_from]`, `[_to]` | edge index | Automatic for edge collections |
 
-### 6.3 Index Creation
-
-```javascript
-// Chunks: lookup by parent file
-db.codebase_chunks.ensureIndex({ type: "persistent", fields: ["file_key"], name: "idx_chunks_file_key" });
-// Chunks: reverse symbol lookup (array index)
-db.codebase_chunks.ensureIndex({ type: "persistent", fields: ["symbols[*]"], name: "idx_chunks_symbols" });
-
-// Embeddings: lookup by parent file and parent chunk
-db.codebase_embeddings.ensureIndex({ type: "persistent", fields: ["file_key"], name: "idx_embeddings_file_key" });
-db.codebase_embeddings.ensureIndex({ type: "persistent", fields: ["chunk_key"], name: "idx_embeddings_chunk_key" });
-
-// Symbols: lookup by parent file and by primitive kind
-db.codebase_symbols.ensureIndex({ type: "persistent", fields: ["file_key"], name: "idx_symbols_file_key" });
-db.codebase_symbols.ensureIndex({ type: "persistent", fields: ["kind"], name: "idx_symbols_kind" });
-```
+Code ingest ensures the six on every run (`ensure_indices`, `crates/hades-cli/src/commands/codebase_ingest.rs`). `config/schemas/codebase.yaml` also declares lookup indexes on `file_key` for the edge collections, and the last step of a tree ingest may build a [vector index](daemon-protocol.md#the-vector-index-step-of-a-tree-ingest-s32).
 
 ---
 
@@ -531,11 +502,10 @@ Creation order matters: vertex collections must exist before the named graph is 
 
 ### 7.2 Incremental Ingest
 
-Documents use `overwrite: true` (ArangoDB `REPLACE` semantics). This means:
-- Re-ingesting the same file replaces its document entirely
-- Stale embeddings are explicitly deleted before new ones are written
+A file whose `content_hash` is unchanged is skipped. For a changed one:
+- Its document is replaced entirely
+- Its symbols, chunks and embeddings are deleted and written again, in one transaction (section 8.1)
 - Edge documents with the same `_key` (deterministic from `edge_key()`) are replaced
-- New symbols overwrite old symbols for the same key
 
 ### 7.3 Deletion Cascade
 
@@ -768,8 +738,8 @@ For a database hosting the codebase graph, `relation_order` should include the f
 relation_order: [
     "codebase_defines_edges",      // 0
     "codebase_calls_edges",        // 1
-    "codebase_implements_edges",   // 2
-    "codebase_imports_edges",      // 3
+    "codebase_imports_edges",      // 2
+    "codebase_implements_edges",   // 3
     // ...other domain edge collections appended after
 ]
 ```
@@ -801,13 +771,13 @@ These invariants must hold after any ingest run completes successfully:
 10. Every `codebase_implements_edges._from` and `._to` are in `codebase_symbols`
 11. Every `codebase_imports_edges._from` is in `codebase_files`; `._to` is in `codebase_symbols` or `codebase_files`
 
-Note: invariants 8–11 are enforced by ArangoDB's named graph vertex constraints at insert time.
+Note: nothing enforces invariants 8–11 at insert time (section 2). `hades codebase validate` checks them.
 
 ### Uniqueness Invariants
 
 12. No two documents in any collection share the same `_key`
 13. Edge keys are deterministic: the same `(from, kind, to)` triple always produces the same `_key`
-14. Symbol keys are deterministic: the same `(file_key, qualified_name)` pair always produces the same `_key`
+14. Symbol keys are deterministic: the same `(file_key, qualified_name, start_line)` always produces the same `_key`
 
 ### Primitive Invariants
 
@@ -849,7 +819,7 @@ codebase_graph (Named Graph)
 |-----------|------|----|---------------|-------------|
 | `codebase_defines_edges` | file | symbol | 1 per symbol | syn/AST extraction |
 | `codebase_calls_edges` | callable | callable | 0..N per callable | language server / structural resolver |
-| `codebase_implements_edges` | callable | type or callable | 0..N per implementation | rust-analyzer / gopls |
+| `codebase_implements_edges` | callable | type | 0..N per implementation | rust-analyzer / gopls |
 | `codebase_imports_edges` | file | symbol or file | 0..N per import stmt | import resolution |
 
 ### Index Summary
@@ -887,7 +857,7 @@ rather than baked into the framework):
 ### Traverse all symbols defined in a file
 
 ```aql
-FOR v, e IN 1 OUTBOUND "codebase_files/src_lib_rs"
+FOR v, e IN 1 OUTBOUND "codebase_files/<file key>"
   codebase_defines_edges
   RETURN { symbol: v.qualified_name, kind: v.kind, lang_kind: v.lang_kind, line: v.start_line }
 ```
@@ -895,7 +865,7 @@ FOR v, e IN 1 OUTBOUND "codebase_files/src_lib_rs"
 ### Find all callers of a callable
 
 ```aql
-FOR v, e IN 1 INBOUND "codebase_symbols/src_lib_rs__Config__new__a1b2c3d4"
+FOR v, e IN 1 INBOUND "codebase_symbols/<symbol key>"
   codebase_calls_edges
   RETURN { caller: v.qualified_name, file: v.file_path }
 ```
@@ -903,7 +873,7 @@ FOR v, e IN 1 INBOUND "codebase_symbols/src_lib_rs__Config__new__a1b2c3d4"
 ### Cross-file import chain (2 hops)
 
 ```aql
-FOR v, e, p IN 1..2 OUTBOUND "codebase_files/src_main_rs"
+FOR v, e, p IN 1..2 OUTBOUND "codebase_files/<file key>"
   codebase_imports_edges
   RETURN { target: v.qualified_name OR v.path, depth: LENGTH(p.edges) }
 ```
@@ -941,7 +911,7 @@ FOR chunk_key IN @top_k_chunk_keys
 ### Full graph walk (all edge types)
 
 ```aql
-FOR v, e, p IN 1..3 ANY "codebase_files/src_lib_rs"
+FOR v, e, p IN 1..3 ANY "codebase_files/<file key>"
   GRAPH "codebase_graph"
   RETURN { vertex: v._key, kind: v.kind, depth: LENGTH(p.edges) }
 ```
@@ -960,4 +930,4 @@ FOR v, e, p IN 1..3 ANY "codebase_files/src_lib_rs"
 | D6 | `type` field on edge documents | Removed | Collection name IS the relation type. One source of truth. |
 | D7 | `edge_key()` keeps `kind` param | Yes | Deterministic key stability. Same `(from, to)` pair in different collections must produce different keys. |
 | D8 | Import `style` field | Added to `codebase_imports_edges` metadata | Low cost, enables dependency analysis granularity. |
-| D9 | Embedding model hash | Yes — add `model_hash` to `codebase_embeddings` | Daemon holds active hash in memory via Persephone handshake. Incremental skip filters on both `symbol_hash` and `model_hash`. Enables selective re-embedding on model change without full re-ingest. |
+| D9 | Embedding model hash | Yes — add `model_hash` to `codebase_embeddings` | Names the model that a vector came from. The incremental skip does not read it, so a change of model needs `--force`. |

@@ -1,6 +1,6 @@
 # Database embedding profiles: audit and implementation plan
 
-Status: proposed design for review; no production behavior is changed.
+Status: design of 2026-10-19, built since (`crates/hades-core/src/embedding_profile`).
 Issues: [#215](https://github.com/toddwbucy/HADES/issues/215) (this audit) and
 [#225](https://github.com/toddwbucy/HADES/issues/225) (implementation).
 

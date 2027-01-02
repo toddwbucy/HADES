@@ -1,8 +1,7 @@
 # Design: proxy-only ArangoDB access (plan step s12b)
 
-Status: design for the operator's approval. Nothing here is built yet.
-Implementation starts after approval, in two repositories: arango-unix-proxy
-and HADES.
+Status: built. The text below is the design as it was approved. To run it, read
+[Proxy-only ArangoDB](../../deploy/systemd/README.md#proxy-only-arangodb).
 
 Decisions marked **Planner's call** were made by the planner after a builder
 check of this design. They are not open questions, but the operator should

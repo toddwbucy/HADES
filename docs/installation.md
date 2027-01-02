@@ -15,11 +15,8 @@ works on a fresh host. Review service users, supplementary groups, filesystem
 paths, and model configuration for the destination machine before enabling units.
 Run commands below from the repository root unless a step says otherwise.
 
-For the first verified installation outside Olympus, see the
-[ThinkPad installation record](archive/installation-thinkpad.md). It records CachyOS
-source-build prerequisites, local service configuration, GPU measurements, and
-successful ingestion/retrieval checks. It is a machine-specific record to use
-when developing a portable installation recipe.
+A worked installation on CachyOS, from 2026, is a
+[record in the archive](archive/installation-thinkpad.md). It is for that one machine.
 
 ## 0. Prerequisites
 

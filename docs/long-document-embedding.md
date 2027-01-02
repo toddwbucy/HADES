@@ -14,9 +14,8 @@ chunking:
     max_window_tokens: null
 ```
 
-These are installation-wide settings today. The
-[per-database profile audit and plan](specs/database-embedding-profiles.md)
-addresses #215 and proposes the implementation sequence for #225.
+These are installation-wide settings. A managed database has its own policy, bound when it
+is set up ([profiles](specs/database-embedding-profiles.md)).
 The opt-in requires a backend implementing HADES's `late_chunk.boundaries`
 extension. Unsupported or malformed responses fail explicitly.
 

@@ -3,8 +3,8 @@
 This internal [#225](https://github.com/toddwbucy/HADES/issues/225) slice makes
 `ProfiledDocuments::prepare` obtain a verified token plan before embedding.
 `DocumentInput` accepts only a source identifier and extracted text; callers
-cannot supply their own spans. CLI, MCP, jobs, extraction, and frontend setup
-are not connected to this path yet. Installed services are unchanged.
+cannot supply their own spans. Document ingest into a managed database uses this path
+(`crates/hades-cli/src/commands/profiled_ingest.rs`).
 
 ## Policy and source coordinates
 

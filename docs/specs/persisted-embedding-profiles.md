@@ -1,8 +1,9 @@
 # Persisted embedding profiles
 
 Status: internal Rust storage primitives for [#225](https://github.com/toddwbucy/HADES/issues/225).
-No production caller uses this store yet. It does not enable database creation,
-adopt existing vectors, or change the running installation.
+Managed database setup, ingest jobs and the profiled document ingest use this store
+(`embedding_profile::admission`, `hades db setup`, `profiled_ingest.rs`). It never adopts
+existing vectors.
 
 ## Records and scope
 

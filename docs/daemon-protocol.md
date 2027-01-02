@@ -277,6 +277,9 @@ ingestion-only; it places no credentials in command arguments or temporary files
 | `FIGURE_REFUSED`       | `db.figure` returns no picture. The message starts with the reason and `: `. The reasons are listed under `db.figure`. |
 | `UPLOAD_REFUSED`       | `home.put` did not take a part of a file. The message starts with the reason and `: `. The reasons are listed under `home.put`. |
 | `READ_REFUSED`         | `home.ingest` started no read, or `home.forget` removed nothing. The message starts with the reason and `: `: `off`, `model_bound`, `busy` or `unavailable`. |
+| `INSERT_FAILED`        | `db.insert` or `db.update` rows that ArangoDB refused. `data` says what was written and what was not. |
+| `MATERIALIZATION_FAILED` | `db.graph.materialize` could not write every edge. `data` carries the partial result. |
+| `SEARCH_OVERLOADED`    | Every search slot is in use. Retry later. |
 | `INTERNAL`             | Unexpected server-side error or request timeout                                                                        |
 
 ---
@@ -564,13 +567,14 @@ falling back to a collection scan. Schema owners declare `lookup_fields` for
 
 ### `db.list` (Agent)
 
-List documents in a collection.
+List documents of a collection profile.
 
-| Param        | Type     | Default | Description                |
-|--------------|----------|---------|----------------------------|
-| `collection` | `string` | null    | Collection name            |
-| `limit`      | `int`    | 20      | Max results (max 1000)     |
-| `paper`      | `string` | null    | Filter by paper_key        |
+| Param        | Type       | Default     | Description                |
+|--------------|------------|-------------|----------------------------|
+| `collection` | `string`   | `"default"` | Name of a profile, `default` or `codebase`, and not of a collection |
+| `limit`      | `int`      | 20          | Max results (max 1000)     |
+| `paper`      | `string`   | null        | Rows whose `paper_id`, `document_id` or `external_id` equals this |
+| `fields`     | `string[]` | null        | Fields to return, see [Vertex field projection](#vertex-field-projection) |
 
 ### `db.count` (Agent)
 
@@ -1942,8 +1946,8 @@ the ten that write, listed under [Who holds which tier](#who-holds-which-tier).
 
 | Param       | Type     | Default  | Description                     |
 |-------------|----------|----------|---------------------------------|
-| `status`    | `string` | `"open"` | `open`, `closed`, or `all`      |
-| `task_type` | `string` | null     | `task` or `epic`                |
+| `status`    | `string` | null     | `open`, `in_progress`, `in_review`, `closed` or `blocked`. Left out: every status |
+| `type`      | `string` | null     | `task`, `bug` or `epic`         |
 | `parent`    | `string` | null     | Parent task key                 |
 | `limit`     | `int`    | 50       | Max results                     |
 
@@ -1959,7 +1963,7 @@ the ten that write, listed under [Who holds which tier](#who-holds-which-tier).
 |---------------|------------|------------|------------------|
 | `title`       | `string`   | required   | Task title       |
 | `description` | `string`   | null       | Task description |
-| `task_type`   | `string`   | `"task"`   | `task` or `epic` |
+| `type`        | `string`   | `"task"`   | `task`, `bug` or `epic` |
 | `parent`      | `string`   | null       | Parent task key  |
 | `priority`    | `string`   | `"medium"` | Priority level   |
 | `tags`        | `string[]` | `[]`       | Labels           |
@@ -2176,7 +2180,7 @@ edge and `db.create_database` creates a database.
 | Timeout          | Duration | Scope          |
 |------------------|----------|----------------|
 | Idle timeout     | 30s      | Per-connection |
-| Request timeout  | 60s      | Per-request    |
+| Request timeout  | 60s, and 610s for `reading.extract` | Per-request    |
 | Client default   | 10s      | Connect + read |
 
 **Concurrency:**
@@ -2193,17 +2197,7 @@ edge and `db.create_database` creates a database.
 - Socket cleaned up on graceful shutdown (SIGTERM/SIGINT).
 - Parent directory (`/run/hades/`) created if missing.
 
-## Future Considerations
-
-- **Pipelining:** `request_id` is reserved for a future version where
-  multiple requests can be in-flight on a single connection.
-- **Streaming:** Large result sets may benefit from chunked streaming
-  responses. Not in v2.
-- **Memory database bootstrap:** Agents may read their system prompt and
-  memory context via daemon queries at session start (see
-  `design-agent-memory-and-system-prompt.md`).
-- **`--seed memory`:** A memory ontology seed for agent memory databases,
-  following the same `hades_schema` pattern as `--seed nl`.
+## Details of some commands
 
 ### Vertex field projection
 

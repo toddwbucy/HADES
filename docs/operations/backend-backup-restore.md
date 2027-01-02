@@ -8,9 +8,10 @@ In a hurry? To bring a database back, go to
 [4. Restore one database](#4-restore-one-database).
 
 **What is proven.** CI runs the script against a real ArangoDB with logins on
-(`python3 scripts/test_isolated_database.py --docker --backup`). It has not been
-run on the backend host, and no real systemd has loaded the units. The
-[drill](#6-the-drill) is what shows both.
+(`python3 scripts/test_isolated_database.py --docker --backup`). The
+[drill](#6-the-drill) passed on the backend host on 2026-12-26
+([record](../archive/evidence/backup-restore-drill-s33-2026-12.json)). Not tried there:
+an absent disk, a disk that hangs, and a check that waits for a running backup.
 
 ## 1. What is backed up, and what is not
 
@@ -1216,8 +1217,8 @@ databases could take a name before its restore.
 ## 6. The drill
 
 The drill shows on the real host that a backup comes back. It makes its own
-database, `s33_drill`, backs it up, removes it and restores it. It has not been
-run yet. Run it only with the owner's go-ahead.
+database, `s33_drill`, backs it up, removes it and restores it. It passed on
+2026-12-26. Run it again only with the owner's go-ahead.
 
 **This block is not one paste.** Run it step by step, and read each result
 against the table below before you go on. If a step does not pass, stop there.
@@ -1366,6 +1367,4 @@ happens.
   night, and the run with it. The backup itself is good.
 - **A database whose name holds an `@` is not backed up.** ArangoDB's tools read
   `@` as a placeholder. Each run records it as failed.
-- **Not tested on a real host.** This build never ran the script on the backend
-  host, and no real systemd loaded the units. The sizes and the times there are
-  not known. Python 3.9 was not tried.
+- **Python 3.9 was not tried.**
