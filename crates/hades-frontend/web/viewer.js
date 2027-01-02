@@ -83,8 +83,9 @@ function failure(message, code) {
 
 /// Every request of the page goes through here. It names the database the page
 /// was opened on, so a page that outlived a change gets a refusal and no rows.
-/// An error holds a text that can be shown as it is, and the viewer's code.
-async function api(path, params = {}) {
+/// An error holds a text that can be shown as it is, and the viewer's code. `read`
+/// takes the body of an answer that is not JSON.
+async function api(path, params = {}, read = (response) => response.json()) {
   const headers = {};
   // Without a key the viewer answers 401, and the person reads what to do.
   try { headers["x-hades-page-key"] = localStorage.getItem(PAGE_KEY) || ""; } catch (_) { /* 401 */ }
@@ -97,7 +98,7 @@ async function api(path, params = {}) {
     throw failure("hades-viewer does not answer. If it has stopped, start it again and open the link it prints.", "VIEWER_GONE");
   }
   let body = null;
-  try { body = await response.json(); } catch (_) { /* a refusal can be plain text */ }
+  try { body = await (response.ok ? read(response) : response.json()); } catch (_) { /* a refusal can be plain text */ }
   if (response.ok && body) return body;
   const code = body?.code || `HTTP ${response.status}`;
   throw failure(TEXTS[response.status] || `${body?.error || "The request failed."} (${code})`, code);
@@ -152,6 +153,7 @@ async function start() {
     return;
   }
   state.db = data.database;
+  state.folders = !!data.folders;
   document.getElementById("db-name").textContent = data.database;
   // A viewer started with --no-folders has no folder screen to link to.
   document.getElementById("folders-link").hidden = !data.folders;

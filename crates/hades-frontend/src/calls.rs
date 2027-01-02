@@ -27,6 +27,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::contract::{Edge, GraphDelta, INTERNAL_FIELDS, Node, label_for};
 use crate::mcp_client::{McpClient, ToolError};
+use crate::original::{self, Original};
 use crate::passages::{Passage, Text, join};
 
 /// Calls in flight at once. The endpoint shares one budget between all its
@@ -43,6 +44,8 @@ const LOOKUP_ROWS: usize = 1000;
 
 const MAX_COLLECTION_BYTES: usize = 256;
 /// ArangoDB's own limit for a document key.
+/// The most folders above a file.
+const MAX_DEPTH: usize = 64;
 const MAX_KEY_BYTES: usize = 254;
 const MAX_GRAPH_BYTES: usize = 256;
 const MAX_SEARCH_BYTES: usize = 2048;
@@ -240,7 +243,7 @@ pub struct CallError {
 impl CallError {
     /// Both texts can come from the endpoint. The code goes into a log line, so
     /// anything but a plain word is replaced.
-    fn new(code: &str, message: &str) -> Self {
+    pub(crate) fn new(code: &str, message: &str) -> Self {
         let plain = (1..=MAX_CODE_BYTES).contains(&code.len())
             && code
                 .bytes()
@@ -286,7 +289,9 @@ fn status_of(code: &str) -> StatusCode {
     match code {
         INVALID_PARAMS => StatusCode::BAD_REQUEST,
         "REFUSED" => StatusCode::FORBIDDEN,
-        "NOT_FOUND" => StatusCode::NOT_FOUND,
+        "NOT_FOUND" | "NO_ORIGINAL" => StatusCode::NOT_FOUND,
+        // Not a conflict, which the page reads as another database.
+        "ORIGINAL_GONE" | "ORIGINAL_CHANGED" => StatusCode::GONE,
         "MCP_RESPONSE_TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,
         // Each says something about this moment, so the page says "try again".
         VIEWER_BUSY
@@ -714,6 +719,49 @@ impl<E: Endpoint> Calls<E> {
         Ok(join(rows, corpus == Corpus::Codebase, whole))
     }
 
+    /// Where the original of a document is: its file row in the map of the home
+    /// folder has the document's own key, and each folder names the one above it.
+    pub async fn original(&self, parent: &str) -> Result<Original, CallError> {
+        #[derive(Deserialize)]
+        struct Read {
+            source: Option<String>,
+            content_hash: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Named {
+            name: String,
+            parent: String,
+        }
+        check_key(parent)?;
+        let _slot = self.slot()?;
+        let row = |collection: &str, key: &str, fields: &[&str]| json!({"collection": collection, "key": key, "fields": fields});
+        // A row that is not there, or is not one of a map, is no error to show.
+        let none = |error: CallError| match error.code.as_str() {
+            "NOT_FOUND" | BAD_REPLY => original::none(),
+            _ => error,
+        };
+        let asked = row("documents", parent, &["source", "content_hash"]);
+        let read: Read = self.ask("db_get", asked).await.map_err(none)?;
+        let hash = match (read.source.as_deref(), read.content_hash) {
+            (Some("home_map"), Some(hash)) => hash,
+            _ => return Err(original::none()),
+        };
+        let mut names = Vec::new();
+        let (mut collection, mut key) = ("home_files", parent.to_owned());
+        while key != "root" {
+            // A ring of folders would never end.
+            if names.len() == MAX_DEPTH || check_key(&key).is_err() {
+                return Err(original::none());
+            }
+            let asked = row(collection, &key, &["name", "parent"]);
+            let named: Named = self.ask("db_get", asked).await.map_err(none)?;
+            names.push(named.name);
+            (collection, key) = ("home_folders", named.parent);
+        }
+        names.reverse();
+        Ok(Original { names, hash })
+    }
+
     /// The chunks of one document or file, in no order.
     async fn lookup<R: DeserializeOwned>(
         &self,
@@ -1068,6 +1116,40 @@ pub(crate) mod tests {
     }
 
     // --- what comes back ---
+
+    #[tokio::test]
+    async fn the_original_is_named_from_the_home_folder_down() {
+        let calls = |source: &'static str, top: &'static str| {
+            fake(1000, move |tool, arguments| {
+                assert_eq!(tool, "db_get");
+                let key = arguments["key"].as_str().unwrap();
+                match (arguments["collection"].as_str().unwrap(), key) {
+                    ("documents", "f1") => Ok(json!({"source": source, "content_hash": "ab"})),
+                    ("home_files", "f1") => Ok(json!({"name": "a.pdf", "parent": "d2"})),
+                    ("home_folders", "d2") => Ok(json!({"name": "new", "parent": "d1"})),
+                    ("home_folders", "d1") => Ok(json!({"name": "papers", "parent": top})),
+                    _ => Err(ToolError {
+                        code: "NOT_FOUND".into(),
+                        message: "no such document".into(),
+                    }),
+                }
+            })
+        };
+        let found = calls("home_map", "root").original("f1").await.unwrap();
+        assert_eq!(found.names, ["papers", "new", "a.pdf"]);
+        assert_eq!(found.hash, "ab");
+        // Another source, a row that is not there, and a ring of folders.
+        for (calls, key) in [
+            (calls("upload", "root"), "f1"),
+            (calls("home_map", "root"), "f9"),
+            (calls("home_map", "d2"), "f1"),
+            (calls("home_map", "d9"), "f1"),
+        ] {
+            let error = calls.original(key).await.unwrap_err();
+            assert_eq!(error.code, "NO_ORIGINAL");
+            assert_eq!(error.status, StatusCode::NOT_FOUND);
+        }
+    }
 
     #[tokio::test]
     async fn a_graph_that_links_nothing_yet_is_not_the_first() {

@@ -91,6 +91,12 @@ viewer's own page.
 
 ## Read, search, and share references
 
+- **A PDF is shown as it is.** A document that came from your home folder opens as its
+  original PDF, and a search hit opens it at the page that holds the passage. **Show the text
+  that the agent sees** changes to the stored text. The file is read from the home folder of
+  the machine that runs the viewer. If it was moved, deleted or changed since the last Ingest,
+  the reader says so and shows the stored text. A viewer started with `--no-folders` shows the
+  text alone.
 - **The map starts empty.** Open a start point: a row from **Documents** or **Code
   files**, or a search hit. A list shows at most 200 rows and says when it is cut.
 - **Double-click** a node, or choose **Show what it connects to**, to add its

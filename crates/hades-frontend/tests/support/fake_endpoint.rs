@@ -16,6 +16,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 macro_rules! reply_file {
     ($name:literal) => {
@@ -277,6 +278,27 @@ fn reply(tool: &str, arguments: &Value) -> Value {
             json!({"collection": "chunks", "documents": [row], "count": 1})
         }
         "db_lookup" => reply_file!("db_lookup.json"),
+        "db_get"
+            if arguments["key"]
+                .as_str()
+                .is_some_and(|key| key.contains("made_up")) =>
+        {
+            let key = arguments["key"].as_str().unwrap();
+            let id = format!("{}/{key}", arguments["collection"].as_str().unwrap());
+            match arguments["collection"].as_str().unwrap() {
+                "documents" => {
+                    let hash = Sha256::digest(made_up_pdf());
+                    let hash: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+                    json!({"_id": id, "_key": key, "source": "home_map", "content_hash": hash})
+                }
+                "home_files" => json!({"name": "Made up.pdf", "parent": "made_up_folder"}),
+                "home_folders" => json!({"name": "papers", "parent": "root"}),
+                _ => json!({
+                    "_id": id, "_key": key, "parent_key": "made_up", "chunk_index": 1,
+                    "text": "## Second\n\nA river carries the small stones far-\nther than the large ones.",
+                }),
+            }
+        }
         "db_get" if arguments["collection"] == "chunks" => {
             let mut chunk = neighbors["results"][0]["vertex"].clone();
             let text: Value = reply_file!("db_lookup.json");
@@ -286,4 +308,44 @@ fn reply(tool: &str, arguments: &Value) -> Value {
         "db_get" => reply_file!("db_get.json"),
         other => panic!("the viewer calls no tool named {other}"),
     }
+}
+
+/// A PDF of three pages, each with a line of its own. The first counts in units of two
+/// points, and the last is turned.
+pub fn made_up_pdf() -> Vec<u8> {
+    let lines = [
+        "The first page is about rain on a roof.",
+        "A river carries the small stones farther than the large ones.",
+        "The last page is about snow in the hills.",
+    ];
+    let mut objects = vec![
+        "<</Type/Catalog/Pages 2 0 R>>".to_owned(),
+        "<</Type/Pages/Count 3/Kids[4 0 R 6 0 R 8 0 R]>>".to_owned(),
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_owned(),
+    ];
+    let kinds = ["/UserUnit 2", "", "/Rotate 90"];
+    for (i, line) in lines.iter().enumerate() {
+        let kind = kinds[i];
+        let words = format!("BT /F1 18 Tf 50 700 Td ({line}) Tj ET");
+        objects.push(format!(
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]{kind}/Resources<</Font<</F1 3 0 R>>>>/Contents {} 0 R>>",
+            5 + 2 * i
+        ));
+        objects.push(format!(
+            "<</Length {}>>\nstream\n{words}\nendstream",
+            words.len()
+        ));
+    }
+    let mut pdf = "%PDF-1.4\n".to_owned();
+    let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    for (i, object) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", pdf.len());
+        pdf += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+    }
+    let start = pdf.len();
+    pdf += &format!(
+        "{table}trailer\n<</Size {}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n",
+        objects.len() + 1
+    );
+    pdf.into_bytes()
 }
