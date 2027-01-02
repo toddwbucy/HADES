@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{Mutex, Notify, oneshot};
+use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::LspError;
@@ -182,8 +182,6 @@ pub struct LspClient {
     transport: Arc<Transport>,
     /// Buffered server notifications.
     notifications: Arc<Mutex<Notifications>>,
-    /// Signalled when any notification arrives.
-    notification_signal: Arc<Notify>,
     /// Reader task handle.
     reader_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -226,11 +224,9 @@ impl LspClient {
 
         let transport = Arc::new(Transport::default());
         let notifications = Arc::new(Mutex::new(Notifications::default()));
-        let notification_signal = Arc::new(Notify::new());
         let reader_stdin = Arc::new(Mutex::new(stdin));
         let reader_transport = transport.clone();
         let reader_notifs = notifications.clone();
-        let reader_signal = notification_signal.clone();
         let reader_stdin_clone = reader_stdin.clone();
         let reader_handle = tokio::spawn(async move {
             let _closed = FailureGuard {
@@ -241,7 +237,7 @@ impl LspClient {
             tokio::select! {
                 biased;
                 _ = reader_transport.stop.cancelled() => {},
-                _ = reader_loop(stdout, reader_transport.clone(), reader_notifs, reader_signal, reader_stdin_clone) => {},
+                _ = reader_loop(stdout, reader_transport.clone(), reader_notifs, reader_stdin_clone) => {},
             }
         });
         let running = Arc::new(AtomicBool::new(true));
@@ -265,7 +261,6 @@ impl LspClient {
             next_id: AtomicI64::new(1),
             transport,
             notifications,
-            notification_signal,
             reader_handle: Some(reader_handle),
         })
     }
@@ -337,13 +332,6 @@ impl LspClient {
         let mut notifications = self.notifications.lock().await;
         notifications.diagnostics.remove(uri);
         notifications.watched_diagnostics.remove(uri);
-    }
-
-    /// Wait for a notification to arrive (with timeout).
-    pub async fn wait_for_notification(&self, timeout: std::time::Duration) -> bool {
-        tokio::time::timeout(timeout, self.notification_signal.notified())
-            .await
-            .is_ok()
     }
 
     /// Graceful shutdown: send shutdown request, then exit notification.
@@ -432,7 +420,6 @@ async fn reader_loop(
     stdout: tokio::process::ChildStdout,
     transport: Arc<Transport>,
     notifications: Arc<Mutex<Notifications>>,
-    notification_signal: Arc<Notify>,
     stdin: Arc<Mutex<tokio::process::ChildStdin>>,
 ) {
     let mut reader = BufReader::new(stdout);
@@ -496,9 +483,7 @@ async fn reader_loop(
             }
         } else {
             // Notification from server.
-            if notifications.lock().await.push(content_length, message) {
-                notification_signal.notify_waiters();
-            }
+            notifications.lock().await.push(content_length, message);
         }
     }
 }
@@ -645,7 +630,6 @@ mod tests {
                 child.stdout.take().unwrap(),
                 transport,
                 Arc::new(Mutex::new(Notifications::default())),
-                Arc::new(Notify::new()),
                 Arc::new(Mutex::new(child.stdin.take().unwrap())),
             )
             .with_subscriber(subscriber)

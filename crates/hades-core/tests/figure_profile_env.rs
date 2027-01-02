@@ -34,9 +34,7 @@ async fn db_figure_uses_the_default_profile_when_the_env_names_codebase() {
     )
     .await
     .unwrap_err();
-    let DispatchError::Handler(error) = error else {
-        panic!("expected a handler error, got {error:?}");
-    };
+    let DispatchError::Handler(error) = error;
     assert!(
         !matches!(error, HandlerError::ServiceError(_)),
         "db.figure chose the codebase profile: {error:?}"

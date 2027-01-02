@@ -79,15 +79,6 @@ impl IDMap {
         self.idx_to_arango.get(idx).map(|s| s.as_str())
     }
 
-    /// Extract the collection name from an ArangoDB `_id`.
-    ///
-    /// E.g. `"hope_axioms/container-is"` → `"hope_axioms"`.
-    pub fn collection_of(&self, idx: usize) -> Option<&str> {
-        self.idx_to_arango
-            .get(idx)
-            .and_then(|id| id.split('/').next())
-    }
-
     /// Number of mapped nodes.
     pub fn len(&self) -> usize {
         self.idx_to_arango.len()
@@ -396,8 +387,9 @@ impl GraphData {
         true
     }
 
-    /// Get the node feature vector for a given node index.
-    pub fn get_node_features(&self, node_idx: usize) -> Option<&[f32]> {
+    /// The feature vector of one node.
+    #[cfg(test)]
+    fn get_node_features(&self, node_idx: usize) -> Option<&[f32]> {
         if node_idx >= self.num_nodes {
             return None;
         }
@@ -539,17 +531,6 @@ mod tests {
         assert_eq!(map.get_arango_id(0), Some("hope_axioms/container-is"));
         assert_eq!(map.get_arango_id(1), Some("atlas_definitions/def-assoc"));
         assert_eq!(map.get_arango_id(99), None);
-    }
-
-    #[test]
-    fn test_idmap_collection_of() {
-        let mut map = IDMap::new();
-        map.get_or_create("hope_axioms/container-is");
-        map.get_or_create("nl_reframings/rf-001");
-
-        assert_eq!(map.collection_of(0), Some("hope_axioms"));
-        assert_eq!(map.collection_of(1), Some("nl_reframings"));
-        assert_eq!(map.collection_of(99), None);
     }
 
     #[test]

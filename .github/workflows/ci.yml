@@ -95,8 +95,6 @@ jobs:
         run: |
           node crates/hades-frontend/web/tests/workspace.test.cjs
           node crates/hades-frontend/web/tests/viewer-start.test.cjs
-          node crates/hades-frontend/web/tests/reading-poll.test.cjs
-          node crates/hades-frontend/web/tests/reading-desk.test.cjs
           node crates/hades-frontend/web/tests/open.test.cjs
           node crates/hades-frontend/web/tests/folders.test.cjs
 

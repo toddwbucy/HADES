@@ -33,7 +33,7 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `hades ingest` had no way to reach an extractor running as the operator.
 const ENDPOINT_ENV: &str = "HADES_EXTRACTOR_SOCKET";
 
-/// Compiled-in socket, used when [`ENDPOINT_ENV`] is unset.
+/// Compiled-in socket, used when no configuration names another.
 ///
 /// Matches the system install, where `tmpfiles.d` creates `/run/hades` and the
 /// service unit binds inside it.
@@ -57,28 +57,6 @@ pub enum ExtractionEndpoint {
     Unix(PathBuf),
     /// TCP address (e.g. "http://localhost:50052").
     Tcp(String),
-}
-
-impl ExtractionClientConfig {
-    /// Build a config from the environment, falling back to [`DEFAULT_SOCKET`].
-    ///
-    /// Accepts the same endpoint spellings as the embedding client:
-    /// `http://`, `https://`, `unix:///path`, or a bare absolute path.
-    ///
-    /// A malformed value is an error rather than a silent fall back to the
-    /// default. Falling back would connect somewhere the operator did not ask
-    /// for and report success, which is the failure shape this tree has paid
-    /// for repeatedly: the message names the value that was rejected.
-    pub fn from_env() -> Result<Self, ExtractionError> {
-        let endpoint = match std::env::var(ENDPOINT_ENV) {
-            Ok(raw) if !raw.trim().is_empty() => parse_endpoint(raw.trim())?,
-            _ => ExtractionEndpoint::Unix(PathBuf::from(DEFAULT_SOCKET)),
-        };
-        Ok(Self {
-            endpoint,
-            ..Default::default()
-        })
-    }
 }
 
 /// Parse an endpoint string into a [`ExtractionEndpoint`].
@@ -220,16 +198,6 @@ impl ExtractionClient {
         info!("connected to extraction service");
 
         Ok(Self { inner, config })
-    }
-
-    /// Connect to the extraction service with default configuration.
-    ///
-    /// Honours `HADES_EXTRACTOR_SOCKET`; see
-    /// [`ExtractionClientConfig::from_env`]. Prefer [`Self::connect_at`] where a
-    /// [`crate::config::HadesConfig`] is in hand, so the YAML key is honoured
-    /// too.
-    pub async fn connect_default() -> Result<Self, ExtractionError> {
-        Self::connect(ExtractionClientConfig::from_env()?).await
     }
 
     /// Connect to the extraction service named by an endpoint string.
@@ -666,21 +634,5 @@ mod tests {
         offsets_known_only_with_bytes(&mut images);
         let offsets: Vec<i64> = images.iter().map(|i| i.text_offset).collect();
         assert_eq!(offsets, [-1, 42, -1]);
-    }
-
-    #[test]
-    fn from_env_falls_back_to_the_compiled_in_socket() {
-        // Env vars are process-global, so this test reads rather than writes:
-        // asserting the fallback under a set variable would race any other test
-        // that sets it. The unset case is the one worth pinning, because it is
-        // what the system install depends on.
-        if std::env::var_os(ENDPOINT_ENV).is_some() {
-            return;
-        }
-        let config = ExtractionClientConfig::from_env().expect("unset env must succeed");
-        assert!(matches!(
-            config.endpoint,
-            ExtractionEndpoint::Unix(ref p) if p == Path::new(DEFAULT_SOCKET)
-        ));
     }
 }

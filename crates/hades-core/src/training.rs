@@ -323,11 +323,6 @@ impl TrainingClient {
         .map_err(|_| tonic::Status::deadline_exceeded("training session release timed out"))?
     }
 
-    /// Connect with default configuration.
-    pub async fn connect_default() -> Result<Self, TrainingError> {
-        Self::connect(TrainingClientConfig::default()).await
-    }
-
     /// Connect to a training service at the given Unix socket path.
     pub async fn connect_unix_at(path: impl Into<PathBuf>) -> Result<Self, TrainingError> {
         let config = TrainingClientConfig {

@@ -3974,6 +3974,9 @@ fn missing_git_is_named_by_both_cli_ingest_entries() {
             .args(prefix)
             .arg(&input)
             .env("PATH", root.path())
+            // Not the settings of whoever runs the test.
+            .env("HOME", root.path())
+            .env_remove("HADES_CONFIG")
             .output()
             .unwrap();
         assert!(!output.status.success());

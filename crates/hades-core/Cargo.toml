@@ -31,8 +31,6 @@ regex.workspace = true
 tonic.workspace = true
 hades-proto.workspace = true
 tower.workspace = true
-reqwest.workspace = true
-roxmltree.workspace = true
 chrono.workspace = true
 urlencoding.workspace = true
 url.workspace = true
@@ -60,6 +58,7 @@ tree-sitter-rust.workspace = true
 test-support = []
 
 [dev-dependencies]
+reqwest.workspace = true
 tempfile = "3.27.0"
 # Self dev-dependency so `tests/*.rs` can reach the feature-gated module. The
 # alternative was a second copy of the harness in each consumer, which is what

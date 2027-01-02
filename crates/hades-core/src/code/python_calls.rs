@@ -36,6 +36,7 @@ use crate::db::keys;
 /// `"ParentClass.method_name"`. For top-level functions, classes, and other
 /// primitives it is just the symbol name. Only primitive symbols are indexed,
 /// matching the stored vertices; imports and impl scaffolding are excluded.
+#[cfg(test)]
 pub fn build_qualified_index(
     file_symbols: &HashMap<String, Vec<Symbol>>,
 ) -> HashMap<String, Vec<(String, String)>> {
@@ -92,6 +93,7 @@ fn build_index(
 ///
 /// Returns the deduplicated edge list, ready for batch insert into
 /// [`CODEBASE.calls_edges`].
+#[cfg(test)]
 pub fn resolve_python_calls(
     file_symbols: &HashMap<String, Vec<Symbol>>,
     qualified_index: &HashMap<String, Vec<(String, String)>>,

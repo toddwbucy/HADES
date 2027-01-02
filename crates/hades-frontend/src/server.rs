@@ -54,8 +54,6 @@ const CSS: &str = "text/css; charset=utf-8";
 /// Every file the page loads, with the path it is served at. They are in the
 /// binary, so the page needs no other host. The vendored libraries are pinned:
 /// see `web/vendor/PROVENANCE.md`.
-///
-/// The reading page's files stay in `web/` for g10, and are not in this list.
 const ASSETS: &[(&str, &str, &[u8])] = &[
     ("/", HTML, include_bytes!("../web/index.html")),
     ("/theme.css", CSS, include_bytes!("../web/theme.css")),

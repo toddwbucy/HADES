@@ -163,8 +163,8 @@ gopls; python: `rustpython-parser`; C/C++/CUDA: libclang, optionally reading
 `--allow-analysis-downgrade` is passed. libclang is `dlopen`ed at runtime, so
 its absence degrades rather than breaking the build.
 
-Chunking: `chunking/` holds only client-side strategies (sentence, sliding
-window, token) plus `code::AstChunking`. **Late chunking is server-side** —
+Chunking: `chunking/` holds only client-side strategies (sliding window,
+token) plus `code::AstChunking`. **Late chunking is server-side** —
 token-level tensors are too large to cross the wire, so windows are encoded and
 pooled next to the model (`persephone::embedding::embed_late_chunked` +
 `services/embedding/jina_v4.py`). `HADES_DISABLE_LATE_CHUNKING=1` falls back to

@@ -701,7 +701,6 @@ fn batch_config(config: &HadesConfig, concurrency: Option<usize>) -> BatchProces
     let rate_limiter = if config.batch_processing.rate_limit_rps > 0.0 {
         Some(Arc::new(RateLimiter::new(
             config.batch_processing.rate_limit_rps,
-            config.batch_processing.rate_limit_retries,
         )))
     } else {
         None

@@ -55,7 +55,6 @@ async fn failed_read_remains_retryable_after_content_is_fixed() {
     let session = LspSession::<Fixture>::start_with_options(directory.path(), None, 1)
         .await
         .unwrap();
-    assert!(session.is_ready());
     assert!(session.open_file(&source).await.is_err());
     std::fs::write(&source, "now valid").unwrap();
     let retried = session.document_symbols(&source).await.unwrap();

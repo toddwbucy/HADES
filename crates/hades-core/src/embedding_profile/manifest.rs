@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+#[cfg(test)]
 use std::io::Read;
 
 use md5::{Digest, Md5};
@@ -68,6 +69,7 @@ pub struct ArtifactFile {
 impl ArtifactFile {
     /// Hash an already opened asset in bounded memory. Selecting all required
     /// assets and preventing mutation during loading belong to the registrar.
+    #[cfg(test)]
     pub fn from_reader(path: String, mut source: impl Read) -> Result<Self, ContractError> {
         validate_path(&path)?;
         let mut digest = Md5::new();

@@ -276,33 +276,6 @@ pub async fn drop_index(pool: &ArangoPool, index_id: &str) -> Result<(), ArangoE
     Ok(())
 }
 
-/// Find the first vector index on a collection and return its metric.
-///
-/// Returns `None` if no vector index exists.
-pub async fn detect_vector_index(
-    pool: &ArangoPool,
-    collection: &str,
-) -> Result<Option<VectorMetric>, ArangoError> {
-    let indexes = list_indexes(pool, collection).await?;
-    for idx in &indexes {
-        if idx.index_type == "vector" {
-            let metric = idx
-                .params
-                .as_ref()
-                .and_then(|p| p.get("metric"))
-                .and_then(|m| m.as_str())
-                .unwrap_or("cosine");
-            let vm = match metric {
-                "l2" => VectorMetric::L2,
-                "innerProduct" => VectorMetric::InnerProduct,
-                _ => VectorMetric::Cosine,
-            };
-            return Ok(Some(vm));
-        }
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

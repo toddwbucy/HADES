@@ -35,6 +35,7 @@ impl AstChunking {
     }
 
     /// Override the maximum chunk size (in characters).
+    #[cfg(test)]
     pub fn with_max_chars(mut self, max: usize) -> Self {
         self.max_chunk_chars = max;
         self
