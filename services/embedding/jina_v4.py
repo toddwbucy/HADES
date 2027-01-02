@@ -184,7 +184,7 @@ def drop_vocabulary_projection(model) -> None:
     takes the last hidden state and discards the logits. That tensor grows at
     ~0.29 MiB per token in fp16 and was the allocation that failed the
     ThinkPad ceiling bisect: 6.79 GiB at 23,992 tokens
-    (docs/evidence/thinkpad-ceiling-bisect-2026-11-09.json, #208).
+    (docs/archive/evidence/thinkpad-ceiling-bisect-2026-11-09.json, #208).
 
     The head is tied to the input embeddings and no LoRA adapter targets it, so
     replacing the module frees no weights, leaves named_parameters (and so the

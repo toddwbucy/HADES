@@ -108,7 +108,7 @@ working directory, authentication mode, permission policy, and allowed MCP
 configuration. Validate the effective profile on resume. An imported conversation
 must not inherit unrestricted graph-write tools merely because its previous client
 used them. Retain the guided-reading MCP restrictions described in
-[guided-reading.md](../guided-reading.md). Tool approval never accepts a knowledge
+[guided-reading.md](../../guided-reading.md). Tool approval never accepts a knowledge
 graph proposal on the reader's behalf. The initial investigation did not reconnect
 MCP or exercise proposal acceptance.
 The subsequent [implementation validation](codex-reading-integration-evidence.json)

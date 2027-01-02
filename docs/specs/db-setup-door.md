@@ -53,7 +53,7 @@ Related: [docs/specs/registered-model-loading.md](registered-model-loading.md),
 - `python -m embedding.registry --registry DIR register --provider ID --source
   SNAPSHOT --revision COMMIT` writes a `hades-model-registration-v1` record. The
   approved snapshot is `models/jinaai--jina-embeddings-v4` under the persistent
-  data directory named in [docs/installation-thinkpad.md](../installation-thinkpad.md),
+  data directory named in [docs/archive/installation-thinkpad.md](../archive/installation-thinkpad.md),
   which `~/.local/share/hades` links to. The 2026-10-21 qualification registered it
   in a temporary registry; manifest MD5 446160668af00248832ed8cf5d8d4432. No
   durable registry exists.
@@ -155,7 +155,7 @@ the ledger root and the registry root must all be given as resolved paths with n
 symlink ancestor: the catalog and the ledger open every ancestor without following
 links. On this laptop `~/.local/share/hades` is itself a symlink, so the runbook
 uses its resolved target (the persistent data directory named in
-[docs/installation-thinkpad.md](../installation-thinkpad.md)) for all three, for
+[docs/archive/installation-thinkpad.md](../archive/installation-thinkpad.md)) for all three, for
 example `<data>/run/embedder/`, `<data>/setup-ledger/` and `<data>/model-registry/`.
 
 Configuration contract for the entry point (Planner's call): it reads the existing
@@ -233,7 +233,7 @@ a new coordinator accessor and is deferred to the Part B implementation PR.
 
 Tiering: `db setup` is `Admin`. It needs `_system` database-creation authority; the
 laptop grants the `hades` user rw on `_system` and `*`
-([docs/installation-thinkpad.md](../installation-thinkpad.md), user setup).
+([docs/archive/installation-thinkpad.md](../archive/installation-thinkpad.md), user setup).
 
 Admin client and ledger scope: the ledger scope hashes the `_system` client's socket
 path and base URL, and `ArangoClient::from_config` derives the base URL from
@@ -247,7 +247,7 @@ under its prefix, which the docs must now say plainly.
 
 ### Part C: the laptop runbook and first corpus (docs, operator steps)
 
-A new section in [docs/installation-thinkpad.md](../installation-thinkpad.md),
+A new section in [docs/archive/installation-thinkpad.md](../archive/installation-thinkpad.md),
 written as the act is exercised:
 
 1. Register the snapshot into a durable registry (`<data>/model-registry`, under
@@ -264,7 +264,7 @@ written as the act is exercised:
    generation.
 5. First combined backup, before any ingestion. The procedure is the "Managed
    workspace" section that PR stack item 5 adds to
-   [docs/operations/thinkpad-backup-restore.md](../operations/thinkpad-backup-restore.md),
+   [docs/archive/operations/thinkpad-backup-restore.md](../archive/operations/thinkpad-backup-restore.md),
    built on that document's "Create a consistent artifact" steps. The design
    requires of that section:
    - every writer quiesced, viewer and daemon stopped, inventory recorded before
@@ -349,7 +349,7 @@ JSON field order of the receipt, test layout. Tests: service-free tests for conf
 parsing and refusal paths; disposable-database tests through `with_temp_db` for
 run, identical retry, changed-request refusal and diagnose; the opt-in real-Jina
 qualification extended by one case that drives `hades db setup run` end to end on
-the laptop and records evidence under docs/evidence/.
+the laptop and records evidence under docs/archive/evidence/.
 
 ## PR stack
 
@@ -365,7 +365,7 @@ the laptop and records evidence under docs/evidence/.
 4. feat: Part B, the `hades db setup` commands, `setup` config and the verified-aware
    `hades status` probe, with service-free and disposable-database tests.
 5. docs: Part C runbook, written after the operator has run it, which also adds the
-   "Managed workspace" section to docs/operations/thinkpad-backup-restore.md: the
+   "Managed workspace" section to docs/archive/operations/thinkpad-backup-restore.md: the
    ledger root and the registry's records and referenced artifacts join the
    manifest.
 

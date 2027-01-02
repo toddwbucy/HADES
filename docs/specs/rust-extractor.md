@@ -408,7 +408,7 @@ VM 180 has 64 GiB of RAM. The extractor's share is 16 GiB:
   at 3.8 GiB with 1 worker, 6.6 GiB with 2, and 10.2 GiB with 3 serving three
   clients. That holds only with ONNX Runtime's CPU arena off. With it on, one
   worker kept 15 GiB after two passes. See
-  `docs/evidence/rust-extractor-acceptance-2026-12-14.json`.
+  `docs/archive/evidence/rust-extractor-acceptance-2026-12-14.json`.
 - **The arena costs speed.** With the arena off, each conversion is about
   45% slower, with identical output: the same recall and token counts on
   every file. One worker took 387 s and 362 s per pass, against 259 s with
@@ -459,7 +459,7 @@ VM 180 has 64 GiB of RAM. The extractor's share is 16 GiB:
   the models are about 1.5 GB.
 - **Acceptance on VM 180**, through the gRPC socket with real models. A script,
   `scripts/tests/extractor_acceptance.py`, takes the corpus directory as an
-  argument and writes its record to `docs/evidence/`. The corpus is not
+  argument and writes its record to `docs/archive/evidence/`. The corpus is not
   committed, because two of the papers are copyrighted. It lives on VM 180
   with the s7 runs:
   - **PDFs:** `Tapered_Language_Models_2606.23670v1.pdf`,

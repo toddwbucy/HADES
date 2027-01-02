@@ -12,21 +12,22 @@ ROOT = Path(__file__).resolve().parents[2]
 ALLOWED = {
     # History.
     "CHANGELOG.md",
-    "docs/specs/codex-reading.md",
-    "docs/specs/codex-reading-evidence.json",
-    "docs/specs/codex-reading-integration-evidence.json",
+    "docs/archive/specs/codex-reading.md",
+    "docs/archive/specs/codex-reading-evidence.json",
+    "docs/archive/specs/codex-reading-integration-evidence.json",
     # The picture that the integration evidence names.
-    "docs/screenshots/codex-reading.png",
+    "docs/archive/screenshots/codex-reading.png",
     # Dated records.
-    "docs/specs/mcp-rmcp3.md",
-    "docs/evidence/thinkpad-ceiling-bisect-2026-11-09.json",
-    "docs/ingestion/2026-10-17-mechanical-importer-test.md",
+    "docs/archive/specs/mcp-rmcp3.md",
+    "docs/archive/evidence/thinkpad-ceiling-bisect-2026-11-09.json",
+    "docs/archive/ingestion/2026-10-17-mechanical-importer-test.md",
     # Designs and plans.
     "docs/superpowers/",
+    "docs/archive/superpowers/",
     # The backup of the old transcripts, which g14 owns.
     "scripts/verify_workspace_backup.py",
     "scripts/tests/test_workspace_backup.py",
-    "docs/operations/thinkpad-backup-restore.md",
+    "docs/archive/operations/thinkpad-backup-restore.md",
     # Review credits: the word names a code reviewer there, not the chat.
     "services/tests/test_verified_server.py",
     "services/tests/test_weavertools_experiments.py",

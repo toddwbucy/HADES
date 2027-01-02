@@ -138,7 +138,7 @@ children and return four HTTP 503 overload responses without extra children;
 after cleanup a new request succeeds. The whole-request deadline is tested across
 multiple individually short child invocations, including cancellation/reaping.
 
-The [resource contract and retained-response pilot](../viewer-limits.md) record
+The [resource contract and retained-response pilot](../../viewer-limits.md) record
 all policy limits and measurement qualifications. Sixteen stalled loopback readers
 near the CLI byte cap produced a 191.9 MiB viewer high-water mark; the seventeenth
 socket was refused and a released slot was readmitted. The benchmark is repeatable

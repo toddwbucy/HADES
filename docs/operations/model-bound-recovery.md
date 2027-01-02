@@ -1,6 +1,6 @@
 # Model-bound workspace recovery
 
-This supplements the [ThinkPad backup procedure](thinkpad-backup-restore.md) for
+This supplements the [ThinkPad backup procedure](../archive/operations/thinkpad-backup-restore.md) for
 databases created through the internal [setup coordinator](../specs/recoverable-workspace-setup.md).
 It is an administrative backup/diagnostic contract, not an automated migration
 or a public frontend recovery feature. Existing databases are never adopted by

@@ -8,7 +8,7 @@ logical-restore rehearsal, not a production backup command or RTO benchmark.
 import argparse
 import hashlib,http.client,importlib.util,json,os,signal,socket,subprocess,tempfile,time
 from pathlib import Path
-spec=importlib.util.spec_from_file_location('isolation',str(Path(__file__).resolve().parents[3] / 'scripts/test_isolated_database.py')); isolation=importlib.util.module_from_spec(spec); spec.loader.exec_module(isolation)
+spec=importlib.util.spec_from_file_location('isolation',str(Path(__file__).resolve().parents[4] / 'scripts/test_isolated_database.py')); isolation=importlib.util.module_from_spec(spec); spec.loader.exec_module(isolation)
 root=Path(tempfile.mkdtemp(prefix='hades-restore-',dir='/tmp')); os.chmod(root,0o700)
 print(root,flush=True)
 parser=argparse.ArgumentParser(description=__doc__)

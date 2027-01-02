@@ -31,6 +31,6 @@ Connection admission stays with the socket through response writes. It does not 
 when a handler returns. These are limits of this program and no promise about its
 memory.
 
-[The recorded pilot](benchmarks/viewer-slow-readers.json) measured the viewer from
+[The recorded pilot](archive/benchmarks/viewer-slow-readers.json) measured the viewer from
 before g9 step 2, which started `hades` processes. It stays as a record. The script
 that made it is gone with that viewer.

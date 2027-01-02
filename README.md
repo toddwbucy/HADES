@@ -297,11 +297,11 @@ Configure the `registered_providers` and `setup` sections as described in
 [the setup door](docs/specs/db-setup-door.md). For operations, read the
 [model-bound recovery contract](docs/operations/model-bound-recovery.md) and the
 workstation
-[backup procedure](docs/operations/thinkpad-backup-restore.md#managed-workspace);
+[backup procedure](docs/archive/operations/thinkpad-backup-restore.md#managed-workspace);
 a worked installation is
 [`scripts/install/thinkpad-managed-workspace.sh`](scripts/install/thinkpad-managed-workspace.sh),
 an idempotent step-by-step installer with `check` and `--dry-run`, run as
-[the laptop runbook](docs/installation-thinkpad.md#managed-workspace-2026-11-xx)
+[the laptop runbook](docs/archive/installation-thinkpad.md#managed-workspace-2026-11-xx)
 describes. A restore recovers a managed database's records, not a ready managed
 workspace: ownership rebinding is not yet supported.
 

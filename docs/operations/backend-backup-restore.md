@@ -1322,7 +1322,7 @@ the bare word `embedding`, and every exported line has that in its `_id`, which
 holds the collection's name (`embeddings/v0`).
 
 The controller writes the results, scrubbed, to
-`docs/evidence/backup-restore-drill-s33-2026-12.json` and commits it as
+`docs/archive/evidence/backup-restore-drill-s33-2026-12.json` and commits it as
 `Record the s33 restore drill on the backend host (s33)`. The last backup and the
 export of `s33_drill`, and of `s33_drill_restored` if a run met it, stay until you
 [remove them](#remove-the-last-copy-of-a-deleted-database).

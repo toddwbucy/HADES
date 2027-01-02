@@ -1193,7 +1193,7 @@ are allowed.
 
 ### Human-led reading and node boundaries
 
-The [PDF layout probe](pdf-layout-probe.md) records the initial extraction and
+The [PDF layout probe](archive/pdf-layout-probe.md) records the initial extraction and
 browser-selection evidence, remaining anchor work, and reproduction commands.
 
 The human identifies important passages by highlighting and classifying them.

@@ -155,7 +155,7 @@ fn process_env(config: &Config) -> Vec<(&'static str, OsString)> {
         // docling.rs reads this flag (`docling_onnx`'s `memory_opts`) as each
         // session is built, so it must be set before the first conversion;
         // its own `serve` turns it on by default for the same reason.
-        // Measured in docs/evidence/rust-extractor-acceptance-2026-12-14.json.
+        // Measured in docs/archive/evidence/rust-extractor-acceptance-2026-12-14.json.
         ("DOCLING_RS_NO_ARENA", OsString::from("1")),
     ]
 }

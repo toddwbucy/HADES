@@ -37,7 +37,7 @@ if args.staged_root is None:
     execution = root / 'execution'
     execution.mkdir(mode=0o700)
     sources = {'probe.py': Path(__file__).resolve(),
-               'helper.py': Path(__file__).resolve().parents[3] / 'scripts/test_isolated_database.py',
+               'helper.py': Path(__file__).resolve().parents[4] / 'scripts/test_isolated_database.py',
                'arangod': BIN / 'arangod', 'arangorestore': BIN / 'arangorestore',
                'icudtl.dat': BIN / 'icudtl.dat', 'icudtl_legacy.dat': BIN / 'icudtl_legacy.dat'}
     timezone_files = sorted((BIN / 'tzdata').iterdir())

@@ -137,7 +137,7 @@ For a running server, schedule and carry out these steps explicitly:
 
 Deployment validation must name the host and date; an old GPU-selection report
 does not establish the current running configuration. The first
-[ThinkPad installation](../../docs/installation-thinkpad-services.md) uses a
+[ThinkPad installation](../../docs/archive/installation-thinkpad-services.md) uses a
 standalone `hades-embedder.service` with `embedder.env`. The selector manages the
 `hades-embedder@NAME.service` template deployment described here. Moving a
 standalone installation to profiles requires the maintenance procedure above.
@@ -1078,7 +1078,7 @@ faiss-backed vector index is unavailable. Without it HADES reports each build as
 more than 100,000 vectors is refused. ArangoDB 3.12.11 still accepts this spelling
 and logs at startup that the option has been renamed to `vector-index`. The template
 here and the test runner use the old spelling. The
-[install notes](../../docs/installation-thinkpad.md#database-initialization) for a
+[install notes](../../docs/archive/installation-thinkpad.md#database-initialization) for a
 3.12.12.1 build use `vector-index`, and so does `scripts/verify_workspace_backup.py`.
 Which release brought the new one is not recorded here. The s32 plan says that
 ArangoDB does not let the option be switched off again once it is on. HADES has not tested that.

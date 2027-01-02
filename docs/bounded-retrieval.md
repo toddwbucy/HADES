@@ -7,7 +7,7 @@ streaming top-K heap, which retains keys/scores for at most the requested K and
 hydrates only those results. Equal scores use stable chunk/parent-key ordering.
 Every response names the path that ran in `ranking` (`index` or `exact`), and why
 in `ranking_reason`. The two engines are measured in
-[the benchmark](benchmarks/retrieval.md).
+[the benchmark](archive/benchmarks/retrieval.md).
 
 ## Which path a search takes
 
@@ -144,7 +144,7 @@ Maximum-size request bodies alone can occupy 1 GiB across 64 admitted readers.
 Those simultaneous extremes were not measured by the response pilot. Budget
 host/cgroup capacity for the full command mix and SDK queues before deployment;
 never set a daemon memory ceiling to 512 MiB on the strength of search accounting.
-[Reproduction and captured measurements](benchmarks/retrieval.md) state their scope. The server's AQL accounting likewise does not bound
+[Reproduction and captured measurements](archive/benchmarks/retrieval.md) state their scope. The server's AQL accounting likewise does not bound
 its process RSS. Keep OS-level capacity planning separate.
 
 Known cursors are deleted on success, failure, and cancellation. If an oversized

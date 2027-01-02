@@ -32,7 +32,7 @@ python -m pytest services/tests/test_training_topology.py
 cargo test -p hades-prefetch --lib
 ```
 
-`docs/audits/training-topology-baseline.json` records a bounded synthetic
+`docs/archive/audits/training-topology-baseline.json` records a bounded synthetic
 comparison of legacy leaked adjacency and corrected training-only adjacency:
 two architectures, three fixed seeds, 20 CPU epochs per run. The script constructs
 all data locally, loads no external model, and contacts no database/service.

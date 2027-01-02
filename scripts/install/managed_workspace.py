@@ -10,7 +10,7 @@ hands their output files to this helper. Standard library only, Python 3.11 or l
 artifacts into a backup the private driver made, checks modes, owners and bytes
 against inventories of the source taken before and after, and adds every copied file
 to the backup's manifest. It is the reference copy of the managed workspace backup
-(docs/operations/thinkpad-backup-restore.md, "Managed workspace").
+(docs/archive/operations/thinkpad-backup-restore.md, "Managed workspace").
 """
 import argparse
 import hashlib

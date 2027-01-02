@@ -1,4 +1,4 @@
-"""Write the hostile PDFs used by the s13 deployment check (docs/evidence/extractor-deployment-checks-2026-12-17.json). Usage: make_pdf_bombs.py <outdir>"""
+"""Write the hostile PDFs used by the s13 deployment check (docs/archive/evidence/extractor-deployment-checks-2026-12-17.json). Usage: make_pdf_bombs.py <outdir>"""
 import sys, zlib
 from pathlib import Path
 

@@ -110,11 +110,11 @@ CPU regressions use tiny deterministic model fixtures and real registration,
 tokenization and HTTP logic. Run them with the dependency/protobuf setup in
 [the test matrix](workstation-specific-tests.md); ordinary CI never loads the
 approved large model. Real-model evidence is recorded separately under
-`docs/evidence/` after the implementation and protocol are committed.
+`docs/archive/evidence/` after the implementation and protocol are committed.
 
 ## Reviewed protocol v2 qualification, 2026-10-21
 
-[Committed v2 evidence](../evidence/jina-code-v2-thinkpad-2026-10-21.json) passed
+[Committed v2 evidence](../archive/evidence/jina-code-v2-thinkpad-2026-10-21.json) passed
 on clean implementation `fe0c6dc34bbc4a7a0882000c7b9b99c0a24aeeb0` after the
 review corrections. It used the same approved artifact, runtime, GPU, fixed
 cases and thresholds as the initial run below. Both workload space IDs stayed
@@ -140,7 +140,7 @@ contextual code and production activation still require subsequent work.
 
 ## Initial ThinkPad qualification, 2026-10-21
 
-[Committed evidence](../evidence/jina-code-thinkpad-2026-10-21.json) passed on clean
+[Committed evidence](../archive/evidence/jina-code-thinkpad-2026-10-21.json) passed on clean
 implementation `2e2a7cd307b4480b6f89f6c3cad14313037831a2`, using the approved local
 artifact MD5 `446160668af00248832ed8cf5d8d4432`. The runtime was Torch 2.14.1,
 Transformers 4.52.4, CUDA 13.0 and the RTX PRO 5000 Blackwell laptop GPU.

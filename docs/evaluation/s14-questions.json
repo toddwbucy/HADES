@@ -1,5 +1,5 @@
 {
- "corpus": "docs/evidence/extractor-deployment-checks-2026-12-17.json (the 12-file set)",
+ "corpus": "docs/archive/evidence/extractor-deployment-checks-2026-12-17.json (the 12-file set)",
  "key_rule": "A question is answered by any stored passage that states the fact it asks for. Each expected entry is one such passage: a document key and a quote that passage contains. The key lists every such passage found in the 12-file set, not only the first.",
  "questions": [
   {
