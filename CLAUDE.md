@@ -44,11 +44,11 @@ scripts or inference workloads against the active server during audit discovery.
 
 ## Architecture
 
-Five workspace crates, deliberately layered:
+Six workspace crates, deliberately layered:
 
-- **hades-cli** — the `hades` binary. 14 top-level command groups
-  (`status`, `orient`, `extract`, `ingest`, `link`, `db`, `embed`, `codebase`,
-  `task`, `smell`, `graph-embed`, `schema`, `tools`, `daemon`). One module per
+- **hades-cli** — the `hades` binary. 17 top-level command groups (`reading`,
+  `graphable`, `status`, `orient`, `extract`, `ingest`, `link`, `db`, `embed`, `codebase`,
+  `task`, `smell`, `graph-embed`, `schema`, `tools`, `user`, `daemon`). One module per
   group under `src/commands/`; large groups split further
   (`codebase_ingest.rs`, `db_search.rs`, …). `hades ingest` is the single front
   door for ingesting any tree: it routes every file by extension and runs both
@@ -61,9 +61,12 @@ Five workspace crates, deliberately layered:
 - **hades-prefetch** — safetensors serialization, edge splitting, negative
   sampling, mmap graph access, and the async double-buffered prefetcher that
   feeds RGCN/GraphSAGE training.
-- **hades-frontend** — the `hades-viewer` binary (WebGL graph viewer). Depends
-  on **no** other HADES crate on purpose: it shells out to `hades` and consumes
-  the CLI's JSON/jsonl contract. Keep it that way.
+- **hades-extractor** — the document extraction service: docling.rs behind the
+  extraction gRPC contract.
+- **hades-frontend** — the `hades-viewer` binary, a client of the MCP endpoint over
+  HTTPS. It serves the graph viewer on loopback, maps and uploads the home folder,
+  and reads conversations. Depends on **no** other HADES crate on purpose: the MCP
+  tool contract is all it shares with the backend. Keep it that way.
 
 ### One dispatch layer, two front doors
 
@@ -79,19 +82,26 @@ mapping. Transports (the Unix-socket daemon listener, the LAN MCP endpoint in
 Authority comes from the transport, never from request bytes: a local Unix peer
 gets an admin ceiling, a network transport gets an agent ceiling, and a
 request's `session` field may only restrict itself downward. Every command
-carries an `AccessTier` (`Agent` / `Admin` / `Internal` / `Provisioning`) via
-`DaemonCommand::access_tier` — raw AQL, writes, and DDL are `Admin`. Adding a
+carries an `AccessTier` (`Agent` / `Workspace` / `Commit` / `Provisioning` / `Admin` /
+`Internal`) via `DaemonCommand::access_tier` — raw AQL, writes, and DDL are `Admin`. Adding a
 command means choosing its tier. See `docs/daemon-protocol.md` and
 `docs/model-operation-vocabulary.md`.
 
-`Provisioning` covers `db.create_database`, `db.schema_init`, `ingest.start` and
-`ingest.status`: what a remote agent needs to build its own graph, and nothing
-more. It is deliberately *not* folded into `Admin`, which would have handed over
-raw AQL and `db.purge` along with it. A transport granting it must supply
+`Provisioning` covers 14 commands: creating and seeding a database, ingest, authored
+graph writes, reading proposals, the home map and conversations
+(`docs/daemon-protocol.md`). `ingest.status` is `Agent`. It is deliberately *not* folded
+into `Admin`, which would have handed over raw AQL and `db.purge` along with it. A transport granting it must supply
 `ProvisioningLimits` — the database name prefixes it may create under and the
 directories an ingest may read. The MCP endpoint enables it only when both
 `--mcp-db-prefix` and `--mcp-ingest-root` are given; one alone leaves it off, and
-an empty prefix is refused at startup because it is a prefix of every name.
+an empty prefix is refused at startup because it is a prefix of every name. A client
+with its own database account is held to that database and not to the prefixes, and has
+no `db.create_database` and no ingest by path.
+
+The MCP endpoint serves only HTTPS (TLS 1.3 with post-quantum key exchange). Each client
+has a token in the clients file and can have a certificate. Its entry there can add
+`Workspace`, `Commit` and `Provisioning`. A client with its own account has workspaces,
+a home map, an uploads folder and its conversations.
 
 ### Ontology is data, not code
 
@@ -252,7 +262,8 @@ unbuilt work.
    through `_system`. So every database HADES did not create gets an explicit
    `hades` grant (`ro` or `none`) when it is created, and under proxy-only
    deployment the proxy's refusal of database drop and of user/grant changes is
-   what stops `hades` dropping a database.
+   what stops `hades` dropping a database. A user made by `hades user` has a
+   database of its own, on which `hades` holds `none`.
 2. **No database is a default, including for HADES's own state.**
    `bident_burn` held the `persephone_tasks` kanban and was dropped on
    2026-09-14 with the other superseded databases. The `task` commands run
@@ -308,12 +319,14 @@ unbuilt work.
 
 ## Docs worth reading before changing related code
 
+Records, evidence and retired guides are in `docs/archive/`. They say what was true on
+their date, not what is true now.
+
 `docs/daemon-protocol.md` (wire format, tiers) ·
 `docs/model-operation-vocabulary.md` (the closed agent-facing operation set) ·
 `docs/persephone-embedding-api.md` (PE-API v1) ·
 `docs/codebase-graph-ontology.md` (code graph primitives) ·
 `docs/declarative-schema.md` (schema lifecycle) ·
 `docs/mcp-deployment.md` (LAN endpoint, GPU preflight) ·
-`Bastion/graph-methodology.md` (the axiom-gated graph methodology the schema
-encodes) · `deploy/systemd/README.md` (user units, linger, load profiles) ·
+`deploy/systemd/README.md` (user units, linger, load profiles) ·
 `README.md` (install, ArangoDB user setup, systemd).

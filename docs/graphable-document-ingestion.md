@@ -156,14 +156,14 @@ from its archived bytes, but are not extracted or served by this command.
 The historical DOCX fixture recorded direct `w:body` child indices, styles,
 numbering XML, and image relationships. Those coordinates are not interchangeable
 with the new Markdown coordinates. A reviewed text export must retain the original
-archive and state any extraction limitations. PDF layout anchoring remains future
-work, using the Python extraction service and browser text selection.
+archive and state any extraction limitations. PDF layout anchoring does not
+exist.
 
 ## Search and ownership boundaries
 
-The general document-ingestion DOCX route is unsupported
-(`crates/hades-core/src/ingest_routing.rs`, `DOCUMENT_EXTENSIONS`). Feed a faithful
-text extraction to `hades ingest` with an explicit version-scoped `--id` and the
+`hades ingest` takes a DOCX directly (`crates/hades-core/src/ingest_routing.rs`,
+`DOCUMENT_EXTENSIONS`). To tie the search document to the reviewed export instead, feed
+that faithful text extraction to `hades ingest` with an explicit version-scoped `--id` and the
 `default` profile. This creates a derived search document, chunks, and embeddings;
 it does not create a second canonical argument. Store `canonical_graph_node` and
 the source hash on the derived document.
@@ -176,7 +176,8 @@ before linking. An overlap is a retrieval locator, not evidence for a new claim.
 `db query -c default` searches the derived chunks. Authored concept and section
 nodes are not independently embedded. Follow a returned chunk into the graph to
 recover its exact source context, definitions, qualifications, and illustrations.
-The inspected document pipeline calls `prechunk::embed_chunks` with `late=false`
+The document pipeline splits the text into chunks and embeds them one by one, or by late
+chunking where `embedding.document_late_chunking` is on
 (`crates/hades-core/src/pipeline/orchestrator.rs`, `Pipeline::chunk_embed_store`).
 Do not claim whole-document late chunking or one vector per heading.
 

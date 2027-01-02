@@ -1,7 +1,7 @@
 # Model-Facing Operation Vocabulary
 
-**Status:** v1.0
-**Date:** 2026-04-07
+**Status:** in force
+**Date:** 2026-04-07, last checked against the code on 2027-01-02
 **Scope:** Closed operation set for AI model agents interacting with HADES over MCP or the daemon socket
 **Relates to:** task_6e3f1c (Model-facing operation vocabulary audit), task_149770 (Codebase schema ontology)
 
@@ -122,7 +122,7 @@ The counts are the code's, 83 commands in all (`crates/hades-core/src/command_ta
 
 | Command | Parameters | Returns | Purpose |
 |---------|-----------|---------|---------|
-| `db.query` | `text`, `limit?`, `collection?`, `hybrid?`, `figure_limit?`, `ranking?`, `filter?` | Ranked document list with scores, plus a text-only `figures` list. `ranking` and `ranking_reason` name how the vectors were ranked, and `figures_ranking` and `figures_ranking_reason` say the same of the figures | Primary search: vector similarity, with a hybrid of vector and keyword term frequency by default where the database supports it (`hybrid: false` for plain). Vectors are ranked through a vector index where the database has one, and by exact scan otherwise. An index answer is approximate and can miss a row that the scan returns. `ranking: "exact"` reads every stored vector: slower, and refused above 100,000 vectors. `filter` holds conditions on declared fields of the profile's documents or files, and only the matching ones are ranked. `orient` lists the declared fields |
+| `db.query` | `text`, `limit?`, `collection?`, `hybrid?`, `rerank?`, `structural?`, `figure_limit?`, `ranking?`, `filter?` | Ranked document list with scores, plus a text-only `figures` list. `ranking` and `ranking_reason` name how the vectors were ranked, and `figures_ranking` and `figures_ranking_reason` say the same of the figures | Primary search: vector similarity, with a hybrid of vector and keyword term frequency by default where the database supports it (`hybrid: false` for plain). Vectors are ranked through a vector index where the database has one, and by exact scan otherwise. An index answer is approximate and can miss a row that the scan returns. `ranking: "exact"` reads every stored vector: slower, and refused above 100,000 vectors. `filter` holds conditions on declared fields of the profile's documents or files, and only the matching ones are ranked. `orient` lists the declared fields |
 | `embed.text` | `text` | Embedding vector, model name, dimension | Generate embedding for downstream use |
 
 ### 3.3 Document Retrieval
@@ -301,27 +301,7 @@ All parameters use `deny_unknown_fields` — typos and invented parameters are r
 
 ---
 
-## 7. Naming Audit
-
-### Flagged for Review
-
-| Current Name | Issue | Recommendation | Priority |
-|-------------|-------|----------------|----------|
-| `orient` | Uncommon verb; models may not auto-complete it | Consider alias `describe` or `context` | Low — functional, documented |
-| `task.dep` | Abbreviated; models may try `task.dependency` | Consider alias `task.dependency` | Low — works with documentation |
-| `link_code_smell` | Inconsistent separator (underscore vs dot) | Consider `smell.link` for consistency | Medium — breaks dot-namespace pattern |
-| `graph_embed.embed` | `graph_embed` uses underscore, not dot | Consider `graph.embed.embed` or leave as-is | Low — established pattern |
-
-### Confirmed Good
-
-All other names use standard vocabulary that models handle well:
-- CRUD family: `get`, `list`, `count`, `check`, `insert`, `update`, `delete`, `create`
-- Graph family: `traverse`, `neighbors`, `shortest_path`
-- Search: `query` (overloaded but universal), `embed`
-- Task lifecycle: `show`, `start`, `close`, `review`, `approve`, `block`, `unblock`, `handoff`
-- Compound names use dots for namespacing: `db.query`, `task.list`, `smell.check`
-
-### Naming Conventions
+## 7. Naming Conventions
 
 1. **Dot-separated namespaces**: `domain.action` (e.g., `db.get`, `task.list`)
 2. **Verb-based actions**: operations are verbs or verb phrases

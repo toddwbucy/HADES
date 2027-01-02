@@ -3,10 +3,8 @@
 This is the first implementation slice of [#225](https://github.com/toddwbucy/HADES/issues/225),
 following the [approved audit/design](database-embedding-profiles.md). It supplies
 portable Rust profile/space/receipt types and Rust/Python artifact primitives.
-No CLI, MCP, worker, HTTP route, or database operation activates these contracts
-yet. Existing databases retain their current behavior; no historical vectors
-are labeled verified. Review this foundation before adding the serving and
-persistence paths from the first planned implementation stage.
+Managed database setup and the verified embedder use them. No historical vectors are
+labeled verified.
 
 ## Artifact manifests
 

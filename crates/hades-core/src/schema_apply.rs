@@ -894,7 +894,7 @@ async fn ensure_collection(
 /// initial empty seed. The codebase universal layer doesn't count
 /// (those collections may exist from prior `codebase ingest` runs
 /// and shouldn't block schema bootstrap — see
-/// `docs/declarative-schema.md` §11).
+/// `docs/declarative-schema.md`, "In use").
 async fn check_not_in_use(pool: &ArangoPool, file: &SchemaFile) -> Result<(), ApplyError> {
     let universal: HashSet<&str> = crate::db::collections::CODEBASE
         .all_collections()
@@ -1434,7 +1434,7 @@ named_graphs:
 
     #[test]
     fn full_pipeline_a_realistic_yaml() {
-        // Mirror docs/declarative-schema.md §10's example.
+        // The shape of seeds/code-context-engineering.yaml.
         let yaml = r#"
 collections:
   - { name: axioms, type: document }

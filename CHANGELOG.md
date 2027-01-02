@@ -35,6 +35,11 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- The guides say what the code does (s82). About 50 statements in `CLAUDE.md` and the
+  guides were wrong and are corrected. `docs/declarative-schema.md` is rewritten, without the commands `schema
+  export` and `schema diff`, which never existed. The embedder part of the MCP guide and
+  the fields, keys and indexes in the code graph guide are rewritten too. The README
+  separates the backend from the front end on your own machine.
 - Records moved to `docs/archive/`: audits, evidence, benchmarks, the retired install on one
   laptop, two proposals that were never built, and the designs and plans of finished work up
   to 2026-12-21. `docs/` now holds the guides that are in use, the specs, and the newer

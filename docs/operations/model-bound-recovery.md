@@ -1,6 +1,6 @@
 # Model-bound workspace recovery
 
-This supplements the [ThinkPad backup procedure](../archive/operations/thinkpad-backup-restore.md) for
+This is for
 databases created through the internal [setup coordinator](../specs/recoverable-workspace-setup.md).
 It is an administrative backup/diagnostic contract, not an automated migration
 or a public frontend recovery feature. Existing databases are never adopted by
@@ -9,7 +9,7 @@ assigning them today's model checksum.
 ## Preserve the whole setup record
 
 Before taking a consistent backup, stop setup, ingestion and other writers using
-the existing workstation procedure. Keep these together in private storage:
+the procedure of your host ([backups on the backend host](backend-backup-restore.md)). Keep these together in private storage:
 
 - The logical database dump, including `hades_setup`, `hades_workspace`, document
   sources/chunks/vectors, job history and any authored/reading records.
@@ -27,9 +27,8 @@ the existing workstation procedure. Keep these together in private storage:
 
 Inventory and hash database records and ledger files before and after the dump
 and copy. Reject a backup if writers changed either side. Include the manifest
-and SHA-256 checksums in the private backup artifact. The existing ThinkPad
-rehearsal predates model-bound setup; its success is not evidence that the new
-ledger and registration files were backed up.
+and SHA-256 checksums in the private backup artifact. A rehearsal from before
+model-bound setup is no evidence that the new ledger and registration files were backed up.
 
 ## Diagnose before retrying
 

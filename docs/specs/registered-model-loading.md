@@ -2,8 +2,9 @@
 
 This slice of [#225](https://github.com/toddwbucy/HADES/issues/225) builds on the
 [identity contracts](embedding-identity-contract.md). It provides an administrative
-registration command and an internal Jina loading boundary. HTTP configuration,
-database setup, and existing workspaces do not activate this path yet.
+registration command and an internal Jina loading boundary. The verified embedder
+(`deploy/systemd/hades-embedder-verified.service`) serves a registered model, and managed
+database setup binds to one.
 
 ## Register an approved local model
 

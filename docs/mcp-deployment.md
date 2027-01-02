@@ -1587,24 +1587,22 @@ can pass systemd's default 90 s stop timeout (the unit sets no `TimeoutStopSec`)
 and be killed with SIGKILL; raise `TimeoutStopSec` in the unit if ingests run that
 long.
 
-### Changes for existing clients (the rmcp 3 port)
+### What a client can expect
 
 - No `Mcp-Session-Id` is returned. A client that sends one is not refused.
-- `GET` and `DELETE` on `/mcp` answer 405. Nothing was ever sent on the GET stream.
-- SSE resume is gone. A dropped response loses the request; resend it under a new
+- `GET` and `DELETE` on `/mcp` answer 405.
+- There is no SSE resume. A dropped response loses the request. Resend it under a new
   id. For `ingest_start` that can start a second job over the same tree, and the
   client does not learn the first job id.
 - A `tools/call` without an `id` is a notification: it gets 202, and no tool runs.
 - `notifications/cancelled` stops nothing. Started work runs to its end.
-- An unsupported protocol version gets 400 with -32022 and the supported list; a
+- An unsupported protocol version gets 400 with -32022 and the supported list. A
   modern request with a missing or mismatched `Mcp-Method`, `Mcp-Name` or
   `MCP-Protocol-Version` gets 400 with -32020.
-- Responses to plain tool calls are `application/json`, not a one-event SSE stream.
+- Responses to plain tool calls are `application/json`.
 - A request whose `Origin` is not on the allowlist gets 403.
 - Anything but HTTP/1.0 and 1.1 gets 505.
-- The 16 MiB request body cap is unchanged. rmcp 3 brings its own 4 MiB default,
-  which HADES raises to match.
-- The 25 tools of that time kept their names, descriptions and input schemas.
+- A request body may hold 16 MiB.
 
 The deployed workflow checker speaks `2026-07-28` by default; pass `--legacy` for a
 server that only speaks `2025-11-25`.
@@ -1747,38 +1745,20 @@ prefix, and `systemctl show -p Environment` will not reveal the problem
 because it reports only inline `Environment=` directives and never expands
 `EnvironmentFile=`. Check `/proc/<pid>/environ` instead.
 
-### Sequence length is a hardware property, and the numbers are lower than they look
+### Sequence length
 
-Bisected on a GPU host's GPU 2 (RTX 2000 Ada, 16 GiB) on 2026-09-12, fresh
-process, `expandable_segments`, batch of one:
+`HADES_EMBEDDER_MAX_TOKENS` is the longest input that the embedder takes, 15000 when it is
+not set. `/v1/models` reports it, clients size their windows from it, and a longer input
+is refused by name (`PE_INPUT_TOO_LARGE`).
 
-| tokens | result |
-|---|---|
-| 30000 | OOM, peak 15,856 MiB of 16,380 |
-| 24000 | OOM, peak 15,796 MiB |
-| 16384 | OOM |
-| 16000 | OOM |
-| **15000** | **OK, last size that completes** |
-| 12000 | OK |
+The load profiles in `deploy/systemd/` set **32768**, the documented length of Jina v4, with
+`HADES_EMBEDDER_BATCH_SIZE=1`. That fits a 16 GiB card too: the peak on an RTX 2000 Ada was
+15,596 of 16,380 MiB, measured after the embedder stopped holding tensors that it discards
+(#208). Older text that names 11,900 or 15,000 tokens as the limit of that card is from
+before. The [profiles](../deploy/systemd/README.md) hold the measurements.
 
-The model is 9,216 MiB resident, leaving roughly 6 GiB for activations, and
-one forward pass over ~16k tokens does not fit in that.
-
-**Two traps in those numbers.**
-
-Jina v4 advertises 32768 and `MAX_TOKENS` was hardcoded to it. That is the
-architectural limit, not what fits on a given card.
-
-And Yeomna's embedder advertised **16384 on this same card**, which reads
-like evidence that 16k works. It is not. That was a *refusal threshold* — the
-service rejected longer inputs with "N tokens exceeds max_tokens 16384" and
-chunked what it accepted, so it never ran 16k through the model in one pass
-either.
-
-`HADES_EMBEDDER_MAX_TOKENS` defaults to **14000**, below the bisected 15000,
-because the shipped `HADES_EMBEDDER_BATCH_SIZE=4` has four sequences sharing
-the activation headroom a single-sequence probe measured. **16000 is not a
-safe round number, it is the first size that fails.**
+A batch counts sequences, and memory goes by tokens. Raise the batch size only with a
+measurement on your card.
 
 ### Preflight: the service refuses a busy card rather than OOMing on it
 
@@ -1791,22 +1771,15 @@ GPU, which is the expensive kind of wrong.
 with a message naming the processes holding the device:
 
 ```
-refusing to load on cuda:0: 9778 MiB free of 48538 MiB, need 11264 MiB
-(model 9216 MiB plus 2048 MiB working headroom). Currently on this device:
+refusing to load on cuda:0: 9778 MiB free of 48538 MiB, need 10240 MiB
+(model 8192 MiB plus 2048 MiB working headroom). Currently on this device:
 2986361, 38494 MiB, python. Free the device, lower HADES_EMBEDDER_MAX_TOKENS,
 or point CUDA_VISIBLE_DEVICES at a card with room.
 ```
 
-**The default check detects contention, it does not predict OOM**, and the
-distinction matters. A full activation estimate — 0.45 MiB per token, derived
-from the 32,768-token run peaking at 23,906 MiB — comes to 15,966 MiB at
-`MAX_TOKENS=15000`, which exceeds the 15,489 MiB free on an *idle* 16 GiB
-card. A check built that way refuses configurations that demonstrably work.
-Peak depends on allocator behaviour that varies run to run, so it is not
-predictable from a resident-size constant. The default therefore asks only
-whether the card can hold the model with room to work, which is exactly what
-separates a free card from an occupied one. The true edge is enforced by
-`MAX_TOKENS` being set from measurement.
+**The default check detects contention. It does not predict that memory runs out.** It asks
+whether the card can hold the model (8192 MiB) with room to work (2048 MiB), which tells a
+free card from an occupied one. `MAX_TOKENS`, set from a measurement, guards the true edge.
 
 When a blunt guarantee is wanted instead, set the flat floor:
 
@@ -1814,54 +1787,20 @@ When a blunt guarantee is wanted instead, set the flat floor:
 HADES_EMBEDDER_MIN_FREE_VRAM_MIB=24576   # "24 GiB or refuse"
 ```
 
-which overrides the computed check entirely. That is the right setting for
-the large-document instance, since the 32,768-token run peaked at 23,906 MiB
-and no drift in an estimate can quietly erode an explicit floor.
+which overrides the computed check. The profiles of the 48 GiB cards set a floor. The
+profile of the 16 GiB card does not, because the floor would refuse that card.
 
-Verified 2026-09-12: idle 16 GiB card passes (15,489 free against 11,264
-needed), A6000 carrying a 38 GiB job refuses (9,778 free against 11,264).
+### Longer documents
 
-### Oversized documents: move them to an A6000
-
-For a document that needs more, move it rather than raising the 16 GiB card's
-ceiling. **Measured on a GPU host's GPU 1 (RTX A6000, 49 GiB) on 2026-09-12: a
-full 32,768-token input embeds successfully, peaking at 23,906 MiB.** That is
-under half the card, so the limit there is jina v4's architectural 32768
-rather than the hardware.
-
-Run it as a second instance on its own port, leaving the GPU 2 service in
-place for ordinary traffic:
-
-```bash
-CUDA_VISIBLE_DEVICES=1 \
-HADES_EMBEDDER_DEVICE=cuda:0 \
-HADES_EMBEDDER_PORT=8088 \
-HADES_EMBEDDER_MAX_TOKENS=32768 \
-HADES_EMBEDDER_MODEL=<model-path> \
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-  .venv/bin/python -m embedding.http_server
-```
-
-The two instances share the model directory read-only and do not interfere.
-Point the oversized job at `http://localhost:8088/v1` and leave everything
-else on 8087.
-
-This is what makes the WeaverTools Specs reachable: at 25k-47k estimated
-tokens they exceed the 16 GiB card at any setting, and the five largest
-exceed 32768 even here, so those still need segmentation. The six between
-16k and 32k embed whole on an A6000 and nowhere else.
+A document over the ceiling is split into windows, and one service handles both: see
+[Long-document embedding](long-document-embedding.md). To use another card, switch the load
+profile. Every profile binds the same port, so no client changes, and only one can run.
 
 ### Model location
 
 `HADES_EMBEDDER_MODEL=<model-path>`
 
-Naming the path directly makes `HF_HOME` irrelevant to this service. The
-duplicate under `~/.cache/huggingface` was removed 2026-09-12 after sha256
-verification that both weight shards and the adapter matched the pinned
-`853c867b` snapshot. `core/config/embedders/jina_v4.yaml` in the Python HADES
-was repointed at the same path at that time, because it referenced the model
-by HF name and would otherwise have silently re-downloaded 7.4 GB against a
-cold cache.
+Naming the path makes `HF_HOME` irrelevant to this service.
 
 Restricting GPU visibility at the driver level is preferred over selecting a
 device in the application, since it makes the other cards invisible rather

@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/toddwbucy/HADES/actions/workflows/ci.yml/badge.svg)](https://github.com/toddwbucy/HADES/actions/workflows/ci.yml)
 
-HADES is a local knowledge workspace for reading sources, building persistent
+HADES is a personal knowledge workspace for reading sources, building persistent
 knowledge graphs, and working with an agent over the same evidence. The human
 explores and reviews in a browser. The agent retrieves context and proposes work
 through MCP. Rust services and ArangoDB hold the objects, relationships, source
@@ -40,9 +40,23 @@ The graph explorer offers Read, Split, and Graph views with Auto, Wide, and
 Compact layouts. Agent conversations remain in the agent's
 terminal or client.
 
+## Two parts
+
+HADES runs as two parts, and they can be two machines:
+
+- **The backend** holds ArangoDB, the embedder, the extractor and the HADES daemon with
+  its MCP endpoint. It wants a GPU.
+- **The front end** is `hades-viewer`, on the machine where you work. It needs only the
+  endpoint's address and an identity folder. Your agent, such as Claude Code, connects to
+  the same endpoint.
+
+To set up a front end for a backend that already runs, go to
+[Install the front end on the laptop](deploy/systemd/README.md#install-the-front-end-on-the-laptop).
+The rest of this part is about the backend.
+
 ## Requirements
 
-- **Linux and ArangoDB** for the local database and Unix-socket services.
+- **Linux and ArangoDB** on the backend, for the database and Unix-socket services.
   Configure a database account and the socket paths it can access.
 - **Rust via rustup and `protoc`** to build. The compiler, rustfmt, and Clippy
   versions are pinned in [rust-toolchain.toml](rust-toolchain.toml).
@@ -54,7 +68,7 @@ terminal or client.
   [embedding API contract](docs/persephone-embedding-api.md).
   Managed (model-bound) databases need the verified provider service
   (`python -m embedding.verified_server`, see [deploy/systemd](deploy/systemd/README.md)).
-- **A modern browser** for the workspace, with WebGL for the graph view.
+- **A modern browser** on the front end's machine, with WebGL for the graph view.
 
 Graph reads, authored graph writes, and mechanical Markdown import do not need
 an embedder. Guided-reading uploads need the extractor. Semantic search embeds
@@ -67,22 +81,20 @@ installations, before increasing document limits.
 
 ## Build and configure
 
-From a checkout, install the command line tool and the viewer into
-Cargo's binary directory. The extractor is installed separately
+From a checkout, install the command line tool on the backend and the viewer on the
+machine where you work. Both go into Cargo's binary directory. The extractor is installed separately
 ([installation](docs/installation.md#extraction-service-hades-extractor)).
 
 ```bash
-cargo install --locked --path crates/hades-cli
-cargo install --locked --path crates/hades-frontend
-hades --help
-hades-viewer --help
+cargo install --locked --path crates/hades-cli       # the backend
+cargo install --locked --path crates/hades-frontend  # your own machine
 ```
 
 Ensure Cargo's binary directory is on `PATH`. For development without installing,
 use `cargo build --locked --workspace`; binaries are in Cargo's debug target
 directory. No JavaScript build step is required for the bundled browser assets.
 
-Copy the configuration to a local file and review its database sockets, service
+On the backend, copy the configuration to a local file and review its database sockets, service
 endpoints, and resource settings before use:
 
 ```bash
@@ -101,7 +113,10 @@ explicitly with `--db` (alias for `--database`). CLI output defaults to JSON on
 stdout, with logs and progress on stderr.
 
 For ArangoDB account setup and systemd installation, use the
-[system installation guide](docs/installation.md). For Python environments,
+[system installation guide](docs/installation.md), and for the services as they run
+today the [systemd guide](deploy/systemd/README.md). `hades user add` then makes a user
+with a database of its own and the identity folder for that user's front end: see
+[MCP deployment](docs/mcp-deployment.md). For Python environments,
 bindings, and service entry points, use [Python services](services/README.md).
 Installing Python packages does not download every model or start services.
 
@@ -295,14 +310,11 @@ Configure the `registered_providers` and `setup` sections as described in
 [database embedding profiles](docs/specs/database-embedding-profiles.md),
 [recoverable workspace setup](docs/specs/recoverable-workspace-setup.md), and
 [the setup door](docs/specs/db-setup-door.md). For operations, read the
-[model-bound recovery contract](docs/operations/model-bound-recovery.md) and the
-workstation
-[backup procedure](docs/archive/operations/thinkpad-backup-restore.md#managed-workspace);
-a worked installation is
-[`scripts/install/thinkpad-managed-workspace.sh`](scripts/install/thinkpad-managed-workspace.sh),
-an idempotent step-by-step installer with `check` and `--dry-run`, run as
-[the laptop runbook](docs/archive/installation-thinkpad.md#managed-workspace-2026-11-xx)
-describes. A restore recovers a managed database's records, not a ready managed
+[model-bound recovery contract](docs/operations/model-bound-recovery.md). The worked
+installation of September to November 2026 on one laptop is a record:
+[its runbook](docs/archive/installation-thinkpad.md#managed-workspace-2026-11-xx) and
+[its backup procedure](docs/archive/operations/thinkpad-backup-restore.md#managed-workspace).
+A restore recovers a managed database's records, not a ready managed
 workspace: ownership rebinding is not yet supported.
 
 ## Connect an agent through MCP

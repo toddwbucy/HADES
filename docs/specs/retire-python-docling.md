@@ -1,6 +1,6 @@
 # Retire the Python Docling extractor
 
-Status: design, built to a draft PR, checked by CI. Plan step s9 under goal g3.
+Status: done, merged in PR 268. The text below is the design. Plan step s9 under goal g3.
 Date: 2026-12-16.
 
 ## Merge precondition

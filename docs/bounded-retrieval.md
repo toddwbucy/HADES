@@ -92,14 +92,10 @@ connections, retaining slots through response writes, so MCP peers cannot use up
 the local socket. Excess connections close before request parsing;
 clients must reconnect with bounded backoff. Unix writes have a 15-second deadline,
 including framing and flushing. MCP TCP connections have a five-minute absolute
-lifetime, including stalled reads/writes and SSE streams. Clients reconnect using
-their existing session and Last-Event-ID; a socket expiry does not delete the
-session. MCP additionally admits 32 sessions, 64 retained request owners, and
-64 concurrent GET/resume streams per process. A request reservation survives HTTP
-cancellation and remains held through explicit SDK cache cleanup and any queued
-response stream. Session slots return only after the worker has exited and both
-manager maps are cleaned. These operational count limits are tested at saturation
-and constrain retained work; they are not process RSS guarantees.
+lifetime, including stalled reads and writes. The MCP endpoint keeps no sessions and
+resumes no stream: a dropped response loses the request. At most 64 dispatches run at
+one time. A dispatch outlives a client that hangs up, and one over the limit gets
+`MCP_BUSY`.
 
 MCP request bodies are collected through an explicit 16 MiB byte limit before
 SDK parsing, including chunked bodies with no Content-Length. Body reads have a
@@ -107,20 +103,8 @@ SDK parsing, including chunked bodies with no Content-Length. Body reads have a
 Bearer authorization runs first. This explicit middleware is required because
 the SDK does not use Axum's body extractors.
 
-Messages entering MCP SDK queues are limited to 2 MiB of serialized JSON, measured
-without allocating an extra serialized copy. Oversized responses become terminal
-`MCP_RESPONSE_TOO_LARGE` errors with their original request IDs; oversized
-non-responses terminate the transport. Handler-side allocations still need their
-own limits. SDK channel/cache capacity remains 16 messages.
-
-An isolated test verifies reconnecting an active request using Last-Event-ID.
-The installed rmcp 2.2 implementation removes normal terminal-response caches
-immediately; completed-response replay therefore fails, despite its exposed
-completed-cache TTL setting. Do not promise late replay after completion. Cancelled
-requests use a conservative 60-second retention window followed by explicit cache
-removal. Normal terminal responses release their owner after cleanup acknowledgment;
-any response stream still queued to HTTP retains its own reservation reference.
-Clients should back off on admission errors and reinitialize after session expiry.
+A response over 2 MiB of serialized JSON becomes an `MCP_RESPONSE_TOO_LARGE` error with
+the original request id. Handler-side allocations still need their own limits.
 
 Wire limits apply before JSON parsing, including chunked responses. Row count is
 only a work limit, not an estimate of memory use. The reservations are conservative

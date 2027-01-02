@@ -61,28 +61,25 @@ hades --db my_codebase schema apply seeds/code-context-engineering.yaml
 # 3. Ingest a codebase into the universal ontology.
 hades --db my_codebase codebase ingest .
 
-# 4. Run the smell scan; static-tier hits write compliance_edges
-#    automatically, behavioral / architectural hits surface as JSON.
+# 4. Run the smell scan. It reports hits as JSON, fails on a static-tier hit,
+#    and writes nothing.
 hades --db my_codebase smell check src/
 
-# 5. Query — agent reads compliance edges to answer
-#    "what code violates errors-as-data?"
-hades --db my_codebase db query "code violating errors-as-data"
+# 5. Record a violation as a compliance edge, then read the edges.
+hades --db my_codebase link codebase_files/<file key> --claims CS-10
+hades --db my_codebase smell report
 ```
 
-After step 4, every file or symbol with a static-tier violation has a
-`compliance_edges` document linking it to the violated `smell_specs`
-document. An agent (or a human) asking _why_ a particular smell exists
+After step 5, the file has a `compliance_edges` document linking it to the violated
+`smell_specs` document. An agent (or a human) asking _why_ a particular smell exists
 can traverse one edge in the other direction:
 `smell_specs → axioms` is encoded by the `related_axiom` field on
 each smell spec.
 
 ## Idempotency
 
-`schema apply` is safe to re-run. Existing collections trigger a 409
-Conflict that is treated as success; per-document writes use
-`onDuplicate=replace`; named graphs already created get the same
-treatment. The universal codebase layer is exempt from the
+`schema apply` gives the same result when it runs again. Once the axioms and smells are
+there, the database counts as in use, and the second run needs `--force`. The universal codebase layer is exempt from the
 `--force`-required "in-use" guard — you can apply a seed onto a
 database that already has `codebase ingest` data.
 

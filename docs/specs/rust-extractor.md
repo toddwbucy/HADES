@@ -1,6 +1,6 @@
 # Rust extractor service (docling.rs)
 
-Status: design, for approval. Plan step s8 under goal g3. Date: 2026-12-14.
+Status: built as `crates/hades-extractor`. The text below is the design. Plan step s8 under goal g3. Date: 2026-12-14.
 
 ## Intent
 

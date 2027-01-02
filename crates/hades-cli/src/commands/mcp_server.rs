@@ -480,10 +480,9 @@ async fn require_bearer(
 // ---------------------------------------------------------------------------
 
 /// Refuse to serve on anything but a loopback, RFC1918, or IPv6
-/// unique-local (fc00::/7) address. The LAN endpoint is plain HTTP with
-/// bearer tokens — acceptable only inside the explicitly trusted
-/// network, so a public or wildcard bind is a configuration error, not
-/// a choice.
+/// unique-local (fc00::/7) address. The endpoint speaks only TLS 1.3 with
+/// bearer tokens, and it is still meant for a trusted network, so a public
+/// or wildcard bind is a configuration error, not a choice.
 pub fn ensure_private_bind(addr: &SocketAddr) -> Result<()> {
     let ip = addr.ip();
     let ok = match ip {

@@ -136,11 +136,10 @@ For a running server, schedule and carry out these steps explicitly:
    Preserve logs and revert the installed script/template if needed.
 
 Deployment validation must name the host and date; an old GPU-selection report
-does not establish the current running configuration. The first
-[ThinkPad installation](../../docs/archive/installation-thinkpad-services.md) uses a
-standalone `hades-embedder.service` with `embedder.env`. The selector manages the
-`hades-embedder@NAME.service` template deployment described here. Moving a
-standalone installation to profiles requires the maintenance procedure above.
+does not establish the current running configuration. The selector manages the
+`hades-embedder@NAME.service` template described here. A standalone
+`hades-embedder.service` with its own settings file is another way to run the embedder, and
+moving from it to profiles takes the maintenance steps above.
 
 Run the isolated selector regressions (fake systemctl/busctl/curl, temporary
 enablement links, no GPU/network):
@@ -150,8 +149,8 @@ python3 -m unittest discover -s scripts/tests -p test_embedder_profile.py -v
 ```
 
 **Measure the ceiling on your own hardware, with your own documents.** The
-example numbers are from olympus and two of them were wrong before they were
-measured properly. A synthetic probe put the 16 GiB card at 15,000 tokens, and
+example numbers are from one host, before the embedder stopped holding tensors it
+discards (#208), and two of them were wrong before they were measured properly. A synthetic probe put the 16 GiB card at 15,000 tokens, and
 real documents through the running service put it between 11,926 (passes
 repeatedly) and 12,196 (out of memory). A synthetic probe put the 48 GiB card's
 32,768-token peak at 23,906 MiB, and a real 31,871-token document peaked at
