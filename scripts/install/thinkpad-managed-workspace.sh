@@ -6,7 +6,7 @@
 # main build, register the Jina snapshot, configure the provider and the setup ledger,
 # switch the embedder to the verified provider unit, create the managed database with
 # `hades db setup`, back it up, move the reading desk into it, ingest the first corpus,
-# and back it up again. docs/installation-thinkpad.md, "Managed workspace", says what to
+# and back it up again. docs/archive/installation-thinkpad.md, "Managed workspace", says what to
 # look at after each step.
 #
 # Every step tests its own postcondition first and reports "already done" without
@@ -602,7 +602,7 @@ require_driver() {
   [[ -f $DRIVER ]] || refuse "the private backup driver is missing"
   driver_ready ||
     refuse "the backup driver does not declare --database yet; extend it first" \
-      "(docs/operations/thinkpad-backup-restore.md, Driver changes)"
+      "(docs/archive/operations/thinkpad-backup-restore.md, Driver changes)"
 }
 
 require_tmp() {
@@ -766,7 +766,7 @@ print(json.dumps(s, sort_keys=True))' "$LOCAL_INSTALL/preflight-224.py")
       run python3 "$LOCAL_INSTALL/preflight-224.py"
       NOTICE="install-main stopped hades-viewer and hades-daemon and may not have restarted
 them. Re-run install-main: it restarts them and repeats the post-install checks. To
-roll back, see docs/installation-thinkpad.md, Roll back 52d04d4, with $backup."
+roll back, see docs/archive/installation-thinkpad.md, Roll back 52d04d4, with $backup."
       run systemctl --user stop hades-viewer.service
       run systemctl --user stop hades-daemon.service
       run install -m 755 "$BUILD/hades" "$BIN_DIR/.hades.new"
@@ -810,7 +810,7 @@ roll back, see docs/installation-thinkpad.md, Roll back 52d04d4, with $backup."
     run_to "$backup/after.json" "${snapshot[@]}"
     run cmp "$backup/before.json" "$backup/after.json"
     mark install-main.checked "$backup"
-    say "installed; to roll back, see docs/installation-thinkpad.md, Roll back 52d04d4," \
+    say "installed; to roll back, see docs/archive/installation-thinkpad.md, Roll back 52d04d4," \
       "with $backup"
   fi
   if ! checkout_at_installer; then
@@ -1079,7 +1079,7 @@ act_move_desk() {
   fi
   NOTICE="move-desk stopped hades-daemon and hades-viewer and has not restarted them.
 Re-run move-desk to resume after its last completed phase, or undo the move as
-docs/installation-thinkpad.md describes and start them by hand."
+docs/archive/installation-thinkpad.md describes and start them by hand."
   run systemctl --user stop hades-viewer.service
   run systemctl --user stop hades-daemon.service
 
@@ -1324,7 +1324,7 @@ workspace: a restored database has a new incarnation that the copied setup recei
 cannot authorize, and ownership rebinding is not supported
 (docs/operations/model-bound-recovery.md). $SOURCE_DB is retired only after the
 operator records acceptance of that limitation, with the date, in
-docs/installation-thinkpad.md, "Retirement gate". The drop is by hand, outside HADES.
+docs/archive/installation-thinkpad.md, "Retirement gate". The drop is by hand, outside HADES.
 This script never drops a database.
 EOF
 }

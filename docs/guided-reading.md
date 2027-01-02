@@ -107,7 +107,7 @@ boundaries and notes for the same source. Existing duplicates are not merged;
 remove the copies you no longer want on the desk.
 
 On desktop screens, **Wide layout** expands both side panels. Narrow screens retain
-the stacked layout. The [browser regression evidence](specs/reading-desk-evidence.json)
+the stacked layout. The [browser regression evidence](archive/specs/reading-desk-evidence.json)
 was recorded before g9 step 2 removed the page's chat.
 
 ## Source fidelity and anchors

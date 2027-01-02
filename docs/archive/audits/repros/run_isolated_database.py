@@ -18,7 +18,7 @@ import time
 from historical_source import source_root
 
 # Reuse the maintained runner's tested address-space and process-group controls.
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "scripts"))
 from test_isolated_database import bounded_process, stop_group
 
 

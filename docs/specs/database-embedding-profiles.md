@@ -596,8 +596,8 @@ establish an optimal overlap, an 8K/32K deployment ceiling, or quality equivalen
   types/configuration and private mock Unix sockets; no model or database.
 - A private CLI mock probe configured `fixture/smaller-model`, dimension 384:
   the current CLI requested `jinaai/jina-embeddings-v4` and accepted 2,048
-  dimensions. See the [reproducible probe](../audits/database_embedding_profile_probe.py)
-  and [sanitized evidence](../audits/database-embedding-profile-evidence.json).
+  dimensions. See the [reproducible probe](../archive/audits/database_embedding_profile_probe.py)
+  and [sanitized evidence](../archive/audits/database-embedding-profile-evidence.json).
 - Existing chunking tests: **38 passed**; retrieval guards: **3 passed**.
   Commands and documentation checks are recorded in the accompanying evidence
   file. These checks cover current reusable behavior, not the unimplemented

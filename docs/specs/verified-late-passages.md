@@ -112,16 +112,16 @@ Without those options it checks provider/transport only. No model download, live
 corpus or installed service is involved. This is a fixed smoke qualification, not
 a general retrieval benchmark; its text passthrough extractor is a test fixture.
 
-The [ThinkPad run on 2026-10-21](../evidence/jina-late-thinkpad-2026-10-21.json)
+The [ThinkPad run on 2026-10-21](../archive/evidence/jina-late-thinkpad-2026-10-21.json)
 passed against clean implementation `d0b63f9`: all six expected documents ranked
 first; the 12,384-byte Unicode source yielded 11 passages over four windows, with
 every token range independently checked. Peak allocated GPU memory was 8.27 GiB.
-The separate [initial preflight failure](../evidence/jina-late-thinkpad-2026-10-21-preflight.json)
+The separate [initial preflight failure](../archive/evidence/jina-late-thinkpad-2026-10-21-preflight.json)
 records a qualification-runner CUDA initialization mistake corrected before the
 successful run. These results qualify provider/transport behavior, not database
 late-document storage or extraction quality.
 
-The subsequent [database qualification](../evidence/jina-late-documents-thinkpad-2026-10-21.json)
+The subsequent [database qualification](../archive/evidence/jina-late-documents-thinkpad-2026-10-21.json)
 passed at clean implementation `419b503`: recoverable setup and identical retry,
 eight real-model file ingestions, all six expected public-search matches at rank
 one, then the same 11-passage/four-window Unicode source persisted and recounted.

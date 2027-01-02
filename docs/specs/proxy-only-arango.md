@@ -878,7 +878,7 @@ All of these join the Rust lib tests in CI. None needs ArangoDB.
 
 ### 4.3 Live check on VM 180
 
-The results go into an evidence file, `docs/evidence/proxy-only-arango-vm180.json`.
+The results go into an evidence file, `docs/archive/evidence/proxy-only-arango-vm180.json`.
 The check uses a scratch database with a name that starts with `s12b_check`.
 Per critical rule 3, it never touches a database someone queries.
 

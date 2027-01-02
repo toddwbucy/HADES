@@ -191,7 +191,7 @@ The existing 24-query seed remains preliminary. Representative judgments, measur
 results and baseline-derived regression thresholds are still outstanding.
 
 The research corpus consists of evolving public-facing paper drafts describing
-the intended completed project. The [workload plan](../../evaluation/retrieval/workload-plan.md)
+the intended completed project. The [workload plan](../../../evaluation/retrieval/workload-plan.md)
 records candidate questions, a version-aware judgment protocol and a planned
 claim-to-code check. Draft claims alone do not establish implemented capabilities.
 The user identified `Bastion/`; nine Markdown drafts (122,263 bytes) were frozen

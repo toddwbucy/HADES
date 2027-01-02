@@ -249,7 +249,7 @@ Current adapter coverage notes (retained as limitations, not silently repaired):
 
 ## Cutover and rollback — DOCUMENTATION ONLY, NOT EXECUTED
 
-This section follows [Code-file identities and migration](code-file-identities.md).
+This section follows [Code-file identities and migration](../code-file-identities.md).
 It does not authorize production commands, service operations, snapshots, or
 configuration changes. Neither scratch database is an approved cutover target.
 

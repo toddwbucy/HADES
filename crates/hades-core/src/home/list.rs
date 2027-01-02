@@ -50,7 +50,7 @@ const TRIES: usize = 3;
 /// What the server may hold for a query, the walk below a folder aside.
 pub(super) const SERVER_BYTES: u64 = 64 * MIB as u64;
 /// What the server may hold for the walk below a folder: the `memory-limit` that
-/// docs/installation-thinkpad-services.md:130 sets for any one query. The line
+/// docs/archive/installation-thinkpad-services.md:130 sets for any one query. The line
 /// after it sets 1 GiB for all queries together, so the walks that
 /// [`BELOW_WALKS`] lets in leave half of that to everything else.
 ///

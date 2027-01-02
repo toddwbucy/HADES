@@ -36,7 +36,7 @@ versions are recorded under **NVIDIA driver versions must agree** below.
 
 No existing HADES or ArangoDB system units or `arangod` on PATH were found.
 Keep the existing shared Python environment untouched; use a dedicated service
-environment. The Ubuntu package commands in [installation.md](installation.md)
+environment. The Ubuntu package commands in [installation.md](../installation.md)
 are not applicable to this host.
 
 ## Local build workspace
@@ -560,7 +560,7 @@ Refresh an existing browser tab to load the new assets. In a saved conversation,
 **Revoke remembered read permission** removes it. Installation does not enable
 that preference automatically. Use **Resume** if the conversation was disconnected
 by the daemon restart. Reading removal/restoration and duplicate prevention are
-described in [Guided document reading](guided-reading.md).
+described in [Guided document reading](../guided-reading.md).
 
 > g9 step 2 removed the conversation controls named here (December 2026).
 
@@ -789,14 +789,14 @@ in effect.
 Draft for the operator's run. Replace `2026-11-xx` with the run date when the run is
 recorded; until then this section is the plan, not a record. It carries out Part C of
 the managed database design,
-[db-setup-door.md](specs/db-setup-door.md#part-c-the-laptop-runbook-and-first-corpus-docs-operator-steps):
+[db-setup-door.md](../specs/db-setup-door.md#part-c-the-laptop-runbook-and-first-corpus-docs-operator-steps):
 install main `09df08f`, register the Jina snapshot, switch the embedder to the verified
 provider, create `Conveyance_KG_v2` with `hades db setup`, back it up, move the reading
 desk into it, ingest the first corpus, and back it up again. `Conveyance_KG` stays
 until the [retirement gate](#retirement-gate) is passed.
 
 The steps are an installation script,
-[`scripts/install/thinkpad-managed-workspace.sh`](../scripts/install/thinkpad-managed-workspace.sh),
+[`scripts/install/thinkpad-managed-workspace.sh`](../../scripts/install/thinkpad-managed-workspace.sh),
 with a standard-library helper beside it, `managed_workspace.py`, for the JSON checks
 and the backup copy. This section says how to run it, what to look at after each step,
 and what phase 2 records.
@@ -1156,7 +1156,7 @@ directories themselves:
 
 A pass in `backup-2` does not prove that the managed workspace can be brought back from
 that backup. Per the model-bound recovery contract's
-[restore boundary](operations/model-bound-recovery.md#restore-and-migration-boundary),
+[restore boundary](../operations/model-bound-recovery.md#restore-and-migration-boundary),
 a restored database has a different database incarnation even at the same name and
 endpoint, the copied setup receipt cannot authorize it, and ownership rebinding is not
 supported. A restore of `Conveyance_KG_v2` today therefore recovers its records, not a

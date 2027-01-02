@@ -9,7 +9,7 @@ Do not merge this change until every host whose user-level `hades-extractor`
 unit runs `python -m extraction.server` has been switched to the
 `hades-extractor` binary. Such a unit fails at its next start once its
 checkout has this change. The workstation snapshot in
-`docs/installation-thinkpad-services.md` records one, and the managed-workspace
+`docs/archive/installation-thinkpad-services.md` records one, and the managed-workspace
 installer's own check (`systemctl --user is-active ... hades-extractor`) would
 then fail on that host too. Step s13 switches the dev VM. This change edits no
 host and no unit. It adds a note to that snapshot and to the installation
@@ -22,16 +22,16 @@ build could go on. The owner can reverse any of them in review.
 
 1. **The PDF layout probe.** `scripts/probe_pdf_layout.py` calls Python
    Docling directly. With it come `scripts/probe_pdf_layout.cjs`,
-   `scripts/tests/test_probe_pdf_layout.py` and `docs/pdf-layout-probe.md`.
+   `scripts/tests/test_probe_pdf_layout.py` and `docs/archive/pdf-layout-probe.md`.
    It is a dated experiment for guided reading, not part of the extraction
    path. It is kept, and its doc now says to install the pinned Docling pair
    in a private environment, because the services environment no longer has
    it. Delete it instead?
 2. **Hosts that still run the Python service.** Settled: it is the merge
    precondition above, not a code change.
-3. **Audit repros.** `docs/audits/repros/extraction_cancellation.py` and
+3. **Audit repros.** `docs/archive/audits/repros/extraction_cancellation.py` and
    `extraction_message_boundaries.py` import the removed module, so they no
-   longer run. They are kept unchanged with the rest of `docs/audits/`, as
+   longer run. They are kept unchanged with the rest of `docs/archive/audits/`, as
    dated records whose hashes name the files they measured. Delete them?
 
 ## Intent
@@ -111,8 +111,8 @@ Every Python test that goes has a Rust counterpart from s8:
   embedder install. The CI lock does not take it, because no CPU test needs it.
 - **`start-extraction` and `stop-extraction`** in `services/Makefile`. They
   call `systemctl` on the unit name, which is the same for the Rust service.
-- **Dated records.** The CHANGELOG history, `docs/audits/`,
-  `docs/evidence/`, earlier specs and plans, and the workstation snapshots
+- **Dated records.** The CHANGELOG history, `docs/archive/audits/`,
+  `docs/archive/evidence/`, earlier specs and plans, and the workstation snapshots
   keep their text. They describe what was true when written. The workstation
   services snapshot gets a short note (open question 2).
 

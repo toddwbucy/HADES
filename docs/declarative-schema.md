@@ -608,7 +608,7 @@ demonstration any user or evaluator can reproduce in five commands.
 - No raw AQL for models: YAML is the
   model-friendly authoring format; AQL is internal
 - Design for training distribution: YAML structure can be tuned to match what 24-32B models expect
-- [Agent Memory Architecture](design-agent-memory-and-system-prompt.md)
+- [Agent Memory Architecture](archive/design-agent-memory-and-system-prompt.md)
   — `schema apply` is part of how agent memory DBs get provisioned
 
 ---

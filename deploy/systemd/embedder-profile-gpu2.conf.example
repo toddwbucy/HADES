@@ -12,7 +12,7 @@
 #
 # Before #208 the ceiling was 11,900, bisected 2026-09-13 with real documents
 # (11,926 passed, 12,196 was the first OOM). The evidence for both is in
-# docs/evidence/thinkpad-ceiling-bisect-nohead-2026-12-13.json.
+# docs/archive/evidence/thinkpad-ceiling-bisect-nohead-2026-12-13.json.
 #
 # BATCH_SIZE is 1, as on the A6000 profiles at the same ceiling. Batch size is a
 # count, and the real constraint is total tokens in a pass: late chunking packs

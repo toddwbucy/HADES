@@ -11,10 +11,10 @@ MCP Task. This design leaves room for s11 and does not build it.
 
 Authority: CLAUDE.md, the section "One dispatch layer, two front doors" with its
 "Provisioning" subsection, and rules 1 to 4. Related documents are
-[daemon-protocol.md](../daemon-protocol.md),
-[model-operation-vocabulary.md](../model-operation-vocabulary.md),
-[mcp-deployment.md](../mcp-deployment.md) and the
-[test matrix](workstation-specific-tests.md).
+[daemon-protocol.md](../../daemon-protocol.md),
+[model-operation-vocabulary.md](../../model-operation-vocabulary.md),
+[mcp-deployment.md](../../mcp-deployment.md) and the
+[test matrix](../../specs/workstation-specific-tests.md).
 
 ## Sources and versions relied on
 
@@ -41,7 +41,7 @@ operator. They are the ones to check while reading.
 ## 1. Today
 
 > Section 1 is the state before s10. `--mcp-token-file` was removed in s11. See
-> [MCP deployment](../mcp-deployment.md#clients-and-credentials).
+> [MCP deployment](../../mcp-deployment.md#clients-and-credentials).
 
 ### Transport
 

@@ -8,7 +8,7 @@ database. It does not activate database pairing or change installed services.
 
 ## Public-search evidence on the ThinkPad
 
-The [2026-10-21 UTC public-search run](../evidence/jina-public-search-thinkpad-2026-10-21.json)
+The [2026-10-21 UTC public-search run](../archive/evidence/jina-public-search-thinkpad-2026-10-21.json)
 passed on clean implementation `60616ac77b17cab07ef02b53b6c832db94420a4e`,
 using the existing approved Jina registration on the RTX PRO 5000 laptop GPU.
 The shared `db.query` handler resolved explicit provider routes with the legacy
@@ -23,7 +23,7 @@ check took 2.956 seconds. The report records provider/runtime identities and
 per-query timings; concurrent workstation tests and these small fixtures do not
 establish production throughput or a model-quality comparison.
 
-The [post-review run](../evidence/jina-public-search-reviewed-thinkpad-2026-10-21.json)
+The [post-review run](../archive/evidence/jina-public-search-reviewed-thinkpad-2026-10-21.json)
 also passed on clean `1791df30d017c934891729846e7d30a63be17109` after grouping
 detail reads by parent while retaining only one complete source at a time.
 All six public retrieval/source-text checks and the long-source tokenizer gates
@@ -31,7 +31,7 @@ still passed. The original measurement is retained above.
 
 ## ThinkPad file-ingestion result: 2026-10-21 UTC
 
-The [foreground file-ingestion run](../evidence/jina-file-ingestion-thinkpad-2026-10-21.json)
+The [foreground file-ingestion run](../archive/evidence/jina-file-ingestion-thinkpad-2026-10-21.json)
 passed on clean implementation `9929668ae0b31dc48f12f80f0da136d6df6edb8a` on
 2026-10-21 UTC. All eight fixed sources entered through bounded file snapshots
 and private gRPC extraction before actual verified Jina planning/inference.
@@ -146,9 +146,9 @@ machine failure cannot guarantee cleanup.
 
 ## ThinkPad result: 2026-10-20
 
-The [complete report](../evidence/jina-qualification-thinkpad-2026-10-20.json)
+The [complete report](../archive/evidence/jina-qualification-thinkpad-2026-10-20.json)
 passed on clean implementation commit `d9474e5200027b83b2dc58fe89688c9308bb0bb3`.
-The [failed tokenizer preflight](../evidence/jina-qualification-thinkpad-2026-10-20-preflight.json)
+The [failed tokenizer preflight](../archive/evidence/jina-qualification-thinkpad-2026-10-20-preflight.json)
 is retained for the protocol correction described below.
 
 The run used the NVIDIA RTX PRO 5000 Blackwell Generation Laptop GPU, CUDA runtime
@@ -184,7 +184,7 @@ runtime, not the separate Transformers 4.57.6 environment or legacy vector space
 
 ## ThinkPad token-planning result: 2026-10-20
 
-The [token-planning report](../evidence/jina-token-planning-thinkpad-2026-10-20.json)
+The [token-planning report](../archive/evidence/jina-token-planning-thinkpad-2026-10-20.json)
 passed on clean implementation commit `8dc3de2b6aadc52d52d70bbac26c0272c0bc80d1`,
 using the same registered artifacts, runtime, and embedding space as above.
 The original six retrieval answers ranked first in both provider and stored-vector
@@ -207,7 +207,7 @@ GPU usage returned to its initial 495 MiB, and installed services were unchanged
 
 ## ThinkPad registered-discovery result: 2026-10-20
 
-The [registered-discovery report](../evidence/jina-provider-discovery-thinkpad-2026-10-20.json)
+The [registered-discovery report](../archive/evidence/jina-provider-discovery-thinkpad-2026-10-20.json)
 passed on clean implementation commit `885c4dd4d6fc7a9c0d4c25eb8dfcaed645a1b344`,
 using the same registered artifacts, runtime, and embedding space. Rust resolved
 `qualification-jina` through the explicit installation catalog, read the protected
@@ -231,7 +231,7 @@ evidence for the internal registered-provider flow; public setup remains gated.
 
 ## ThinkPad recoverable-setup result: 2026-10-21 UTC
 
-The [recoverable-setup report](../evidence/jina-recoverable-setup-thinkpad-2026-10-21.json)
+The [recoverable-setup report](../archive/evidence/jina-recoverable-setup-thinkpad-2026-10-21.json)
 passed on clean implementation commit `d8ce9c668101b5411ccd8b1c9c23724cb1253324`,
 using the same registered artifacts, runtime, and embedding space. The setup
 coordinator created the harness-owned disposable database, persisted its ownership

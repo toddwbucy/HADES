@@ -4,7 +4,7 @@
 > daemon, extractor, ArangoDB and embedder units described here were stopped and
 > removed, and the backend runs on the dev VM only. This page is kept as a record.
 > Its `--mcp-token-file` flag was also retired in s11 (see
-> [MCP deployment](mcp-deployment.md#clients-and-credentials)).
+> [MCP deployment](../mcp-deployment.md#clients-and-credentials)).
 
 Recorded 2026-10-18 after CPU/database/browser/GPU verification. See
 [the installation record](installation-thinkpad.md) for prerequisites, source
@@ -179,7 +179,7 @@ WantedBy=default.target
 ## `~/.config/systemd/user/hades-extractor.service`
 
 Switched from the Python extractor to the Rust binary on 2026-12-16 (s9 removed
-the Python service; see [its retirement](specs/retire-python-docling.md)). This
+the Python service; see [its retirement](../specs/retire-python-docling.md)). This
 is the unit as installed; the template is `deploy/systemd/hades-extractor.service`
 and the installer's `install-main` step checks for it.
 

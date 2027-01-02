@@ -35,6 +35,10 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ### Changed
 
+- Records moved to `docs/archive/`: audits, evidence, benchmarks, the retired install on one
+  laptop, two proposals that were never built, and the designs and plans of finished work up
+  to 2026-12-21. `docs/` now holds the guides that are in use, the specs, and the newer
+  designs. A test fails when a link in a document leads to no file.
 - The reader of the viewer shows the original PDF of a document that came from the home folder,
   opens it at the page that holds the passage of a search hit, and names it by its file name.
   A button shows the text that an agent sees. The PDF is read from the home folder of the same

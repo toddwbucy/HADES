@@ -12,8 +12,8 @@ Its `index-status` and `create-index` rows no longer describe the commands, and
 `index-verify` is not in it. Both commands now refuse a name that is not a vector
 collection, and rows are counted through the collection count call, so the note on an
 interpolated collection name in the count query is closed. The current contract is in
-the [daemon protocol](../daemon-protocol.md#dbcreate_index-admin) and the
-[deployment notes](../../deploy/systemd/README.md#vector-index).
+the [daemon protocol](../../daemon-protocol.md#dbcreate_index-admin) and the
+[deployment notes](../../../deploy/systemd/README.md#vector-index).
 
 ## Common return and authority rules
 

@@ -74,7 +74,7 @@ python scripts/install/check_jina_model.py --model /path/to/pinned/snapshot --de
 The check compares every task-adapter tensor with the checkpoint and runs a
 short embedding. It refuses an unavailable CUDA device instead of accepting CPU
 fallback. It does not validate the maximum context window. See the
-[ThinkPad installation record](../docs/installation-thinkpad.md) for the dependency
+[ThinkPad installation record](../docs/archive/installation-thinkpad.md) for the dependency
 mismatch that prompted these constraints and the measured installation results.
 
 ## Distribution contracts

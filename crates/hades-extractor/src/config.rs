@@ -59,7 +59,7 @@ pub struct Config {
     /// A PDF with more pages is refused before conversion. `None` means no
     /// cap. Admitted work is never cancelled, so without one a 200,000-page
     /// file held a worker at about 5 cores for 28 minutes on VM 180, long
-    /// after its client gave up (docs/evidence/extractor-deployment-checks-2026-12-17.json).
+    /// after its client gave up (docs/archive/evidence/extractor-deployment-checks-2026-12-17.json).
     pub max_pages: Option<usize>,
     pub models_dir: PathBuf,
 }
@@ -120,7 +120,7 @@ impl Config {
             900,
         )?;
         let idle_timeout = (idle_secs > 0).then(|| Duration::from_secs(idle_secs));
-        // Measured on VM 180 (docs/evidence/rust-extractor-acceptance-2026-12-14.json):
+        // Measured on VM 180 (docs/archive/evidence/rust-extractor-acceptance-2026-12-14.json):
         // the default is the largest worker count whose peak stays under the
         // 12 GiB budget, 4 GiB below the unit's MemoryMax=16G. Two passes over
         // the s8 corpus peaked at 3.8 GiB with 1 worker, 6.6 GiB with 2 and

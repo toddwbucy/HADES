@@ -1,6 +1,6 @@
 # ThinkPad workspace backup and recovery
 
-The nightly backups of the backend host are in [backend-backup-restore.md](backend-backup-restore.md).
+The nightly backups of the backend host are in [backend-backup-restore.md](../../operations/backend-backup-restore.md).
 
 This procedure was validated on 2026-10-18 with ArangoDB 3.12.12-1 and HADES
 commit `15e2c9565a9c051ca8a2b17c625cc6005b3aa0fa`. It covers the local
@@ -8,7 +8,7 @@ commit `15e2c9565a9c051ca8a2b17c625cc6005b3aa0fa`. It covers the local
 [service configuration](../installation-thinkpad-services.md).
 
 For workspaces created with a saved embedding profile, also follow the
-[model-bound recovery contract](model-bound-recovery.md). This older workstation
+[model-bound recovery contract](../../operations/model-bound-recovery.md). This older workstation
 rehearsal does not cover setup ledgers, provider registrations or ownership
 reconciliation after restoring a managed database. The
 [Managed workspace](#managed-workspace) section below adds the ledger and the registry
@@ -135,7 +135,7 @@ the runbook records the real run. A database-only backup cannot restore the setu
 ownership record, so one artifact holds three parts: the database dump, taken in the
 driver's quiet window, then the complete setup ledger and the model registry's records
 with the artifacts they name, copied straight after it under an inventory comparison.
-The [model-bound recovery contract](model-bound-recovery.md) says why each part matters
+The [model-bound recovery contract](../../operations/model-bound-recovery.md) says why each part matters
 and where restore stops.
 
 Each artifact meets three requirements:
