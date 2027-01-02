@@ -17,6 +17,15 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
 
 ## [Unreleased]
 
+### Removed
+
+- Library code that no HADES program used, with its tests: the internal
+  `pipeline::profiled_code` (one-file code storage for model-bound databases, #225, never
+  connected to a command), the database cache `db::cache` and its `moka` dependency,
+  `daemon_client`, `Pipeline::process_batch`, and the import helpers `bulk_insert` and
+  `insert_documents_detailed`. No command, MCP tool or stored data changes. A model-bound
+  database still refuses code, as before.
+
 ### Changed
 
 - The reader of the viewer shows the original PDF of a document that came from the home folder,

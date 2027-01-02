@@ -4,15 +4,12 @@
 //! reader client and writes to the writer client.
 
 use serde_json::Value;
-use tracing::{debug, instrument, trace, warn};
+use tracing::{debug, instrument, warn};
 
 use super::error::ArangoError;
 use super::pool::ArangoPool;
 use super::segment::{collection_segment, document_path};
 use super::transport::ArangoClient;
-
-/// Default number of documents per batch for bulk inserts.
-const DEFAULT_CHUNK_SIZE: usize = 1000;
 
 // ---------------------------------------------------------------------------
 // Document operations
@@ -122,13 +119,6 @@ impl ImportResult {
             updated: 0,
         }
     }
-
-    fn merge(&mut self, other: &ImportResult) {
-        self.created += other.created;
-        self.errors += other.errors;
-        self.empty += other.empty;
-        self.updated += other.updated;
-    }
 }
 
 /// Import documents in NDJSON format (atomic batch).
@@ -196,166 +186,6 @@ pub async fn insert_documents(
         "import complete"
     );
     Ok(result)
-}
-
-/// Import documents in NDJSON format with per-document error reporting.
-///
-/// Unlike [`insert_documents`], this uses `complete=false&details=true`: a
-/// document that ArangoDB rejects (illegal `_key`, malformed body) fails
-/// alone instead of aborting the whole batch, and the response's `details`
-/// array reports each rejection with its line number and reason (#180).
-///
-/// `overwrite` has the same semantics as [`insert_documents`]: `true` maps
-/// to `onDuplicate=replace`, `false` leaves duplicate keys as per-document
-/// errors.
-///
-/// Returns the [`ImportResult`] counts together with the raw detail strings
-/// for any rejected documents (empty when everything imported).
-#[instrument(skip(pool, docs), fields(db = %pool.database(), count = docs.len()))]
-pub async fn insert_documents_detailed(
-    pool: &ArangoPool,
-    collection: &str,
-    docs: &[Value],
-    overwrite: bool,
-) -> Result<(ImportResult, Vec<String>), ArangoError> {
-    if docs.is_empty() {
-        return Ok((ImportResult::empty(), Vec::new()));
-    }
-
-    let segment = collection_segment(collection)?;
-    let path = if overwrite {
-        format!(
-            "import?collection={segment}&type=documents&complete=false&details=true&onDuplicate=replace"
-        )
-    } else {
-        format!("import?collection={segment}&type=documents&complete=false&details=true")
-    };
-
-    let mut ndjson = String::new();
-    for (i, doc) in docs.iter().enumerate() {
-        if i > 0 {
-            ndjson.push('\n');
-        }
-        ndjson.push_str(&serde_json::to_string(doc)?);
-    }
-
-    debug!(
-        collection,
-        doc_count = docs.len(),
-        overwrite,
-        "importing documents (per-document error reporting)"
-    );
-
-    let resp = pool
-        .writer()
-        .post_raw(&path, &ndjson, "application/x-ndjson")
-        .await?;
-
-    let result = ImportResult::from_response(&resp);
-    let details: Vec<String> = resp["details"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|d| d.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    debug!(
-        created = result.created,
-        errors = result.errors,
-        updated = result.updated,
-        "import complete"
-    );
-    Ok((result, details))
-}
-
-/// Error returned when a chunked bulk insert fails partway through.
-///
-/// Earlier chunks may have been committed (each chunk is atomic via
-/// `complete=true`, but the overall bulk insert is **chunk-atomic**, not
-/// fully atomic).
-#[derive(Debug)]
-pub struct PartialImportError {
-    /// Aggregated results from chunks that succeeded before the failure.
-    pub committed: ImportResult,
-    /// The error that caused the failure.
-    pub error: ArangoError,
-}
-
-impl std::fmt::Display for PartialImportError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "bulk import failed after {} created: {}",
-            self.committed.created, self.error
-        )
-    }
-}
-
-impl std::error::Error for PartialImportError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.error)
-    }
-}
-
-/// Bulk insert documents with automatic chunking.
-///
-/// Splits `docs` into chunks of `chunk_size` (default 1000) and imports
-/// each chunk atomically.  The overall operation is **chunk-atomic**: each
-/// chunk is all-or-nothing, but earlier chunks are committed even if a
-/// later chunk fails.
-///
-/// On partial failure, returns `Err(PartialImportError)` containing
-/// the aggregated results from committed chunks plus the underlying error.
-#[instrument(skip(pool, docs), fields(db = %pool.database(), total = docs.len()))]
-pub async fn bulk_insert(
-    pool: &ArangoPool,
-    collection: &str,
-    docs: &[Value],
-    chunk_size: Option<usize>,
-    overwrite: bool,
-) -> Result<ImportResult, PartialImportError> {
-    let chunk_size = chunk_size.unwrap_or(DEFAULT_CHUNK_SIZE);
-    if chunk_size == 0 {
-        return Err(PartialImportError {
-            committed: ImportResult::empty(),
-            error: ArangoError::Request("chunk_size must be > 0".to_string()),
-        });
-    }
-
-    let mut total = ImportResult::empty();
-
-    for (i, chunk) in docs.chunks(chunk_size).enumerate() {
-        trace!(chunk_index = i, chunk_size = chunk.len(), "importing chunk");
-        match insert_documents(pool, collection, chunk, overwrite).await {
-            Ok(result) => total.merge(&result),
-            Err(error) => {
-                return Err(PartialImportError {
-                    committed: total,
-                    error,
-                });
-            }
-        }
-    }
-
-    if total.errors > 0 {
-        warn!(
-            collection,
-            created = total.created,
-            errors = total.errors,
-            chunks = docs.len().div_ceil(chunk_size),
-            "bulk insert partial failure — some documents were not written"
-        );
-    } else {
-        debug!(
-            collection,
-            created = total.created,
-            chunks = docs.len().div_ceil(chunk_size),
-            "bulk insert complete"
-        );
-    }
-    Ok(total)
 }
 
 /// Upsert documents using `onDuplicate=replace`.
@@ -577,8 +407,6 @@ mod tests {
         replace_document_checks_the_collection: |pool, c| replace_document(&pool, c, "k", &json!({}));
         insert_documents_checks_the_collection: |pool, c| insert_documents(&pool, c, &[json!({})], false);
         insert_documents_overwrite_checks_the_collection: |pool, c| insert_documents(&pool, c, &[json!({})], true);
-        insert_documents_detailed_checks_the_collection: |pool, c| insert_documents_detailed(&pool, c, &[json!({})], false);
-        insert_documents_detailed_overwrite_checks_the_collection: |pool, c| insert_documents_detailed(&pool, c, &[json!({})], true);
         upsert_documents_checks_the_collection: |pool, c| upsert_documents(&pool, c, &[json!({})]);
         count_collection_checks_the_collection: |pool, c| count_collection(&pool, c);
         count_collection_via_checks_the_collection: |pool, c| count_collection_via(pool.writer(), c);

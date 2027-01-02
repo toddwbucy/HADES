@@ -7,7 +7,6 @@ pub mod code;
 mod command_table;
 pub mod config;
 pub mod conversations;
-pub mod daemon_client;
 pub mod db;
 pub mod dispatch;
 pub mod embedding_profile;

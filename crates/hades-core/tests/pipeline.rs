@@ -1,9 +1,9 @@
 //! Tests for the pipeline orchestrator types and configuration.
 //!
 //! Integration tests require running Persephone services and ArangoDB.
-//! These tests validate types, config defaults, and summary logic.
+//! These tests validate types, and config defaults.
 
-use hades_core::pipeline::{DocumentResult, PipelineConfig, PipelineSummary};
+use hades_core::pipeline::{DocumentResult, PipelineConfig};
 
 #[test]
 fn test_pipeline_config_defaults() {
@@ -45,50 +45,6 @@ fn test_document_result_failure() {
     };
     assert!(!result.success);
     assert!(result.error.is_some());
-}
-
-#[test]
-fn test_pipeline_summary_counts() {
-    let results = vec![
-        DocumentResult {
-            doc_key: "doc_a".to_string(),
-            success: true,
-            chunk_count: 5,
-            figures: 0,
-            figures_skipped: 0,
-            figures_skipped_reasons: Default::default(),
-            duration_ms: 200,
-            error: None,
-        },
-        DocumentResult {
-            doc_key: "doc_b".to_string(),
-            success: false,
-            chunk_count: 0,
-            figures: 0,
-            figures_skipped: 0,
-            figures_skipped_reasons: Default::default(),
-            duration_ms: 50,
-            error: Some("failed".to_string()),
-        },
-        DocumentResult {
-            doc_key: "doc_c".to_string(),
-            success: true,
-            chunk_count: 8,
-            figures: 0,
-            figures_skipped: 0,
-            figures_skipped_reasons: Default::default(),
-            duration_ms: 300,
-            error: None,
-        },
-    ];
-
-    let summary = PipelineSummary::from_results(results, 1000);
-
-    assert_eq!(summary.total, 3);
-    assert_eq!(summary.succeeded, 2);
-    assert_eq!(summary.failed, 1);
-    assert_eq!(summary.results.len(), 3);
-    assert_eq!(summary.total_duration_ms, 1000);
 }
 
 #[test]

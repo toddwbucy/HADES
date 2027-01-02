@@ -126,7 +126,7 @@ socket is a startup `ArangoError::Config`. Failures there surface as
 `status` / `db.health` report a `route` object. With fallback on, nothing
 changes. Runbook: `deploy/systemd/README.md`, "Proxy-only ArangoDB".
 `ArangoPool` layers health and pooling on top;
-`db::query`, `db::crud`, `db::vector`, `db::index`, `db::cache` are the call
+`db::query`, `db::crud`, `db::vector`, `db::index` are the call
 surfaces. `db::keys` canonicalizes raw identifiers into ArangoDB keys (strips a
 trailing `v\d+`, maps `.` and `/` to `_`) — go through it rather than
 hand-rolling keys.

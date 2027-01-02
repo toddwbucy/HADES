@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
-use tracing::{debug, error, info, instrument};
+use tracing::{error, info, instrument};
 
 use crate::chunking::windows::WindowPlan;
 use crate::chunking::{ChunkingStrategy, TextChunk};
@@ -123,42 +123,6 @@ pub struct DocumentResult {
     /// Error message if processing failed.
     pub error: Option<String>,
 }
-
-/// Summary of a batch pipeline run.
-#[derive(Debug)]
-pub struct PipelineSummary {
-    /// Per-document results.
-    pub results: Vec<DocumentResult>,
-    /// Total documents processed.
-    pub total: usize,
-    /// Successful documents.
-    pub succeeded: usize,
-    /// Failed documents.
-    pub failed: usize,
-    /// Total wall-clock time in milliseconds.
-    pub total_duration_ms: u64,
-}
-
-impl PipelineSummary {
-    /// Build a summary from a list of document results.
-    pub fn from_results(results: Vec<DocumentResult>, total_duration_ms: u64) -> Self {
-        let total = results.len();
-        let succeeded = results.iter().filter(|r| r.success).count();
-        Self {
-            total,
-            succeeded,
-            failed: total - succeeded,
-            results,
-            total_duration_ms,
-        }
-    }
-}
-
-/// How many documents `process_batch` extracts before it embeds and stores
-/// them, on a profile that stores figures. Each extraction then carries its
-/// pictures' crops, up to about 8 MiB a document, and the whole batch
-/// extracted up front held every one of them at once (PR 278 review).
-pub const FIGURE_BATCH_GROUP: usize = 4;
 
 /// The document processing pipeline.
 ///
@@ -319,215 +283,6 @@ impl Pipeline {
         }
         self.process_inner(file_path, doc_key, chunker).await?;
         Ok(())
-    }
-
-    /// Process a batch of documents with two-phase GPU optimization.
-    ///
-    /// **Phase 1** — Extract all documents (VLM stays loaded on GPU).
-    /// **Phase 2** — Chunk and embed all extracted content (embedder loaded).
-    ///
-    /// On a profile that stores figures the phases run per group of
-    /// [`FIGURE_BATCH_GROUP`] documents, so the crops held between them do
-    /// not grow with the batch.
-    ///
-    /// Per-document errors are isolated: one failure does not abort the batch.
-    ///
-    /// Each document comes with its finished key, stored as given; see
-    /// [`Self::process_document`].
-    #[instrument(skip(self, chunker, documents), fields(batch_size = documents.len()))]
-    pub async fn process_batch(
-        &self,
-        documents: &[(&Path, &str)],
-        chunker: &(dyn ChunkingStrategy + Send + Sync),
-    ) -> PipelineSummary {
-        let batch_start = Instant::now();
-        let mut results = Vec::with_capacity(documents.len());
-
-        if let Err(error) =
-            crate::embedding_profile::admission::require_legacy(&self.db, "document ingestion")
-                .await
-        {
-            return PipelineSummary::from_results(
-                documents
-                    .iter()
-                    .map(|(_, doc_key)| DocumentResult {
-                        doc_key: doc_key.to_string(),
-                        success: false,
-                        chunk_count: 0,
-                        figures: 0,
-                        figures_skipped: 0,
-                        figures_skipped_reasons: BTreeMap::new(),
-                        duration_ms: 0,
-                        error: Some(error.to_string()),
-                    })
-                    .collect(),
-                batch_start.elapsed().as_millis() as u64,
-            );
-        }
-
-        // A profile that stores figures asks the extractor for every
-        // picture's crop, so the two phases run per group rather than over
-        // the whole batch: the crops held between them then stay bounded by
-        // the group, whatever the batch size (PR 278 review). Without
-        // figures an extraction is text, and the batch stays one group.
-        let profile = self.config.profile;
-        let group = if profile.figures.is_some() && profile.figure_embeddings.is_some() {
-            FIGURE_BATCH_GROUP
-        } else {
-            documents.len().max(1)
-        };
-        for documents in documents.chunks(group) {
-            self.process_group(documents, chunker, &mut results).await;
-        }
-
-        let total_duration = batch_start.elapsed().as_millis() as u64;
-        let summary = PipelineSummary::from_results(results, total_duration);
-        info!(
-            total = summary.total,
-            succeeded = summary.succeeded,
-            failed = summary.failed,
-            duration_ms = summary.total_duration_ms,
-            "batch complete"
-        );
-        summary
-    }
-
-    /// Both phases of `process_batch` over one group of documents, appending
-    /// each document's result to `results`.
-    async fn process_group(
-        &self,
-        documents: &[(&Path, &str)],
-        chunker: &(dyn ChunkingStrategy + Send + Sync),
-        results: &mut Vec<DocumentResult>,
-    ) {
-        // -- Phase 1: Extract every document of the group ------------------
-        info!(count = documents.len(), "phase 1: extracting documents");
-        // (doc_key, extract_result, extraction_duration_ms)
-        let mut extractions: Vec<Option<(String, ExtractResult, u64)>> =
-            Vec::with_capacity(documents.len());
-
-        for &(path, doc_key) in documents {
-            if let Some(refused) = refused_key(doc_key) {
-                results.push(refused);
-                extractions.push(None);
-                continue;
-            }
-            let doc_key = doc_key.to_string();
-            let extract_start = Instant::now();
-            // An image file is stored with its figure (s15/g6), which phase 2
-            // does not know how to do, so it runs its whole path here rather
-            // than failing as "no content" or losing its picture.
-            if self.stores_figures_for(path) {
-                let outcome = self.process_image(path, &doc_key, chunker).await;
-                let duration = extract_start.elapsed().as_millis() as u64;
-                results.push(match outcome {
-                    Ok(stored) => DocumentResult {
-                        doc_key,
-                        success: true,
-                        chunk_count: stored.chunk_count,
-                        figures: stored.figures,
-                        figures_skipped: stored.figures_skipped,
-                        figures_skipped_reasons: stored.figures_skipped_reasons.clone(),
-                        duration_ms: duration,
-                        error: None,
-                    },
-                    Err(e) => {
-                        error!(doc_key, error = %e, "image ingest failed");
-                        DocumentResult {
-                            doc_key,
-                            success: false,
-                            chunk_count: 0,
-                            figures: 0,
-                            figures_skipped: 0,
-                            figures_skipped_reasons: BTreeMap::new(),
-                            duration_ms: duration,
-                            error: Some(e.to_string()),
-                        }
-                    }
-                });
-                extractions.push(None);
-                continue;
-            }
-            match self.extract(path, self.document_options().await).await {
-                Ok(result) => {
-                    let extraction_ms = extract_start.elapsed().as_millis() as u64;
-                    debug!(
-                        doc_key,
-                        text_len = result.full_text.len(),
-                        extraction_ms,
-                        "extracted"
-                    );
-                    extractions.push(Some((doc_key, result, extraction_ms)));
-                }
-                Err(e) => {
-                    let extraction_ms = extract_start.elapsed().as_millis() as u64;
-                    error!(doc_key, error = %e, "extraction failed");
-                    results.push(DocumentResult {
-                        doc_key,
-                        success: false,
-                        chunk_count: 0,
-                        figures: 0,
-                        figures_skipped: 0,
-                        figures_skipped_reasons: BTreeMap::new(),
-                        duration_ms: extraction_ms,
-                        error: Some(match e {
-                            PipelineError::Extraction(e) => format!("extraction: {e}"),
-                            e => e.to_string(),
-                        }),
-                    });
-                    extractions.push(None);
-                }
-            }
-        }
-
-        // -- Phase 2: Chunk + Embed + Store --------------------------------
-        info!("phase 2: chunking, embedding, and storing");
-        for extraction in extractions {
-            let Some((doc_key, extract_result, extraction_ms)) = extraction else {
-                continue; // already recorded as failed
-            };
-
-            let phase2_start = Instant::now();
-            match self
-                .chunk_embed_store(&doc_key, &extract_result, chunker)
-                .await
-            {
-                Ok(stored) => {
-                    let duration = extraction_ms + phase2_start.elapsed().as_millis() as u64;
-                    info!(
-                        doc_key,
-                        chunk_count = stored.chunk_count,
-                        figures = stored.figures,
-                        duration_ms = duration,
-                        "stored"
-                    );
-                    results.push(DocumentResult {
-                        doc_key,
-                        success: true,
-                        chunk_count: stored.chunk_count,
-                        figures: stored.figures,
-                        figures_skipped: stored.figures_skipped,
-                        figures_skipped_reasons: stored.figures_skipped_reasons.clone(),
-                        duration_ms: duration,
-                        error: None,
-                    });
-                }
-                Err(e) => {
-                    let duration = extraction_ms + phase2_start.elapsed().as_millis() as u64;
-                    error!(doc_key, error = %e, "chunk/embed/store failed");
-                    results.push(DocumentResult {
-                        doc_key,
-                        success: false,
-                        chunk_count: 0,
-                        figures: 0,
-                        figures_skipped: 0,
-                        figures_skipped_reasons: BTreeMap::new(),
-                        duration_ms: duration,
-                        error: Some(e.to_string()),
-                    });
-                }
-            }
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -1394,16 +1149,6 @@ mod tests {
         };
         let single = pipeline.process_document(path, &key, &chunker).await;
         assert_eq!(single.doc_key, key);
-        let batch = pipeline.process_batch(&[(path, &key)], &chunker).await;
-        assert_eq!(batch.results[0].doc_key, key);
-        // `process_batch` stops at its admission check when no database
-        // answers, so the group behind it is called directly.
-        let mut results = Vec::new();
-        pipeline
-            .process_group(&[(path, &key)], &chunker, &mut results)
-            .await;
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].doc_key, key);
     }
 
     /// s37: a document key is checked before the transaction that stores the
@@ -1718,43 +1463,6 @@ mod tests {
                 assert_key_refused(&result, key, reason);
             }
         }
-    }
-
-    /// The same in a batch, where the documents beside it are still stored.
-    #[tokio::test]
-    async fn a_refused_key_in_a_batch_costs_no_extraction_and_no_other_document() {
-        use crate::cursor_mock::{Mock, Reply};
-        let stored = |key: &str| Reply::page(json!([{"_key": key, "_rev": "1"}]));
-        let mut replies = Vec::new();
-        for key in ["first_pdf", "last_pdf"] {
-            replies.extend([
-                Reply::page(json!({"result": {"id": "1"}})),
-                stored(key),
-                stored(&keys::chunk_key(key, 0)),
-                stored(&keys::embedding_key(&keys::chunk_key(key, 0))),
-                Reply::page(json!({"result": {"status": "committed"}})),
-            ]);
-        }
-        let mock = Mock::new(replies).await;
-        let dir = tempfile::tempdir().unwrap();
-        let (pipeline, extractor, embedded) =
-            recorded_pipeline(dir.path(), mock.pool.clone()).await;
-        let picture = dir.path().join("picture.png");
-        std::fs::write(&picture, crop(0).image).unwrap();
-        let documents = [
-            (Path::new("first.pdf"), "first_pdf"),
-            (Path::new("paper.pdf"), "what?_pdf"),
-            (picture.as_path(), ".."),
-            (Path::new("last.pdf"), "last_pdf"),
-        ];
-        let summary = pipeline.process_batch(&documents, &WholeText).await;
-        assert_eq!(*extractor.0.lock().unwrap(), ["first.pdf", "last.pdf"]);
-        assert_eq!((summary.succeeded, summary.failed), (2, 2), "{summary:?}");
-        assert_eq!(embedded.lock().unwrap().len(), 2, "one per good document");
-        let refused: Vec<_> = summary.results.iter().filter(|r| !r.success).collect();
-        assert_eq!(refused.len(), 2);
-        assert_key_refused(refused[0], "what?_pdf", "it holds '?'");
-        assert_key_refused(refused[1], "..", "it is a relative path segment");
     }
 
     // ── embed_figures: when pictures are prepared (PR 278 review) ──────────

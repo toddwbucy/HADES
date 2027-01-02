@@ -505,18 +505,10 @@ observations, checks every enabled workload, and supports synthetic code-only an
 ordinary-text-code providers without inferring database intent. The opt-in
 [verified Jina code provider](verified-code-provider.md) now implements conventional
 document/code inference with separate receipts, token ceilings, and a fixed
-real-model/Rust qualification protocol. The internal
-[code graph persistence path](profile-bound-code.md) now prepares conventional
-embeddings and atomically publishes one analyzed file's graph under its original
-profile admission. Replacement preserves verified symbol IDs across unambiguous
-line moves and declaration reordering using lexical scope, full Rust impl headers,
-compiler identity and declaration role, retaining external references without
-rewriting them. Unique compiler-identity upgrades also work through nested owners. Cross-file
-enrichers must resolve stored IDs instead of deriving keys from current lines;
-this is an explicit integration blocker. Cross-file enrichment, ambiguous symbol
-reconciliation/retirement,
-public code pipeline/search admission and contextual code remain required before
-enabling the corresponding managed code paths.
+real-model/Rust qualification protocol. An internal
+code graph persistence path for these databases existed until 2027-01-01. Nothing was
+connected to it, so it was removed. Git history holds it (`pipeline::profiled_code`).
+Model-bound databases refuse code ingestion.
 
 Mixed-workload setup must validate each initial chunk/window policy against that
 workload's own observed ceiling. The profile-wide maximum is an outer bound, not

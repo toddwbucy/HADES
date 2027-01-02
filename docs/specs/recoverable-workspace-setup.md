@@ -128,8 +128,7 @@ also publishes ontology metadata and could replace an existing relation order.
 Search and no-op tree admission do not need the indexes. Unknown or incompatible
 indexes still fail setup verification; only a missing owner index is compatible.
 Broader code setup remains gated and must provision the seven `file_key` indexes
-declared in `config/schemas/codebase.yaml` and required by
-[code graph storage](profile-bound-code.md).
+declared in `config/schemas/codebase.yaml`.
 After readiness, [background document jobs](profiled-ingestion-jobs.md) may add
 the synchronous `hades_ingest_jobs` document collection. Identical setup retries
 validate and preserve that operational history; initializing schema checks still
