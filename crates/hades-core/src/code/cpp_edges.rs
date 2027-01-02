@@ -22,6 +22,7 @@ struct IndexedSymbol {
 }
 
 /// Resolve semantic call records into `codebase_calls_edges` documents.
+#[cfg(test)]
 pub fn resolve_cpp_calls(base: &Path, file_symbols: &HashMap<String, Vec<Symbol>>) -> Vec<Value> {
     resolve_cpp_calls_scoped(base, file_symbols, "")
 }

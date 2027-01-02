@@ -19,7 +19,7 @@ pub mod prechunk;
 mod strategies;
 pub mod windows;
 
-pub use strategies::{SentenceChunking, SlidingWindowChunking, TokenChunking};
+pub use strategies::{SlidingWindowChunking, TokenChunking};
 
 /// A chunk of text with positional metadata.
 #[derive(Debug, Clone, PartialEq)]

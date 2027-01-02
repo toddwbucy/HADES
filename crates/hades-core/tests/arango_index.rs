@@ -101,30 +101,14 @@ async fn test_create_and_drop_vector_index() {
     let vector_idx = indexes.iter().find(|i| i.index_type == "vector");
     assert!(vector_idx.is_some(), "expected vector index in list");
 
-    // Detect it
-    let metric = index::detect_vector_index(&pool, &col_name).await.unwrap();
-    assert_eq!(metric, Some(VectorMetric::Cosine));
-
     // Drop it
     index::drop_index(&pool, &idx.id).await.unwrap();
 
     // Verify it's gone
-    let metric_after = index::detect_vector_index(&pool, &col_name).await.unwrap();
-    assert_eq!(metric_after, None);
+    let left = index::list_indexes(&pool, &col_name).await.unwrap();
+    assert!(left.iter().all(|i| i.index_type != "vector"));
 
     // Cleanup
     crud::drop_collection(&pool, &col_name, true).await.unwrap();
     }).await;
-}
-
-#[tokio::test]
-async fn test_detect_vector_index_none() {
-    common::with_tasks_db("index_test_detect_vector_index_none", |pool| async move {
-        // persephone_tasks should not have a vector index
-        let metric = index::detect_vector_index(&pool, "persephone_tasks")
-            .await
-            .unwrap();
-        assert_eq!(metric, None);
-    })
-    .await;
 }

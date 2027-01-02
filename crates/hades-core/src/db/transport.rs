@@ -235,6 +235,7 @@ impl ArangoClient {
     }
 
     /// Create a client with an explicit TCP URL (for testing).
+    #[cfg(test)]
     pub fn with_url(base_url: &str, database: &str, username: &str, password: &str) -> Self {
         let credentials = format!("{username}:{password}");
         let encoded = base64::engine::general_purpose::STANDARD.encode(credentials);

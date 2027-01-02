@@ -356,11 +356,6 @@ impl EmbeddingClient {
         }
     }
 
-    /// Connect to the embedding service with default configuration.
-    pub async fn connect_default() -> Result<Self, EmbeddingError> {
-        Self::connect(EmbeddingClientConfig::default()).await
-    }
-
     /// Connect to an embedding service at the given Unix socket path.
     pub async fn connect_unix_at(path: impl Into<PathBuf>) -> Result<Self, EmbeddingError> {
         let config = EmbeddingClientConfig {

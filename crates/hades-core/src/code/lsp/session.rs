@@ -143,10 +143,6 @@ impl<S: LanguageServer> LspSession<S> {
         &self.root
     }
 
-    pub fn is_ready(&self) -> bool {
-        self.ready
-    }
-
     pub async fn open_file(&self, file_path: &Path) -> Result<String, LspError> {
         let abs_path = if file_path.is_absolute() {
             file_path.to_path_buf()
@@ -219,19 +215,6 @@ impl<S: LanguageServer> LspSession<S> {
                 "textDocument/documentSymbol: expected a result list (null is not an empty document)".into(),
             )),
         }
-    }
-
-    /// Synchronization request useful after opening a batch of workspace files.
-    pub async fn workspace_symbols(&self, query: &str) -> Result<Vec<Value>, LspError> {
-        let result = self
-            .client
-            .request(
-                "workspace/symbol",
-                serde_json::json!({ "query": query }),
-                self.request_timeout,
-            )
-            .await?;
-        Ok(result.as_array().cloned().unwrap_or_default())
     }
 
     /// Wait until the server answers two consecutive workspace probes.

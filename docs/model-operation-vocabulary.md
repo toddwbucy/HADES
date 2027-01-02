@@ -335,7 +335,6 @@ All other names use standard vocabulary that models handle well:
 - **Access tier enum**: `hades_core::dispatch::AccessTier` (`Agent`, `Admin`, `Internal`, `Provisioning`, `Workspace`, `Commit`)
 - **Classification method**: `DaemonCommand::access_tier()` — exhaustive match on all 83 variants
 - **Write scope**: `DaemonCommand::write_scope()` — whether a command writes nothing, only the workspace collections, or anything else. It holds an agent's credential to the workspace collections
-- **Convenience method**: `DaemonCommand::is_agent_safe()` — returns `true` for `Agent` tier
 - **Wire protocol**: `DaemonCommand` uses `#[serde(tag = "command", content = "params")]`
 - **Param validation**: All param structs use `#[serde(deny_unknown_fields)]`
 - **Limit enforcement**: `MAX_LIMIT = 1000` enforced on the paginated operations, except the workspace reads, which have limits of their own: a `state` or `history` page holds at most 500 rows, and `list` returns at most 100. `home.list` has `home::LIST_MAX_LIMIT = 2000`

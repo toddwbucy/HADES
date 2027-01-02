@@ -88,14 +88,6 @@ static SEARCH_BYTES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 /// Dispatch-level errors.
 #[derive(Debug, thiserror::Error)]
 pub enum DispatchError {
-    /// The command has no native Rust handler.
-    ///
-    /// No longer produced by [`dispatch`], which is now exhaustive.
-    /// Retained because it is public API and callers (see `service.rs`)
-    /// still map it to the `NOT_IMPLEMENTED` error code.
-    #[error("command not yet implemented natively: {0}")]
-    NotImplemented(String),
-
     /// Handler returned an error.
     #[error(transparent)]
     Handler(#[from] HandlerError),
@@ -1499,11 +1491,6 @@ impl DaemonCommand {
             .ok()
             .and_then(|sent| sent["command"].as_str().map(str::to_owned))
             .unwrap_or_default()
-    }
-
-    /// Whether this command is safe for model/AI agent invocation.
-    pub fn is_agent_safe(&self) -> bool {
-        self.access_tier() == AccessTier::Agent
     }
 }
 
@@ -10930,7 +10917,6 @@ mod tests {
         // Spot-check representative agent-safe commands.
         let cmd = DaemonCommand::Orient(OrientParams { collection: None });
         assert_eq!(cmd.access_tier(), AccessTier::Agent);
-        assert!(cmd.is_agent_safe());
 
         let cmd = DaemonCommand::DbGet(DbGetParams {
             fields: None,
@@ -10969,7 +10955,6 @@ mod tests {
             limit: None,
         });
         assert_eq!(cmd.access_tier(), AccessTier::Admin);
-        assert!(!cmd.is_agent_safe());
 
         let cmd = DaemonCommand::DbInsert(DbInsertParams {
             collection: "test".into(),

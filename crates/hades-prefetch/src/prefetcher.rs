@@ -342,11 +342,6 @@ impl Prefetcher {
         self.rx.close();
         (&mut self.handle).await
     }
-
-    /// Check whether the background task is still running.
-    pub fn is_running(&self) -> bool {
-        !self.handle.is_finished()
-    }
 }
 
 type JoinedSample<T> = Result<T, tokio::task::JoinError>;
@@ -794,8 +789,6 @@ mod tests {
             None,
         )
         .unwrap();
-
-        assert!(pf.is_running());
 
         // Drop should abort the background task
         drop(pf);

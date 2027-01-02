@@ -91,6 +91,7 @@ pub fn document_extensions() -> &'static [&'static str] {
 }
 
 /// Whether this extension is claimed by the document pipeline.
+#[cfg(test)]
 pub fn is_document_extension(ext: &str) -> bool {
     DOCUMENT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
 }

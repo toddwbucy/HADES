@@ -145,16 +145,6 @@ impl CodebaseCollections {
             (self.imports_edges, 3),
         ]
     }
-
-    /// All edge collection names.
-    pub fn edge_collections(&self) -> [&str; 4] {
-        [
-            self.defines_edges,
-            self.calls_edges,
-            self.implements_edges,
-            self.imports_edges,
-        ]
-    }
 }
 
 impl CollectionProfile {
@@ -338,16 +328,6 @@ mod tests {
         assert_eq!(cols[5].0, "codebase_calls_edges");
         assert_eq!(cols[6].0, "codebase_implements_edges");
         assert_eq!(cols[7].0, "codebase_imports_edges");
-    }
-
-    #[test]
-    fn test_codebase_edge_collections() {
-        let edges = CODEBASE.edge_collections();
-        assert_eq!(edges.len(), 4);
-        assert!(edges.contains(&"codebase_defines_edges"));
-        assert!(edges.contains(&"codebase_calls_edges"));
-        assert!(edges.contains(&"codebase_implements_edges"));
-        assert!(edges.contains(&"codebase_imports_edges"));
     }
 
     #[test]

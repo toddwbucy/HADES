@@ -204,17 +204,6 @@ impl HadesConfig {
         })
     }
 
-    /// Get the effective GPU device string.
-    ///
-    /// Returns "cpu" if GPU is disabled.
-    pub fn effective_device(&self) -> &str {
-        if self.gpu.enabled {
-            &self.gpu.device
-        } else {
-            "cpu"
-        }
-    }
-
     /// Get the ArangoDB base URL for HTTP API requests.
     ///
     /// Used when connecting over TCP instead of Unix socket. Returns an
@@ -226,15 +215,6 @@ impl HadesConfig {
             "http://{}:{}/_db/{}",
             self.database.host, self.database.port, db
         ))
-    }
-
-    /// Get the password, returning an error message if unset.
-    pub fn require_password(&self) -> anyhow::Result<&str> {
-        self.database
-            .password
-            .as_ref()
-            .map(Password::expose)
-            .ok_or_else(|| anyhow::anyhow!("ARANGO_PASSWORD environment variable is required"))
     }
 }
 
@@ -573,7 +553,8 @@ pub struct BatchProcessingConfig {
     pub progress_interval_secs: f64,
     /// Requests per second for rate limiting (0 = unlimited).
     pub rate_limit_rps: f64,
-    /// Maximum retry attempts for rate-limited requests.
+    /// Read, so that an existing file still loads, and without effect: a request
+    /// over the rate waits, and no ingest retries a refused one.
     pub rate_limit_retries: u32,
     /// Folder for background ingest jobs' checkpoint files. Unset: systemd's
     /// `$STATE_DIRECTORY`, else `$XDG_STATE_HOME/hades`, else

@@ -139,6 +139,7 @@ pub fn leaf_name(path: &str) -> &str {
 ///
 /// Returns a map from bare symbol name → vec of (rel_path, symbol_key).
 /// Only primitive symbols with stored vertices are indexed.
+#[cfg(test)]
 pub fn build_symbol_index(
     file_symbols: &HashMap<String, Vec<Symbol>>,
 ) -> HashMap<String, Vec<(String, String)>> {
@@ -179,6 +180,7 @@ pub fn build_symbol_index_scoped(
 /// For each importing file, expands its use-paths, strips qualifiers,
 /// extracts the leaf name, and looks it up in the symbol index.
 /// Creates edges from the importing file to the target symbol.
+#[cfg(test)]
 pub fn resolve_rust_imports(
     rust_imports: &HashMap<String, Vec<String>>,
     symbol_index: &HashMap<String, Vec<(String, String)>>,

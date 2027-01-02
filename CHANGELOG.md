@@ -25,6 +25,13 @@ with the release date, and a fresh `[Unreleased]` is opened above it.
   `daemon_client`, `Pipeline::process_batch`, and the import helpers `bulk_insert` and
   `insert_documents_detailed`. No command, MCP tool or stored data changes. A model-bound
   database still refuses code, as before.
+- About fifty smaller unused parts, among them the sentence chunker, the retry half of the
+  rate limiter, `connect_default` of the three service clients and the reply for a command
+  without a handler, which the compiler already rules out. The dependencies `roxmltree`,
+  `prost` and `serde` go where no code named them. The setting `rate_limit_retries` still
+  loads and has no effect, as before.
+- The old reading page of the viewer (`reading.html`, `reading.js`, `reading.css`) with its
+  tests. The viewer has not served it since g9.
 
 ### Changed
 

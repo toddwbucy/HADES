@@ -812,8 +812,6 @@ async fn handle_request_in_span(
         _ => {}
     }
 
-    let cmd_value = fallback_payload(&cmd);
-
     // The deadline is published to the handlers as well as enforced here, so
     // a handler with optional work (db.query's figures) can stop that work in
     // time and still answer, rather than lose everything to the timeout.
@@ -822,35 +820,11 @@ async fn handle_request_in_span(
         dispatch::REQUEST_DEADLINE.scope(deadline, dispatch::dispatch(pool, config, cmd));
     match timeout(request_timeout, dispatched).await {
         Ok(Ok(data)) => DaemonResponse::ok(data).with_request_id(request_id),
-        Ok(Err(DispatchError::NotImplemented(name))) => {
-            let mut resp = DaemonResponse::err(
-                "NOT_IMPLEMENTED",
-                format!("command '{name}' not yet implemented natively"),
-            );
-            resp.data = cmd_value;
-            resp.with_request_id(request_id)
-        }
         Ok(Err(DispatchError::Handler(e))) => {
             DaemonResponse::err(handler_error_code(&e), error_chain(&e)).with_request_id(request_id)
         }
         Err(_) => DaemonResponse::err("INTERNAL", "request timed out").with_request_id(request_id),
     }
-}
-
-/// The command as it came, for the subprocess fallback of a command without a
-/// native handler (`NotImplemented`).
-///
-/// `home.put` has a handler, and it gets none: that would hold a second copy of
-/// its part, up to 10.7 MiB, for as long as the handler runs (g13 step 2). So has
-/// `conversation.put` (g16).
-fn fallback_payload(cmd: &DaemonCommand) -> Option<Value> {
-    if matches!(
-        cmd,
-        DaemonCommand::HomePut(_) | DaemonCommand::ConversationPut(_)
-    ) {
-        return None;
-    }
-    serde_json::to_value(cmd).ok()
 }
 
 /// Map a [`HandlerError`] to a protocol error code string.
@@ -2233,16 +2207,6 @@ mod provisioning_target_tests {
                 assert!(!shown.contains("planted"), "{field}: {:.300}", shown);
             }
         }
-    }
-
-    #[test]
-    fn no_second_copy_of_a_part_is_kept() {
-        let command = |request| serde_json::from_value::<DaemonCommand>(request).unwrap();
-        assert_eq!(fallback_payload(&command(home_put())), None);
-        let [put, ..] = conversation_calls();
-        assert_eq!(fallback_payload(&command(put)), None);
-        let list = fallback_payload(&command(home_list())).unwrap();
-        assert_eq!(list["command"], "home.list");
     }
 }
 

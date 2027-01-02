@@ -622,9 +622,7 @@ async fn a_file_without_a_chunk_index_is_refused_by_lookup() {
                 .unwrap();
         }
         let error = answer(&pool, command("text_document")).await.unwrap_err();
-        let DispatchError::Handler(error) = error else {
-            panic!("not a handler error: {error}");
-        };
+        let DispatchError::Handler(error) = error;
         assert_eq!(handler_error_code(&error), "INVALID_PARAMS", "{error}");
         // The field, not the limit or another argument the code also covers.
         assert!(
