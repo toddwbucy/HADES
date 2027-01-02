@@ -310,7 +310,8 @@ fn reply(tool: &str, arguments: &Value) -> Value {
     }
 }
 
-/// A PDF of three pages, each with a line of its own.
+/// A PDF of three pages, each with a line of its own. The first counts in units of two
+/// points, and the last is turned.
 pub fn made_up_pdf() -> Vec<u8> {
     let lines = [
         "The first page is about rain on a roof.",
@@ -322,10 +323,12 @@ pub fn made_up_pdf() -> Vec<u8> {
         "<</Type/Pages/Count 3/Kids[4 0 R 6 0 R 8 0 R]>>".to_owned(),
         "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_owned(),
     ];
+    let kinds = ["/UserUnit 2", "", "/Rotate 90"];
     for (i, line) in lines.iter().enumerate() {
+        let kind = kinds[i];
         let words = format!("BT /F1 18 Tf 50 700 Td ({line}) Tj ET");
         objects.push(format!(
-            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 3 0 R>>>>/Contents {} 0 R>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]{kind}/Resources<</Font<</F1 3 0 R>>>>/Contents {} 0 R>>",
             5 + 2 * i
         ));
         objects.push(format!(

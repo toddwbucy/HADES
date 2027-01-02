@@ -162,6 +162,38 @@ function devtools(child) {
     await paper.click('#pdf-toggle');
     await paper.until("document.getElementById('pdf-place').textContent === 'The passage is on page 2 of 3.'");
 
+    // The unseen words lie on the drawn ones: on a page of another unit, a plain one and a turned one.
+    for (const number of [1, 2, 3]) {
+      const page = `document.querySelector('.pdf-page[data-page="${number}"]')`;
+      await paper.run(`${page}.scrollIntoView()`);
+      await paper.until(`${page}.querySelector('canvas') && ${page}.querySelector('.textLayer span')`, `page ${number}`);
+      await wait(200);
+      const {ink, words} = await paper.run(`(() => { const page = ${page}, c = page.querySelector('canvas'), at = c.getBoundingClientRect();
+        const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let l = 1e9, t = 1e9, r = 0, b = 0;
+        for (let y = 0; y < c.height; y++) for (let x = 0; x < c.width; x++) if (d[4 * (y * c.width + x)] < 128) { l = Math.min(l, x); r = Math.max(r, x); t = Math.min(t, y); b = Math.max(b, y); }
+        const k = at.width / c.width, w = page.querySelector('.textLayer span').getBoundingClientRect();
+        return {ink:[at.left + l * k, at.top + t * k, at.left + r * k, at.top + b * k], words:[w.left, w.top, w.right, w.bottom]}; })()`);
+      for (let side = 0; side < 4; side++) assert.ok(Math.abs(ink[side] - words[side]) < 14, `page ${number}: the words ${words.map(Math.round)} lie on the ink ${ink.map(Math.round)}`);
+    }
+
+    // A PDF that comes late and is closed takes nothing from the one that is shown.
+    await paper.run(`(async () => { window.T = document.createElement('div'); T.style.cssText = 'position:fixed;top:0;left:0;width:400px;z-index:9'; document.body.append(T);
+      window.B = await api('/api/original', {parent:'made_up'}, r => r.arrayBuffer());
+      const shown = await HadesOriginal.open(T, new Uint8Array(B.slice(0))), late = await HadesOriginal.open(T, new Uint8Array(B.slice(0)));
+      late.close(); window.left = T.querySelectorAll('.pdf-page').length; shown.close(); })()`);
+    assert.equal(await paper.run('left'), 3, 'the shown PDF keeps its pages');
+    assert.equal(await paper.run('T.childElementCount'), 0);
+
+    // A page that leaves while it is drawn keeps no picture.
+    await paper.run(`(async () => { const real = window.requestAnimationFrame, held = []; window.requestAnimationFrame = f => held.push(f);
+      const pdf = await HadesOriginal.open(T, new Uint8Array(B.slice(0))), rest = n => new Promise(done => setTimeout(done, n));
+      for (let i = 0; i < 50 && !held.length; i++) await rest(50);
+      window.waited = held.length; T.style.display = 'none'; await rest(400);
+      window.requestAnimationFrame = real; for (const f of held) real(f); await rest(600);
+      window.kept = T.querySelectorAll('canvas').length; pdf.close(); T.remove(); })()`);
+    assert.ok(await paper.run('waited') > 0, 'a page was being drawn');
+    assert.equal(await paper.run('kept'), 0, 'no picture of a page that left');
+
     // --- every request went to this machine's viewer ---
     const origin = new URL(VIEWER_LINK).origin;
     for (const {url, method} of requests) {

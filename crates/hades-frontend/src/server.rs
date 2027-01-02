@@ -26,6 +26,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::Semaphore;
 
 use crate::access::{Access, guard};
 use crate::calls::{CallError, Calls, Endpoint, Start, seen_text};
@@ -240,16 +241,24 @@ pub fn router<E: Endpoint>(
 }
 
 /// The original of a document, which only a viewer with a home folder can open.
+///
+/// A file can be large, so few are read at once and the others wait their turn.
 pub fn original_route<E: Endpoint>(calls: Arc<Calls<E>>, home: PathBuf) -> Router {
     let home: Arc<Path> = home.into();
+    let turns = Arc::new(Semaphore::new(ORIGINALS_AT_ONCE));
     Router::new()
         .route(
             "/api/original",
-            get(move |state: Held<E>, asked| original::<E>(state, home.clone(), asked)),
+            get(move |state: Held<E>, asked| {
+                original::<E>(state, home.clone(), turns.clone(), asked)
+            }),
         )
         .route_layer(middleware::from_fn(route_deadline))
         .with_state(calls)
 }
+
+/// The most originals that are read at once.
+const ORIGINALS_AT_ONCE: usize = 2;
 
 #[derive(Deserialize)]
 struct OriginalQuery {
@@ -260,12 +269,19 @@ struct OriginalQuery {
 async fn original<E: Endpoint>(
     State(calls): Held<E>,
     home: Arc<Path>,
+    turns: Arc<Semaphore>,
     asked: Asked<OriginalQuery>,
 ) -> Response {
     let work = async {
         let found = calls.original(&read(asked)?.parent).await?;
         let name = found.names.last().cloned().unwrap_or_default();
-        let bytes = tokio::task::spawn_blocking(move || original::read(&home, &found)).await;
+        let turn = turns.acquire_owned().await.map_err(|_| original::none())?;
+        // The read goes on when the page has gone, so it holds its turn itself.
+        let bytes = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            original::read(&home, &found)
+        })
+        .await;
         let bytes = bytes.map_err(|_| original::none())??;
         Ok::<_, CallError>((name, bytes))
     };

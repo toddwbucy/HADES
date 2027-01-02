@@ -30,9 +30,10 @@
         const canvas = el("canvas"), layer = el("div", "textLayer");
         canvas.width = Math.floor(viewport.width * sharp); canvas.height = Math.floor(viewport.height * sharp);
         await page.render({canvasContext:canvas.getContext("2d"), viewport, transform:[sharp, 0, 0, sharp, 0, 0]}).promise;
-        if (closed) return;
+        // It can have left while it was being drawn.
+        if (closed || !slot.near) return;
         slot.box.style.height = `${viewport.height}px`;
-        slot.box.style.setProperty("--total-scale-factor", viewport.scale);
+        slot.box.style.setProperty("--total-scale-factor", viewport.scale * viewport.userUnit);
         slot.box.replaceChildren(canvas, layer);
         slot.width = at;
         await new TextLayer({textContentSource:await page.getTextContent(), container:layer, viewport}).render();
@@ -44,9 +45,11 @@
         if (!closed && slot.near && slot.width !== width) draw(slot);
       }
     }
+    // A box of its own: two PDFs can be here at once, when one comes late.
+    const host = el("div"); root.append(host);
     for (let number = 1; number <= pdf.numPages; number++) {
       const box = el("div", "pdf-page"); box.dataset.page = number; box.setAttribute("aria-label", `Page ${number}`);
-      slots.push({number, box, width:0, near:false}); root.append(box);
+      slots.push({number, box, width:0, near:false}); host.append(box);
     }
     const seen = new IntersectionObserver(entries => {
       for (const entry of entries) {
@@ -81,11 +84,12 @@
         for (let number = 1; probes.length && number <= pdf.numPages && !closed; number++) {
           const text = await textOf(number), held = probes.filter(probe => text.includes(probe)).length;
           if (held > most) { most = held; best = number; }
+          if (held === probes.length) break;
         }
         return best;
       },
       go(number) { slots[number - 1]?.box.scrollIntoView({block:"start"}); },
-      close() { closed = true; seen.disconnect(); sized.disconnect(); clearTimeout(later); task.destroy(); root.replaceChildren(); },
+      close() { closed = true; seen.disconnect(); sized.disconnect(); clearTimeout(later); task.destroy(); host.remove(); },
     };
   }
   window.HadesOriginal = {open};
