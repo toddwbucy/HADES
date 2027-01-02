@@ -5,6 +5,12 @@ recommendations adopted as recorded under "Decided, and by whom". The operator's
 approval of the pull request that lands this file is the gate for the feat
 children listed under "PR stack".
 
+Note of 2027-01-02: this work is done. Part C and PR stack item 5 were carried out in
+November 2026 on a laptop that is retired, and the two sections they wrote are records in
+`docs/archive/`. New setup instructions belong in
+[Installation](../installation.md), and new backup instructions in
+[Backups on the backend host](../operations/backend-backup-restore.md).
+
 ## Intent
 
 Twenty-two merged PRs (#226 through #248) built the machinery for databases that
