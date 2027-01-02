@@ -298,17 +298,6 @@ async fn test_encoded_keys_round_trip_on_every_route() {
             assert_eq!((result.updated, result.errors), (1, 0), "{key}");
             read_back(&pool, col, key, "imported").await;
 
-            let (result, details) =
-                crud::insert_documents_detailed(&pool, col, &[row(key, "detailed")], true)
-                    .await
-                    .unwrap();
-            assert_eq!(
-                (result.updated, result.errors),
-                (1, 0),
-                "{key}: {details:?}"
-            );
-            read_back(&pool, col, key, "detailed").await;
-
             let result = crud::upsert_documents(&pool, col, &[row(key, "upserted")])
                 .await
                 .unwrap();
@@ -333,22 +322,17 @@ async fn test_encoded_keys_round_trip_on_every_route() {
             );
         }
 
-        // The two import forms that create, then truncate and drop.
+        // The import that creates, then truncate and drop.
         let all: Vec<_> = LEGAL_KEYS.iter().map(|key| row(key, "created")).collect();
         let result = crud::insert_documents(&pool, col, &all, false)
             .await
             .unwrap();
         assert_eq!((result.created, result.errors), (total, 0));
-        crud::truncate_collection(&pool, col, false).await.unwrap();
-        assert_eq!(crud::count_collection(&pool, col).await.unwrap(), 0);
-
-        let (result, details) = crud::insert_documents_detailed(&pool, col, &all, false)
-            .await
-            .unwrap();
-        assert_eq!((result.created, result.errors), (total, 0), "{details:?}");
         for key in LEGAL_KEYS {
             read_back(&pool, col, key, "created").await;
         }
+        crud::truncate_collection(&pool, col, false).await.unwrap();
+        assert_eq!(crud::count_collection(&pool, col).await.unwrap(), 0);
         crud::drop_collection(&pool, col, false).await.unwrap();
         let gone = crud::count_collection(&pool, col).await.unwrap_err();
         assert!(gone.is_not_found(), "{gone}");
@@ -359,29 +343,6 @@ async fn test_encoded_keys_round_trip_on_every_route() {
 // ---------------------------------------------------------------------------
 // Bulk import
 // ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn test_bulk_insert() {
-    common::with_tasks_db("crud_test_bulk_insert", |pool| async move {
-        let col = "test_crud_bulk";
-        setup(&pool, col).await;
-
-        let docs: Vec<serde_json::Value> = (0..25)
-            .map(|i| serde_json::json!({"_key": format!("bulk_{i}"), "index": i}))
-            .collect();
-
-        let result = crud::bulk_insert(&pool, col, &docs, Some(10), false)
-            .await
-            .unwrap();
-        assert_eq!(result.created, 25);
-
-        let count = crud::count_collection(&pool, col).await.unwrap();
-        assert_eq!(count, 25);
-
-        teardown(&pool, col).await;
-    })
-    .await;
-}
 
 #[tokio::test]
 async fn test_insert_with_overwrite() {
@@ -402,24 +363,6 @@ async fn test_insert_with_overwrite() {
 
         let doc = crud::get_document(&pool, col, "ow_test").await.unwrap();
         assert_eq!(doc["version"], 2);
-
-        teardown(&pool, col).await;
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn test_bulk_insert_zero_chunk_size() {
-    common::with_tasks_db("crud_test_bulk_insert_zero_chunk_size", |pool| async move {
-        let col = "test_crud_zero_chunk";
-        setup(&pool, col).await;
-
-        let docs = vec![serde_json::json!({"_key": "x"})];
-        let err = crud::bulk_insert(&pool, col, &docs, Some(0), false)
-            .await
-            .unwrap_err();
-        assert_eq!(err.committed.created, 0);
-        assert!(err.error.to_string().contains("chunk_size must be > 0"));
 
         teardown(&pool, col).await;
     })

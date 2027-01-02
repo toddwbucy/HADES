@@ -110,10 +110,6 @@ pub(super) struct OwnedCollection {
 }
 
 impl OwnedCollection {
-    pub(super) fn collection(&self) -> &str {
-        &self.collection
-    }
-
     pub(super) async fn require(
         client: &ArangoClient,
         collection: &str,
